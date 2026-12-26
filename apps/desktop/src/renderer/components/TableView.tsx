@@ -4,6 +4,7 @@ import type { EntityRecord, TagSchema } from '@endpaper/core';
 interface Props {
   entities: EntityRecord[];
   schema: TagSchema;
+  onOpenTagSettings: () => void;
   onPatchField: (entityId: string, field: string, value: unknown) => Promise<void>;
   onError: (message: string) => void;
 }
@@ -18,7 +19,7 @@ function formatValue(value: unknown): string {
   return String(value);
 }
 
-export function TableView({ entities, schema, onPatchField, onError }: Props) {
+export function TableView({ entities, schema, onOpenTagSettings, onPatchField, onError }: Props) {
   const [filter, setFilter] = useState('');
   const [sort, setSort] = useState<{ key: string; dir: 'ascending' | 'descending' }>({ key: 'name', dir: 'ascending' });
   const collator = useMemo(() => new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }), []);
@@ -74,6 +75,11 @@ export function TableView({ entities, schema, onPatchField, onError }: Props) {
           <p className="tag-desc">
             {entities.length} entities in one local SQLite file. Edit a field here or in the sentence; both read the same rows.
           </p>
+        </div>
+        <div className="tag-head-actions">
+          <button type="button" className="btn-secondary" data-testid="tag-settings-button" onClick={onOpenTagSettings}>
+            Tag settings
+          </button>
         </div>
       </div>
       <div className="data-toolbar">

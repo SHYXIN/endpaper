@@ -4,6 +4,7 @@ import type { EntityRecord, TagSchema } from '@endpaper/core';
 interface Props {
   entities: EntityRecord[];
   schema: TagSchema;
+  onOpenTagSettings: () => void;
 }
 
 function stars(value: unknown): string {
@@ -11,7 +12,7 @@ function stars(value: unknown): string {
   return '★'.repeat(n) + '☆'.repeat(5 - n);
 }
 
-export function BoardView({ entities, schema }: Props) {
+export function BoardView({ entities, schema, onOpenTagSettings }: Props) {
   const [filter, setFilter] = useState('');
   const groupDef = schema.fields.find((f) => f.type === 'choice');
   const extraDefs = schema.fields.filter((f) => f.type !== 'choice' && f.type !== 'rating');
@@ -52,6 +53,11 @@ export function BoardView({ entities, schema }: Props) {
           <p className="tag-desc">
             {entities.length} entities{groupDef ? ` grouped by ${groupDef.label}` : ''}. Change a status in the sentence or table and the card moves.
           </p>
+        </div>
+        <div className="tag-head-actions">
+          <button type="button" className="btn-secondary" data-testid="tag-settings-button" onClick={onOpenTagSettings}>
+            Tag settings
+          </button>
         </div>
       </div>
       <div className="data-toolbar">

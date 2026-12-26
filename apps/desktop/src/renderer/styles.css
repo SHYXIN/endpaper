@@ -257,6 +257,7 @@ button.chip:hover { background: #eae8e3; border-color: #dedbd4; }
 }
 .tag-icon-book { background: var(--book-bg); color: var(--book-ink); }
 .tag-head > div:nth-child(2) { flex: 1; min-width: 0; }
+.tag-head-actions { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; }
 .tag-head h1 { font-size: 30px; letter-spacing: -0.025em; margin: 0 0 6px; line-height: 1.1; }
 .eyebrow { font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: #9a9ea5; margin: 0 0 5px; }
 .tag-desc { margin: 0; font-size: 13.5px; color: var(--muted); line-height: 1.5; }
@@ -407,6 +408,15 @@ dialog.field-dialog {
   background: #fff; color: var(--ink); box-shadow: 0 24px 64px rgba(24, 24, 27, .22);
 }
 dialog.field-dialog::backdrop { background: rgba(24, 24, 27, .28); backdrop-filter: blur(2px); }
+dialog.tag-dialog { width: min(94vw, 640px); max-height: 88vh; overflow-y: auto; }
+.tag-field-list { display: flex; flex-direction: column; gap: 8px; }
+.tag-field-row {
+  display: grid; grid-template-columns: 1.1fr 0.9fr 0.8fr; gap: 8px; align-items: end;
+  padding: 9px; border: 1px solid var(--line-soft); border-radius: 9px; background: #fbfaf8;
+}
+.tag-field-row .tag-field-options { grid-column: 1 / -1; }
+.tag-field-row .tag-field-remove { grid-column: 1 / -1; justify-self: start; }
+.tag-field-add { align-self: flex-start; }
 .dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 18px 18px 12px; }
 .dialog-kicker { margin: 0 0 5px; font-size: 11.5px; font-weight: 700; color: var(--muted); letter-spacing: .05em; text-transform: uppercase; }
 .dialog-head h2 { margin: 0; font-size: 19px; letter-spacing: -0.01em; line-height: 1.3; }

@@ -87,6 +87,10 @@ async function mcpCall(name, args = {}) {
   return JSON.parse(text);
 }
 
+async function typeSlow(text) {
+  await page.keyboard.type(text, { delay: 25 });
+}
+
 try {
   electronApp = await electron.launch({ executablePath: electronPath, args: ['.'], cwd: appRoot, env });
   page = await electronApp.firstWindow();
@@ -124,17 +128,18 @@ try {
   await step('criterion 2: mixed paragraphs/outline on one page; Enter adds block, Tab indents, fold hides children', async () => {
     // Put the caret at the end of the last block, then add and indent two blocks.
     await page.locator('.blk[data-id="b-bakery-note"] .blk-text').click();
-    await page.keyboard.press('Control+End');
+    await page.keyboard.press('End');
+    await page.waitForTimeout(80);
     await page.waitForTimeout(100);
     await page.keyboard.press('Enter');
     await page.waitForTimeout(120);
     await page.keyboard.press('Shift+Tab');
-    await page.keyboard.type('Outline test');
+    await typeSlow('Outline test');
     const outline = await waitFor(() => nb.getPage('page-today').blocks.find((b) => b.text === 'Outline test'), 'new block "Outline test" was not saved');
     outlineId = outline.id;
     expect(outline.depth === 0, `outline depth=${outline.depth}`);
     await page.keyboard.press('Enter');
-    await page.keyboard.type('Indented child');
+    await typeSlow('Indented child');
     await page.keyboard.press('Tab');
     const child = await waitFor(() => nb.getPage('page-today').blocks.find((b) => b.text === 'Indented child'), 'indented block was not saved');
     childId = child.id;
@@ -158,12 +163,13 @@ try {
   await step('criterion 3a: typing #tag at the end of a block creates an entity with typed fields', async () => {
     // Refocus the last block, create a top-level block, then type "Dune #book".
     await page.locator(`[data-testid="block-${childId}"] .blk-text`).click();
-    await page.keyboard.press('Control+End');
+    await page.keyboard.press('End');
+    await page.waitForTimeout(80);
     await page.waitForTimeout(80);
     await page.keyboard.press('Enter');
     await page.waitForTimeout(100);
     await page.keyboard.press('Shift+Tab');
-    await page.keyboard.type('Dune #book');
+    await typeSlow('Dune #book');
     await page.keyboard.press('Space');
     const dune = await waitFor(() => nb.listEntities({ query: 'Dune' }).find((entity) => entity.tag === 'book' && entity.name === 'Dune'), 'Dune was not saved as a #book entity');
     duneId = dune.id;
@@ -282,7 +288,8 @@ try {
     await page.waitForTimeout(350);
     await page.locator('.endpaper-editor .blk-text').first().click();
     await page.waitForSelector('.endpaper-editor.ProseMirror-focused');
-    await page.keyboard.type('Page manage test');
+    await page.waitForTimeout(150);
+    await typeSlow('Page manage test');
     await waitFor(() => nb.getPage(scratch.id).blocks.some((b) => b.text === 'Page manage test'), 'text on the new page was not saved');
 
     await page.locator(`[data-testid="rename-page-${scratch.id}"]`).click();
@@ -323,6 +330,61 @@ try {
     await page.locator('[data-testid="page-page-today"]').click();
     await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'could not return to the seeded page');
     return { pageId: scratch.id, deleteOpId: deleteOp.id, restoredTitle: nb.listPages().find((p) => p.id === scratch.id)?.title };
+  });
+
+  await step('custom tag: type #idea, add typed fields in Tag settings, edit in table and see the chip in the document', async () => {
+    await page.locator('[data-testid="view-doc"]').click();
+    await page.waitForSelector('[data-testid="document-view"]');
+    await page.locator('[data-testid="new-page"]').click();
+    await waitFor(() => nb.listPages().some((p) => p.title === 'Untitled page'), 'new page for custom tag was not created');
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Untitled page', 'new page for custom tag did not open');
+    await page.waitForTimeout(350);
+    await page.locator('.endpaper-editor .blk-text').first().click();
+    await waitFor(async () => (await page.locator('.endpaper-editor.ProseMirror-focused').count()) === 1, 'custom tag page editor did not take focus');
+    await page.waitForTimeout(150);
+    await typeSlow('Idea one #idea');
+    await page.keyboard.press('Space');
+    const idea = await waitFor(
+      () => nb.listEntities({ query: 'Idea one' }).find((entity) => entity.tag === 'idea'),
+      'custom tag entity was not saved',
+    );
+    expect(nb.getTag('idea')?.fields.length === 0, 'new custom tag should start with no fields');
+    await page.waitForSelector(`[data-testid="tag-${idea.id}"]`);
+    await page.locator(`[data-testid="tag-${idea.id}"]`).click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#idea', 'tag pill should open the #idea table');
+    await waitFor(async () => (await page.locator('#bookTable tbody tr').count()) === 1, '#idea table should show 1 row');
+
+    await page.locator('[data-testid="tag-settings-button"]').click();
+    await page.waitForSelector('[data-testid="tag-settings-dialog"]');
+    await page.locator('[data-testid="tag-field-add"]').click();
+    await page.locator('[data-testid="field-label-0"]').fill('Status');
+    await page.locator('[data-testid="field-type-0"]').selectOption('choice');
+    await page.locator('[data-testid="field-options-0"]').fill('Open, Done');
+    await page.locator('[data-testid="tag-field-add"]').click();
+    await page.locator('[data-testid="field-label-1"]').fill('Effort');
+    await page.locator('[data-testid="field-type-1"]').selectOption('number');
+    await shot('05c-tag-settings.png');
+    await page.locator('[data-testid="tag-settings-save"]').click();
+    await page.waitForSelector('[data-testid="tag-settings-dialog"]', { state: 'hidden' });
+    const updatedTag = await waitFor(() => (nb.getTag('idea')?.fields.length === 2 ? nb.getTag('idea') : null), 'tag schema was not saved');
+    expect(updatedTag.fields[0]?.key === 'status' && updatedTag.fields[0]?.type === 'choice', `field 0=${JSON.stringify(updatedTag.fields[0])}`);
+    expect(updatedTag.fields[1]?.key === 'effort' && updatedTag.fields[1]?.type === 'number', `field 1=${JSON.stringify(updatedTag.fields[1])}`);
+    const entityAfterSchema = readEntity(idea.id);
+    expect(JSON.stringify(entityAfterSchema?.fields) === JSON.stringify({ status: 'Open', effort: 0 }), `entity fields=${JSON.stringify(entityAfterSchema?.fields)}`);
+    const schemaOp = raw.prepare("SELECT id FROM op_log WHERE action = 'update_tag_schema' AND target_id = 'idea' ORDER BY id DESC LIMIT 1").get();
+    expect(Boolean(schemaOp), 'update_tag_schema op missing');
+    expect(nb.getOp(schemaOp.id)?.summary === 'You updated the fields of #idea (0 to 2 fields)', `schema summary=${nb.getOp(schemaOp.id)?.summary}`);
+
+    await waitFor(async () => (await page.locator(`[data-testid="table-${idea.id}-status"]`).count()) === 1, 'Status column missing for custom tag');
+    expect((await page.locator(`[data-testid="table-${idea.id}-status"]`).inputValue()) === 'Open', 'custom tag status default should be Open');
+    await page.locator(`[data-testid="table-${idea.id}-status"]`).selectOption('Done');
+    await waitFor(() => readEntity(idea.id)?.fields.status === 'Done', 'custom tag field edit did not save');
+    await page.locator('[data-testid="view-doc"]').click();
+    await waitFor(async () => (await page.locator(`[data-testid="chip-${idea.id}-status"]`).textContent())?.trim() === 'Done', 'document chip missing for custom tag field');
+    await page.locator('[data-testid="page-page-today"]').click();
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'could not return to today after custom tag check');
+    return { ideaId: idea.id, fields: updatedTag.fields.map((field) => field.key), schemaOpId: schemaOp.id };
   });
 
   let pendingOpId = null;

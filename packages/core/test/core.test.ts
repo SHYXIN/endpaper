@@ -296,6 +296,63 @@ describe('pages: create, rename, delete with ops and undo', () => {
   });
 });
 
+describe('tag schema editing', () => {
+  it('adds typed fields to a custom tag, fills defaults, logs the change and undoes cleanly', () => {
+    const blocks = nb.getPage('page-today').blocks.map(({ id, kind, text, tag, depth }) => ({ id, kind, text, tag, depth }));
+    blocks.push({ id: 'idea-1', kind: 'bullet', text: 'Idea one', tag: 'idea', depth: 0 });
+    nb.savePage('page-today', blocks);
+    expect(nb.getTag('idea')?.fields).toEqual([]);
+    expect(nb.getEntity('idea-1')?.fields).toEqual({});
+
+    const schema = nb.updateTagSchema('idea', [
+      { label: 'Status', key: 'status', type: 'choice', options: ['Open', 'Done'] },
+      { label: 'Effort', key: 'effort', type: 'number' },
+      { label: 'Pinned', key: 'pinned', type: 'checkbox' },
+    ]);
+    expect(schema.fields.map((f) => f.key)).toEqual(['status', 'effort', 'pinned']);
+    expect(schema.fields[0]).toMatchObject({ type: 'choice', options: ['Open', 'Done'], default: 'Open' });
+    expect(nb.getEntity('idea-1')?.fields).toEqual({ status: 'Open', effort: 0, pinned: false });
+    const op = nb.listOps().find((o) => o.action === 'update_tag_schema')!;
+    expect(op.summary).toBe('You updated the fields of #idea (0 to 3 fields)');
+
+    const more = nb.getPage('page-today').blocks.map(({ id, kind, text, tag, depth }) => ({ id, kind, text, tag, depth }));
+    more.push({ id: 'idea-2', kind: 'bullet', text: 'Idea two', tag: 'idea', depth: 0 });
+    nb.savePage('page-today', more);
+    expect(nb.getEntity('idea-2')?.fields).toEqual({ status: 'Open', effort: 0, pinned: false });
+    nb.updateEntityFields('idea-1', { status: 'Done', effort: 3, pinned: true });
+
+    nb.undoOp(op.id);
+    expect(nb.getTag('idea')?.fields).toEqual([]);
+    expect(nb.getEntity('idea-1')?.fields).toEqual({});
+    expect(nb.getEntity('idea-2')?.fields).toEqual({});
+  });
+
+  it('validates field definitions and keeps compatible existing values', () => {
+    const before = nb.getEntity('book-hobbit')!;
+    expect(() => nb.updateTagSchema('book', [{ key: 'bad key', label: 'Bad', type: 'text' }])).toThrow(/must start with a letter/);
+    expect(() =>
+      nb.updateTagSchema('book', [
+        { key: 'author', label: 'Author', type: 'text' },
+        { key: 'author', label: 'Again', type: 'text' },
+      ]),
+    ).toThrow(/Duplicate/);
+    expect(() => nb.updateTagSchema('book', [{ key: 'status', label: 'Status', type: 'choice', options: [] }])).toThrow(/at least one option/);
+    expect(() => nb.updateTagSchema('book', [{ key: 'x', label: 'X', type: 'wat' }])).toThrow(/invalid type/);
+
+    const schema = nb.updateTagSchema('book', [...nb.getTag('book')!.fields, { label: 'Shelf', key: 'shelf', type: 'text' }]);
+    expect(schema.fields.map((f) => f.key)).toEqual(['author', 'status', 'rating', 'shelf']);
+    expect(nb.getEntity('book-hobbit')?.fields).toMatchObject({
+      author: before.fields.author,
+      status: before.fields.status,
+      rating: before.fields.rating,
+      shelf: '',
+    });
+    const slim = nb.updateTagSchema('book', [{ label: 'Status', key: 'status', type: 'choice', options: ['Up next', 'Reading', 'Finished'] }]);
+    expect(slim.fields.map((f) => f.key)).toEqual(['status']);
+    expect(nb.getEntity('book-hobbit')?.fields).toEqual({ status: 'Up next' });
+  });
+});
+
 describe('exports', () => {
   it('renders markdown and json and writes both files', () => {
     const md = nb.exportMarkdown();

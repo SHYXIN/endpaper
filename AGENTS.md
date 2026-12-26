@@ -28,6 +28,7 @@ Run `pnpm typecheck` and the relevant tests after each change. Run `pnpm test:e2
 - Tag names are normalized to lowercase without `#`. Unknown tags are created with an empty field list.
 - Sidebar tag buttons and document tag pills open the table for that tag. `TableView` and `BoardView` accept any tag schema. `BoardView` groups by the first choice field in the schema.
 - Page create, rename, and delete append `create_page`, `rename_page`, or `delete_page` to `op_log`. A deleted page stores a full subtree snapshot so undo restores its blocks and entity fields.
+- Tag schema edits append `update_tag_schema` with old and new field lists plus entity field snapshots, so undo restores both the schema and the field values.
 - `README_ROWS` in `packages/core/src/db.ts`, the `readme` table, and the README table list must agree.
 - MCP tool names and the six-tool list are a contract. Update `packages/mcp/src/server.ts`, `README.md`, and tests together.
 - MCP uses stdio only. Write logs to stderr, never stdout.

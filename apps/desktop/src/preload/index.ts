@@ -45,6 +45,8 @@ const api = {
     ipcRenderer.invoke('endpaper:setConnectionPolicy', name, policy),
   deleteConnection: (name: string): Promise<{ state: NotebookState }> =>
     ipcRenderer.invoke('endpaper:deleteConnection', name),
+  updateTagSchema: (tagName: string, fields: unknown): Promise<{ state: NotebookState }> =>
+    ipcRenderer.invoke('endpaper:updateTagSchema', tagName, fields),
   exportNotebook: (): Promise<{ state: NotebookState; files: ExportResult }> =>
     ipcRenderer.invoke('endpaper:exportNotebook'),
   getRevision: (): Promise<number> => ipcRenderer.invoke('endpaper:getRevision'),

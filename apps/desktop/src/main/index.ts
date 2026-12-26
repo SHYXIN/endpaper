@@ -67,6 +67,10 @@ function registerIpc(): void {
     nb().deleteConnection(name);
     return { state: nb().getState() };
   });
+  ipcMain.handle('endpaper:updateTagSchema', (_event, tagName: string, fields: unknown) => {
+    nb().updateTagSchema(tagName, fields);
+    return { state: nb().getState() };
+  });
   ipcMain.handle('endpaper:exportNotebook', () => {
     const files = nb().exportToFiles();
     return { state: nb().getState(), files };

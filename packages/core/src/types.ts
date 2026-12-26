@@ -75,7 +75,8 @@ export type OpAction =
   | 'move_block'
   | 'create_page'
   | 'rename_page'
-  | 'delete_page';
+  | 'delete_page'
+  | 'update_tag_schema';
 
 export type OpStatus = 'applied' | 'pending' | 'rejected' | 'reverted';
 

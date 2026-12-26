@@ -6,6 +6,7 @@ import { ConnectionsDrawer } from './components/ConnectionsDrawer';
 import { FieldDialog } from './components/FieldDialog';
 import { HistoryDrawer } from './components/HistoryDrawer';
 import { TableView } from './components/TableView';
+import { TagSettingsDialog } from './components/TagSettingsDialog';
 import { BlockEditor } from './editor/BlockEditor';
 import { EditorContext, type EditorContextValue } from './editor/EditorContext';
 
@@ -30,6 +31,7 @@ export function App() {
   const [dialogEntityId, setDialogEntityId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [connectionsOpen, setConnectionsOpen] = useState(false);
+  const [tagSettingsTag, setTagSettingsTag] = useState<string | null>(null);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
   const [toast, setToast] = useState<string | null>(null);
   const [bootError, setBootError] = useState('');
@@ -337,6 +339,7 @@ export function App() {
   const entityMap = useMemo(() => new Map((state?.entities ?? []).map((entity) => [entity.id, entity])), [state]);
   const dialogEntity = dialogEntityId ? state?.entities.find((entity) => entity.id === dialogEntityId) ?? null : null;
   const dialogSchema = dialogEntity ? state?.tags.find((tag) => tag.name === dialogEntity.tag) ?? null : null;
+  const tagSettingsSchema = tagSettingsTag ? state?.tags.find((tag) => tag.name === tagSettingsTag) ?? null : null;
   const pendingCount = state ? state.ops.filter((op) => op.status === 'pending').length : 0;
 
   const editorContext = useMemo<EditorContextValue>(
@@ -621,6 +624,7 @@ export function App() {
                 key={activeSchema.name}
                 entities={activeEntities}
                 schema={activeSchema}
+                onOpenTagSettings={() => setTagSettingsTag(activeSchema.name)}
                 onPatchField={async (entityId, field, value) => {
                   await patchEntity(entityId, { [field]: value });
                 }}
@@ -631,7 +635,12 @@ export function App() {
 
           {view === 'board' && activeSchema ? (
             <div className="data-wrap">
-              <BoardView key={activeSchema.name} entities={activeEntities} schema={activeSchema} />
+              <BoardView
+                key={activeSchema.name}
+                entities={activeEntities}
+                schema={activeSchema}
+                onOpenTagSettings={() => setTagSettingsTag(activeSchema.name)}
+              />
             </div>
           ) : null}
         </div>
@@ -668,6 +677,19 @@ export function App() {
           onClose={() => setDialogEntityId(null)}
           onSave={async (patch) => {
             await patchEntity(dialogEntity.id, patch);
+          }}
+        />
+      ) : null}
+
+      {tagSettingsSchema ? (
+        <TagSettingsDialog
+          key={tagSettingsSchema.name}
+          schema={tagSettingsSchema}
+          onClose={() => setTagSettingsTag(null)}
+          onSave={async (fields) => {
+            const res = await window.endpaper.updateTagSchema(tagSettingsSchema.name, fields);
+            applyState(res.state);
+            setTagSettingsTag(null);
           }}
         />
       ) : null}

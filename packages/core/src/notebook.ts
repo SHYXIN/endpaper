@@ -7,8 +7,10 @@ import { exportJson, exportMarkdown, type ExportSnapshot } from './export.js';
 import {
   BLOCK_KINDS,
   DEFAULT_TAGS,
+  coerceFieldValue,
   defaultFieldsFor,
   emptyTagSchema,
+  normalizeTagFields,
   sameJson,
   validatePatch,
 } from './schema.js';
@@ -21,6 +23,7 @@ import type {
   EditorBlock,
   EntityRecord,
   ExportResult,
+  FieldDef,
   NotebookState,
   OpAction,
   OpRecord,
@@ -328,6 +331,53 @@ export class Notebook {
       .prepare('INSERT INTO tags (name, icon, color, schema_json) VALUES (?, ?, ?, ?)')
       .run(schema.name, schema.icon, schema.color, JSON.stringify(schema.fields));
     return schema;
+  }
+
+  updateTagSchema(tagName: string, fieldsInput: unknown, actor: Actor = HUMAN): TagSchema {
+    return this.tx(() => {
+      const name = normalizeTagName(tagName);
+      const existing = this.getTagOrThrow(name);
+      const nextFields = normalizeTagFields(fieldsInput);
+      if (sameJson(existing.fields, nextFields)) return existing;
+      const nextSchema: TagSchema = { ...existing, fields: nextFields };
+      const defaults = defaultFieldsFor(nextSchema);
+      const oldEntities: Record<string, Record<string, unknown>> = {};
+      const newEntities: Record<string, Record<string, unknown>> = {};
+      for (const entity of this.listEntities({ tag: name, limit: 100000 })) {
+        oldEntities[entity.id] = entity.fields;
+        const merged: Record<string, unknown> = {};
+        for (const def of nextFields) {
+          const value = entity.fields[def.key];
+          if (value === undefined) merged[def.key] = defaults[def.key];
+          else {
+            try {
+              merged[def.key] = coerceFieldValue(def, value);
+            } catch {
+              merged[def.key] = defaults[def.key];
+            }
+          }
+        }
+        newEntities[entity.id] = merged;
+      }
+      const oldValue = { fields: existing.fields, entities: oldEntities };
+      const newValue = { fields: nextFields, entities: newEntities };
+      this.insertOp({
+        actor,
+        action: 'update_tag_schema',
+        targetTable: 'tags',
+        targetId: name,
+        field: null,
+        oldValue,
+        newValue,
+        status: 'applied',
+        batchId: randomUUID(),
+      });
+      this.applyDirection(
+        { action: 'update_tag_schema', targetTable: 'tags', targetId: name, field: null, oldValue, newValue },
+        'forward',
+      );
+      return nextSchema;
+    });
   }
 
   /* ------------------------------------------------------------------ */
@@ -1018,6 +1068,11 @@ export class Notebook {
         const snap = oldValue as PageSnapshot | null;
         return `${actor} deleted page "${truncate(String(snap?.page?.text ?? row.target_id), 40)}" with ${snap?.blocks?.length ?? 0} blocks`;
       }
+      case 'update_tag_schema': {
+        const before = oldValue as { fields?: unknown[] } | null;
+        const after = newValue as { fields?: unknown[] } | null;
+        return `${actor} updated the fields of #${row.target_id} (${before?.fields?.length ?? 0} to ${after?.fields?.length ?? 0} fields)`;
+      }
       default:
         return `${actor} changed ${row.target_id}`;
     }
@@ -1199,6 +1254,37 @@ export class Notebook {
                 .run(block.id, block.tag, JSON.stringify(fields));
             }
           }
+        }
+        break;
+      }
+      case 'update_tag_schema': {
+        const payload = value as { fields: FieldDef[]; entities?: Record<string, Record<string, unknown>> } | null;
+        if (!payload || !Array.isArray(payload.fields)) throw new Error('Invalid tag schema change');
+        const result = this.db
+          .prepare('UPDATE tags SET schema_json = ? WHERE name = ?')
+          .run(JSON.stringify(payload.fields), op.targetId);
+        if (Number(result.changes) === 0) throw new Error(`Tag not found: #${op.targetId}`);
+        const schema = this.getTagOrThrow(op.targetId);
+        const defaults = defaultFieldsFor(schema);
+        const snapshots = payload.entities ?? {};
+        const rows = this.db
+          .prepare('SELECT id, fields_json FROM entities WHERE tag = ?')
+          .all(op.targetId) as unknown as EntityRow[];
+        for (const row of rows) {
+          const base = snapshots[row.id] ?? (parseJson<Record<string, unknown>>(row.fields_json) ?? {});
+          const next: Record<string, unknown> = {};
+          for (const def of payload.fields) {
+            const val = base[def.key];
+            if (val === undefined) next[def.key] = defaults[def.key];
+            else {
+              try {
+                next[def.key] = coerceFieldValue(def, val);
+              } catch {
+                next[def.key] = defaults[def.key];
+              }
+            }
+          }
+          this.db.prepare('UPDATE entities SET fields_json = ? WHERE id = ?').run(JSON.stringify(next), row.id);
         }
         break;
       }

@@ -31,6 +31,7 @@ export const DEFAULT_TAGS: TagSchema[] = [
 ];
 
 export const BLOCK_KINDS = ['paragraph', 'heading', 'bullet', 'task'] as const;
+export const FIELD_TYPES = ['text', 'number', 'choice', 'rating', 'checkbox'] as const;
 
 export function emptyTagSchema(name: string): TagSchema {
   return { name, icon: 'tag', color: 'gray', fields: [] };
@@ -101,4 +102,40 @@ export function validatePatch(tag: TagSchema, patch: Record<string, unknown>): R
 
 export function sameJson(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
+}
+
+export function normalizeTagFields(raw: unknown): FieldDef[] {
+  if (!Array.isArray(raw)) throw new Error('Fields must be an array');
+  if (raw.length > 40) throw new Error('A tag can have at most 40 fields');
+  const seen = new Set<string>();
+  const fields: FieldDef[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) throw new Error(`Field ${i + 1} must be an object`);
+    const source = item as Record<string, unknown>;
+    const label = String(source.label ?? '').trim();
+    if (!label) throw new Error(`Field ${i + 1} needs a label`);
+    if (label.length > 60) throw new Error(`Field label is too long: ${label.slice(0, 20)}...`);
+    const key = String(source.key ?? '').trim();
+    if (!/^[a-zA-Z][a-zA-Z0-9_]{0,39}$/.test(key)) {
+      throw new Error(`Field key "${key}" must start with a letter and use letters, digits, or underscores`);
+    }
+    if (seen.has(key)) throw new Error(`Duplicate field key: ${key}`);
+    seen.add(key);
+    const type = String(source.type ?? '') as FieldDef['type'];
+    if (!(FIELD_TYPES as readonly string[]).includes(type)) throw new Error(`Field "${key}" has an invalid type`);
+    const def: FieldDef = { key, label, type };
+    if (type === 'choice') {
+      if (!Array.isArray(source.options)) throw new Error(`Choice field "${key}" needs at least one option`);
+      const options = [...new Set(source.options.map((option) => String(option ?? '').trim()).filter(Boolean))];
+      if (options.length === 0) throw new Error(`Choice field "${key}" needs at least one option`);
+      if (options.length > 40) throw new Error(`Choice field "${key}" has too many options`);
+      def.options = options;
+      def.default = options[0];
+    } else if (source.default !== undefined) {
+      def.default = coerceFieldValue(def, source.default) as string | number | boolean;
+    }
+    fields.push(def);
+  }
+  return fields;
 }

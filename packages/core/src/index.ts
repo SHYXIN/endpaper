@@ -2,10 +2,12 @@ export { Notebook } from './notebook.js';
 export {
   DEFAULT_TAGS,
   BLOCK_KINDS,
+  FIELD_TYPES,
   emptyTagSchema,
   defaultFieldsFor,
   coerceFieldValue,
   validatePatch,
+  normalizeTagFields,
   sameJson,
 } from './schema.js';
 export { openDatabase, migrate, README_ROWS } from './db.js';

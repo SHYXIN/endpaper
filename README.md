@@ -13,6 +13,7 @@ Status: **v0.1 alpha** under AGPL-3.0. Sync, sharing, and packaging are not in t
 - Typing `#tag` at the end of a block turns that block into an entity. The seeded tags `#book`, `#task`, and `#project` carry typed fields.
 - Edit a field from the chip dialog in the document or from the table. Both views read and write the same row.
 - Every tag in the sidebar opens a table and a board. Table view sorts by any column and filters by text. Board view groups entities by the tag's first choice field, such as `Status`, and filters by text.
+- **Tag settings** in Table or Board view adds, removes, and changes typed fields for any tag. Schema changes are logged in History and can be undone.
 - Append-only change log with per-change undo. History lists changes from you and from agents.
 - Pages can be created, renamed, and deleted. Page changes are logged and undoable.
 - Local stdio MCP server with six tools. Agent writes use a named connection, are attributed in History, and wait for approval by default.
@@ -57,6 +58,7 @@ In the sidebar, hover a page and use the pencil button to rename it or the cross
 - Click a tag pill in the document or a tag in the sidebar to open that tag's table. Switch between **Table** and **Board** for the same tag.
 - In **Table** view, edit text fields and choice fields directly in cells. Click a column header to sort. Use the filter box to narrow rows. The table updates the same entity that the document chip shows.
 - In **Board** view, use the filter box to narrow cards.
+- Open **Tag settings** from Table or Board view to add or change fields for the active tag. A new tag created by typing `#idea` starts with no fields until you add them here.
 
 ## Connect an agent with MCP
 
@@ -148,23 +150,24 @@ pnpm verify        # runs both
 pnpm typecheck     # tsc for core, MCP, and desktop
 ```
 
-On 2026-12-26, `pnpm test` passed 14 core tests and 6 MCP tests. `pnpm test:e2e` passed 9 checks with zero console errors. The E2E script covers these points:
+On 2026-12-26, `pnpm test` passed 16 core tests and 6 MCP tests. `pnpm test:e2e` passed 10 checks with zero console errors. The E2E script covers these points:
 
 1. The app boots offline from one local SQLite file and the `readme` table lists all six tables.
 2. **Enter** adds a block, **Tab** indents it, the saved row stores the new parent, and the fold arrow hides and restores the child.
 3. Typing `Dune #book` creates a `#book` entity with default fields. Editing `Status` in the chip dialog updates the table. Editing `Status` in the table updates the document chip.
 4. A task tag pill opens the `#task` table and board with the expected counts. The `#book` table filters, sorts with `aria-sort`, and restores all rows. The board groups by `Status` and filters cards.
 5. A new page accepts text, renames from the sidebar, deletes with confirmation, and returns with its block content after **Undo this** in History.
-6. A connection added through the UI defaults to approval. The MCP server reads entities. A queued agent change waits in History, then applies after **Approve**.
-7. A direct connection applies an agent change at once. History shows the agent name, **Undo this** restores the old value, and an agent-created entity appears in the document.
-8. Export writes Markdown and JSON files under `Exports/` with the expected blocks and entities.
+6. A new `#idea` entity opens its table. **Tag settings** adds a choice field and a number field, existing entities get defaults, the table edits the new field, and the document chip shows the change.
+7. A connection added through the UI defaults to approval. The MCP server reads entities. A queued agent change waits in History, then applies after **Approve**.
+8. A direct connection applies an agent change at once. History shows the agent name, **Undo this** restores the old value, and an agent-created entity appears in the document.
+9. Export writes Markdown and JSON files under `Exports/` with the expected blocks and entities.
 
 The E2E run writes screenshots to `apps/desktop/e2e-artifacts/` (ignored by git). The README uses copies in `docs/screenshots/`.
 
 ## Known limits and next steps
 
 - Sync, sharing, and a web app are not built. The first sync target is self-hosted sync with end-to-end encryption and the same History approval flow.
-- Custom tags start with no fields. The UI cannot edit tag schemas yet.
+- Tags cannot be renamed or deleted yet. A new custom tag starts with no fields until you add them in **Tag settings**.
 - Custom tags with no fields have only a Name column in Table and a single All column in Board.
 - Pages cannot be reordered yet.
 - Undoing a delete restores that block alone. Deleting a parent logs one undo entry per descendant. Undoing a block creation that later gained children removes the children too, with no separate undo entry for each child.
