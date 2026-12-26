@@ -34,6 +34,7 @@ export function App() {
   const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
   const [syncConfig, setSyncConfig] = useState<SyncConfigView | null>(null);
+  const [syncConflict, setSyncConflict] = useState<string | null>(null);
   const [tagSettingsTag, setTagSettingsTag] = useState<string | null>(null);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
   const [toast, setToast] = useState<string | null>(null);
@@ -47,6 +48,9 @@ export function App() {
   const editSeqRef = useRef(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelRenameRef = useRef(false);
+  const syncInFlightRef = useRef(false);
+  const autoSyncBlockedRef = useRef(false);
+  const conflictNotifiedRef = useRef<string | null>(null);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -341,6 +345,9 @@ export function App() {
       const res = await window.endpaper.configureSync(input);
       applyState(res.state);
       setSyncConfig(res.config);
+      autoSyncBlockedRef.current = false;
+      conflictNotifiedRef.current = null;
+      setSyncConflict(null);
     },
     [applyState],
   );
@@ -349,6 +356,9 @@ export function App() {
     const res = await window.endpaper.disableSync();
     applyState(res.state);
     setSyncConfig(res.config);
+    autoSyncBlockedRef.current = false;
+    conflictNotifiedRef.current = null;
+    setSyncConflict(null);
   }, [applyState]);
 
   const reloadAfterSync = useCallback(
@@ -372,13 +382,33 @@ export function App() {
       if (pendingSaveRef.current || saveTimerRef.current) {
         await new Promise((resolve) => setTimeout(resolve, 450));
       }
-      const res = await window.endpaper.syncNow(force ? { force } : {});
-      setSyncConfig(res.config);
-      await reloadAfterSync(res.state);
-      return res.result;
+      syncInFlightRef.current = true;
+      try {
+        const res = await window.endpaper.syncNow(force ? { force } : {});
+        setSyncConfig(res.config);
+        if (res.result.action === 'conflict') {
+          autoSyncBlockedRef.current = true;
+          conflictNotifiedRef.current = res.result.message;
+          setSyncConflict(res.result.message);
+        } else {
+          autoSyncBlockedRef.current = false;
+          conflictNotifiedRef.current = null;
+          setSyncConflict(null);
+        }
+        await reloadAfterSync(res.state);
+        return res.result;
+      } finally {
+        syncInFlightRef.current = false;
+      }
     },
     [reloadAfterSync],
   );
+
+  const handleSetAutoSync = useCallback(async (enabled: boolean) => {
+    const res = await window.endpaper.setSyncAutoSync(enabled);
+    setSyncConfig(res.config);
+    if (enabled) autoSyncBlockedRef.current = false;
+  }, []);
 
   const activeSchema: TagSchema | null = useMemo(() => {
     if (!state) return null;
@@ -412,6 +442,40 @@ export function App() {
     }),
     [entityMap, state?.tags, patchEntity, showToast],
   );
+
+  useEffect(() => {
+    if (!syncConfig?.configured || syncConfig.autoSync === false) return;
+    const interval = Math.max(250, info?.syncIntervalMs ?? 15000);
+    const timer = setInterval(async () => {
+      if (syncInFlightRef.current || autoSyncBlockedRef.current) return;
+      if (pendingSaveRef.current || saveTimerRef.current) return;
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && active.closest('input, select, textarea, .endpaper-editor')) return;
+      syncInFlightRef.current = true;
+      try {
+        const res = await window.endpaper.syncNow({});
+        setSyncConfig(res.config);
+        if (res.result.action === 'conflict') {
+          autoSyncBlockedRef.current = true;
+          setSyncConflict(res.result.message);
+          if (conflictNotifiedRef.current !== res.result.message) {
+            conflictNotifiedRef.current = res.result.message;
+            showToast(`Sync conflict: ${res.result.message}`);
+          }
+        } else if (res.result.action === 'pulled' || res.result.action === 'pushed') {
+          autoSyncBlockedRef.current = false;
+          conflictNotifiedRef.current = null;
+          setSyncConflict(null);
+          await reloadAfterSync(res.state);
+        }
+      } catch {
+        // Auto-sync retries on the next tick and stays quiet on transient errors.
+      } finally {
+        syncInFlightRef.current = false;
+      }
+    }, interval);
+    return () => clearInterval(timer);
+  }, [syncConfig?.configured, syncConfig?.autoSync, info?.syncIntervalMs, reloadAfterSync, showToast]);
 
   if (bootError) {
     return (
@@ -628,7 +692,11 @@ export function App() {
             </span>
             <button type="button" className="top-btn" data-testid="sync-button" onClick={() => setSyncOpen(true)}>
               Sync
-              {syncConfig?.configured ? <span className="sync-on-dot" aria-label="Sync enabled" /> : null}
+              {syncConflict ? (
+                <span className="sync-alert-dot" aria-label="Sync conflict" />
+              ) : syncConfig?.configured ? (
+                <span className="sync-on-dot" aria-label="Sync enabled" />
+              ) : null}
             </button>
             <button type="button" className="top-btn" data-testid="export-button" onClick={() => void handleExport()}>
               Export MD + JSON
@@ -646,6 +714,17 @@ export function App() {
             </button>
           </div>
         </header>
+
+        {syncConflict ? (
+          <div className="sync-banner" role="alert" data-testid="sync-conflict-banner">
+            <span>Sync needs attention: {syncConflict}</span>
+            <span className="sync-banner-actions">
+              <button type="button" className="btn-small primary" data-testid="sync-banner-open" onClick={() => setSyncOpen(true)}>
+                Open Sync
+              </button>
+            </span>
+          </div>
+        ) : null}
 
         <div className="stage">
           {view === 'doc' ? (
@@ -728,10 +807,12 @@ export function App() {
       {syncOpen ? (
         <SyncDrawer
           config={syncConfig}
+          syncIntervalMs={info?.syncIntervalMs ?? 15000}
           onClose={() => setSyncOpen(false)}
           onConfigure={handleConfigureSync}
           onDisable={handleDisableSync}
           onSync={handleSyncNow}
+          onSetAutoSync={handleSetAutoSync}
         />
       ) : null}
 

@@ -92,9 +92,15 @@ export function getSyncConfigView(notebook: Notebook): SyncConfigView {
     notebookId: state.notebookId,
     deviceId: state.deviceId,
     hasToken: Boolean(state.token),
+    autoSync: state.autoSync !== '0',
     baseRemoteRevision: Number(state.baseRemoteRevision || 0),
     lastSyncedAt: state.lastSyncedAt || null,
   };
+}
+
+export function setSyncAutoSync(notebook: Notebook, enabled: boolean): SyncConfigView {
+  notebook.setSyncStateValues({ autoSync: enabled ? '1' : '0' });
+  return getSyncConfigView(notebook);
 }
 
 export function configureSync(notebook: Notebook, input: SyncConfigInput): SyncConfigView {
@@ -113,6 +119,7 @@ export function configureSync(notebook: Notebook, input: SyncConfigInput): SyncC
     token: input.token?.trim() || null,
     key: deriveSyncKey(passphrase, notebookId),
     deviceId,
+    autoSync: existing.autoSync ?? '1',
     baseRemoteRevision: '0',
     baseLocalHash: '',
     baseSnapshot: null,
@@ -127,6 +134,7 @@ export function disableSync(notebook: Notebook): SyncConfigView {
     notebookId: null,
     token: null,
     key: null,
+    autoSync: null,
     baseRemoteRevision: null,
     baseLocalHash: null,
     baseSnapshot: null,

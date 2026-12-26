@@ -18,7 +18,7 @@ Status: **v0.2 alpha** under AGPL-3.0. Self-hosted encrypted sync is in. Sharing
 - Pages can be created, renamed, and deleted. Page changes are logged and undoable.
 - Local stdio MCP server with six tools. Agent writes use a named connection, are attributed in History, and wait for approval by default.
 - Export the whole notebook to Markdown and JSON. The SQLite file includes a `readme` table that describes each table.
-- Optional self-hosted sync over encrypted snapshots. The server stores ciphertext only. **Sync now** pushes, pulls, or reports a conflict.
+- Optional self-hosted sync over encrypted snapshots. The server stores ciphertext only. **Sync now** pushes, pulls, or reports a conflict. Auto-sync runs on a timer while the app is open, and a conflict shows a banner under the top bar.
 
 ![Table view](docs/screenshots/table.png)
 ![Board view](docs/screenshots/board.png)
@@ -119,6 +119,7 @@ Endpaper syncs a notebook as one encrypted snapshot per revision. The server sto
 
 ![Sync drawer reporting a conflict](docs/screenshots/sync-conflict.png)
 ![Sync drawer after an automatic field merge](docs/screenshots/sync-merged.png)
+![Conflict banner raised by auto-sync](docs/screenshots/sync-conflict-banner.png)
 
 ### Run the sync server
 
@@ -132,13 +133,13 @@ The server listens on `127.0.0.1` by default. For remote devices, set `--host 0.
 
 1. Click **Sync** in the top bar.
 2. Enter the server URL, a notebook id, a passphrase of at least 8 characters, and the optional bearer token.
-3. Click **Enable sync**, then **Sync now**. On an empty server this pushes the local notebook as revision 1.
+3. Click **Enable sync**. Auto-sync pushes the local notebook as revision 1 on the next tick, or click **Sync now** to push immediately.
 
 ### Join from a second device
 
 1. Open a separate local notebook, on another computer or through another `ENDPAPER_NOTEBOOK` file.
 2. Open **Sync** and enter the same server URL, notebook id, passphrase, and token.
-3. Click **Enable sync**, then **Sync now**. The fresh notebook reports a conflict because its seed differs from the remote snapshot.
+3. Click **Enable sync**. The fresh notebook reports a conflict because its seed differs from the remote snapshot. The conflict appears in the Sync panel or in the banner under the top bar.
 4. Click **Pull remote (replace local)** to replace the local state with the remote snapshot.
 
 ### Sync rules
@@ -146,7 +147,9 @@ The server listens on `127.0.0.1` by default. For remote devices, set `--host 0.
 - **Sync now** pushes when only the local snapshot changed, pulls when only the remote revision changed, and reports up to date when neither changed.
 - When both sides changed, **Sync now** runs a three-way merge against the last synced snapshot. Edits to different fields, different blocks, and different pages merge automatically. New ops from both devices get fresh op ids when their local integer ids collide.
 - When both sides changed the same field to different values, changed a row on one side while deleting it on the other, or changed older change-log rows, **Sync now** reports a conflict and changes nothing. Choose **Pull remote (replace local)** or **Push local (overwrite remote)**.
-- Sync runs only when you click **Sync now**. There is no automatic background sync in this version.
+- **Auto-sync** is on by default once sync is configured. It runs the same push, pull, and merge logic on a timer while the app is open. The default interval is 15 seconds; set `ENDPAPER_SYNC_INTERVAL_MS` on the desktop app to change it. A tick is skipped while you type in the editor, a table field, or another input.
+- When auto-sync meets a conflict, a banner appears under the top bar and the Sync button shows a red dot. The banner's **Open Sync** button opens the conflict actions. Auto-sync pauses on that conflict until you resolve it with **Pull remote** or **Push local**.
+- The Sync panel has an **Auto-sync** checkbox to turn the timer off on this device. Auto-sync runs only while the desktop app is open.
 - Each push sends `baseRevision`. The server returns HTTP 409 when the stored revision moved, which prevents a silent overwrite.
 - A pull or push replaces the whole notebook state. Pages, blocks, entities, tags, change log, connections, and pending approvals move together. Sync settings stay local.
 
@@ -222,13 +225,13 @@ On 2026-12-26, `pnpm test` passed 35 tests: 16 core, 6 MCP, and 13 sync. `pnpm t
 7. A connection added through the UI defaults to approval. The MCP server reads entities. A queued agent change waits in History, then applies after **Approve**.
 8. A direct connection applies an agent change at once. History shows the agent name, **Undo this** restores the old value, and an agent-created entity appears in the document.
 9. Export writes Markdown and JSON files under `Exports/` with the expected blocks and entities.
-10. The Sync panel pushes an encrypted snapshot to a real server. A second device pulls it, edits an entity, and pushes the edit. The app pulls that edit. Concurrent edits to different fields auto-merge, including colliding op ids. Concurrent edits to the same field report a conflict that **Pull remote** resolves. The server payload contains no notebook plaintext.
+10. Auto-sync pushes an encrypted snapshot to a real server without a manual click. A second device pulls it, edits an entity, and pushes the edit. The app pulls that edit. Concurrent edits to different fields auto-merge, including colliding op ids. Concurrent edits to the same field report a conflict that **Pull remote** resolves. Auto-sync pulls a later device edit and raises a conflict banner for a same-field clash; **Open Sync** plus **Pull remote** clears it. The server payload contains no notebook plaintext.
 
 The E2E run writes screenshots to `apps/desktop/e2e-artifacts/` (ignored by git). The README uses copies in `docs/screenshots/`.
 
 ## Known limits and next steps
 
-- Sync runs only when you click **Sync now**. It has no background timer or file watcher yet.
+- Auto-sync runs on a timer only while the desktop app is open. A closed app does not sync in the background.
 - Auto-merge covers edits to different fields, blocks, and pages. Same-field edits with different values, delete-versus-edit cases, and changes to older op log rows still raise a conflict that requires **Push local** or **Pull remote**.
 - The sync server uses one optional shared bearer token. It has no user accounts, per-notebook ACLs, or built-in TLS. The server keeps every revision row and does not prune old snapshots yet.
 - Sharing, a web app, and mobile apps are not built.

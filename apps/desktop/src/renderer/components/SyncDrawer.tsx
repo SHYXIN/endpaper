@@ -3,10 +3,12 @@ import type { SyncConfigInput, SyncConfigView, SyncResult } from '@endpaper/core
 
 interface Props {
   config: SyncConfigView | null;
+  syncIntervalMs: number;
   onClose: () => void;
   onConfigure: (input: SyncConfigInput) => Promise<void>;
   onDisable: () => Promise<void>;
   onSync: (force?: 'push' | 'pull') => Promise<SyncResult>;
+  onSetAutoSync: (enabled: boolean) => Promise<void>;
 }
 
 function timeLabel(value: string | null | undefined): string {
@@ -15,7 +17,11 @@ function timeLabel(value: string | null | undefined): string {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
-export function SyncDrawer({ config, onClose, onConfigure, onDisable, onSync }: Props) {
+function intervalLabel(ms: number): string {
+  return ms < 1000 ? `${ms}ms` : `${Math.round(ms / 1000)}s`;
+}
+
+export function SyncDrawer({ config, syncIntervalMs, onClose, onConfigure, onDisable, onSync, onSetAutoSync }: Props) {
   const [serverUrl, setServerUrl] = useState(config?.serverUrl ?? 'http://127.0.0.1:8787');
   const [notebookId, setNotebookId] = useState(config?.notebookId ?? `nb-${Math.random().toString(36).slice(2, 10)}`);
   const [passphrase, setPassphrase] = useState('');
@@ -172,6 +178,16 @@ export function SyncDrawer({ config, onClose, onConfigure, onDisable, onSync }: 
                 Push local (overwrite remote)
               </button>
             </div>
+            <label className="sync-auto">
+              <input
+                type="checkbox"
+                data-testid="sync-auto"
+                checked={config?.autoSync !== false}
+                disabled={busy}
+                onChange={(event) => void run(() => onSetAutoSync(event.target.checked))}
+              />
+              <span>Auto-sync every {intervalLabel(syncIntervalMs)} while Endpaper is open</span>
+            </label>
             {result ? (
               <p className={`sync-result action-${result.action}`} data-testid="sync-status" data-action={result.action} role="status">
                 {result.message}

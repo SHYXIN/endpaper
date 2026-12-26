@@ -84,6 +84,9 @@ function registerIpc(): void {
     const result = await nb().syncNow(options);
     return { result, config: nb().getSyncConfig(), state: nb().getState() };
   });
+  ipcMain.handle('endpaper:setSyncAutoSync', (_event, enabled: boolean) => {
+    return { config: nb().setSyncAutoSync(enabled) };
+  });
   ipcMain.handle('endpaper:exportNotebook', () => {
     const files = nb().exportToFiles();
     return { state: nb().getState(), files };
@@ -92,10 +95,13 @@ function registerIpc(): void {
   ipcMain.handle('endpaper:getInfo', () => {
     const root = path.resolve(__dirname, '../../../..');
     const mcpCliPath = path.join(root, 'packages', 'mcp', 'dist', 'cli.js');
+    const rawInterval = Number(process.env.ENDPAPER_SYNC_INTERVAL_MS ?? 15000);
+    const syncIntervalMs = Number.isFinite(rawInterval) && rawInterval >= 200 ? Math.floor(rawInterval) : 15000;
     return {
       notebookPath: nb().filePath,
       mcpCliPath,
       mcpExists: existsSync(mcpCliPath),
+      syncIntervalMs,
     };
   });
 }

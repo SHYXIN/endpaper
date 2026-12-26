@@ -22,6 +22,7 @@ const notebookPath = path.join(tmp, 'Notebook.sqlite');
 const env = Object.fromEntries(Object.entries(process.env).filter(([, value]) => value !== undefined));
 delete env.ELECTRON_RUN_AS_NODE;
 env.ENDPAPER_NOTEBOOK = notebookPath;
+env.ENDPAPER_SYNC_INTERVAL_MS = '400';
 
 const results = [];
 const consoleErrors = [];
@@ -556,11 +557,15 @@ try {
       await page.waitForSelector('[data-testid="sync-now"]');
       expect((await page.locator('[data-testid="sync-info-server"]').textContent())?.trim() === server.url, 'sync drawer did not show the configured server');
 
-      await page.locator('[data-testid="sync-now"]').click();
-      const firstStatus = await waitFor(async () => {
-        const text = (await page.locator('[data-testid="sync-status"]').textContent())?.trim();
-        return text && text.includes('Pushed') ? text : null;
-      }, 'first sync should push the local notebook');
+      const serverMeta = async () =>
+        (await (await fetch(`${server.url}/v1/notebooks/e2e-sync-nb`, { headers: { authorization: `Bearer ${syncToken}` } })).json());
+      await waitFor(async () => (await serverMeta()).revision === 1, 'auto-sync should push revision 1 without a manual click');
+      await waitFor(async () => (await page.locator('[data-testid="sync-info-revision"]').textContent())?.trim() === '1', 'sync info did not show revision 1 after auto push');
+      const firstStatus = 'auto-sync pushed revision 1';
+      expect((await page.locator('[data-testid="sync-auto"]').isChecked()) === true, 'auto-sync should default to on');
+      await page.locator('[data-testid="sync-auto"]').click();
+      await waitFor(() => nb.getSyncConfig().autoSync === false, 'auto-sync toggle did not turn off');
+      await page.locator('[data-testid="sync-close"]').click();
       const latest = await (
         await fetch(`${server.url}/v1/notebooks/e2e-sync-nb/latest`, { headers: { authorization: `Bearer ${syncToken}` } })
       ).json();
@@ -582,6 +587,8 @@ try {
       deviceB.updateEntityFields('book-hobbit', { status: 'Finished', rating: 5 });
       const bPush = await deviceB.syncNow();
       expect(bPush.action === 'pushed' && bPush.remoteRevision === 2, `device B push=${JSON.stringify(bPush)}`);
+      await page.locator('[data-testid="sync-button"]').click();
+      await page.waitForSelector('[data-testid="sync-drawer"]');
       await page.locator('[data-testid="sync-now"]').click();
       const pullStatus = await waitFor(async () => {
         const text = (await page.locator('[data-testid="sync-status"]').textContent())?.trim();
@@ -649,7 +656,65 @@ try {
       const finalFields = readEntity('book-hobbit')?.fields;
       expect(finalFields?.author === 'Frank Herbert' && finalFields?.rating === 2, `final fields=${JSON.stringify(finalFields)}`);
       await waitFor(async () => (await statusSelect.inputValue()) === 'Reading', 'table did not refresh after force pull');
-      return { serverUrl: server.url, firstStatus, pullStatus, mergedStatus, conflictStatus, forcedStatus, serverRevision: 5 };
+
+      // Auto-sync pull while the app stays open.
+      await page.locator('[data-testid="sync-button"]').click();
+      await page.waitForSelector('[data-testid="sync-drawer"]');
+      await page.locator('[data-testid="sync-auto"]').click();
+      await waitFor(() => nb.getSyncConfig().autoSync === true, 'auto-sync did not turn on');
+      await page.locator('[data-testid="sync-close"]').click();
+      deviceB.updateEntityFields('book-hobbit', { author: 'Auto Merge Author' });
+      const bPush4 = await deviceB.syncNow();
+      expect(bPush4.action === 'pushed' && bPush4.remoteRevision === 6, `device B auto pull push=${JSON.stringify(bPush4)}`);
+      await waitFor(() => readEntity('book-hobbit')?.fields.author === 'Auto Merge Author', 'auto-sync did not pull the remote author', 8000);
+      await waitFor(async () => (await authorInput.inputValue()) === 'Auto Merge Author', 'table did not refresh after auto-sync pull', 8000);
+
+      // Auto-sync conflict banner, then manual resolution.
+      await page.locator('[data-testid="sync-button"]').click();
+      await page.waitForSelector('[data-testid="sync-drawer"]');
+      await page.locator('[data-testid="sync-auto"]').click();
+      await waitFor(() => nb.getSyncConfig().autoSync === false, 'auto-sync did not turn off before conflict check');
+      await page.locator('[data-testid="sync-close"]').click();
+      deviceB.updateEntityFields('book-hobbit', { rating: 3 });
+      const bPush5 = await deviceB.syncNow();
+      expect(bPush5.action === 'pushed' && bPush5.remoteRevision === 7, `device B auto conflict push=${JSON.stringify(bPush5)}`);
+      await ratingSelect.selectOption('5');
+      await waitFor(() => readEntity('book-hobbit')?.fields.rating === 5, 'local conflict rating edit did not save');
+      await page.locator('[data-testid="sync-button"]').click();
+      await page.waitForSelector('[data-testid="sync-drawer"]');
+      await page.locator('[data-testid="sync-auto"]').click();
+      await waitFor(() => nb.getSyncConfig().autoSync === true, 'auto-sync did not turn on for conflict check');
+      await page.locator('[data-testid="sync-close"]').click();
+      const banner = page.locator('[data-testid="sync-conflict-banner"]');
+      await banner.waitFor({ state: 'visible', timeout: 8000 });
+      const bannerText = (await banner.textContent()) ?? '';
+      expect(bannerText.includes('Conflict') && bannerText.includes('rating'), `conflict banner text=${bannerText}`);
+      expect((await page.locator('[data-testid="sync-button"] .sync-alert-dot').count()) === 1, 'sync button should show the conflict dot');
+      expect(readEntity('book-hobbit')?.fields.rating === 5, 'auto-sync conflict should not overwrite local state');
+      await shot('10b-sync-conflict-banner.png');
+      await page.locator('[data-testid="sync-banner-open"]').click();
+      await page.waitForSelector('[data-testid="sync-drawer"]');
+      await page.locator('[data-testid="sync-force-pull"]').click();
+      const resolvedStatus = await waitFor(async () => {
+        const text = (await page.locator('[data-testid="sync-status"]').textContent())?.trim();
+        return text && text.includes('Pulled') ? text : null;
+      }, 'force pull from banner should resolve the auto-sync conflict');
+      await waitFor(async () => (await page.locator('[data-testid="sync-conflict-banner"]').count()) === 0, 'conflict banner did not clear after resolution');
+      await page.locator('[data-testid="sync-close"]').click();
+      await waitFor(() => readEntity('book-hobbit')?.fields.rating === 3, 'force pull did not apply the remote rating');
+      await waitFor(async () => (await ratingSelect.inputValue()) === '3', 'table did not refresh after conflict resolution');
+      return {
+        serverUrl: server.url,
+        firstStatus,
+        pullStatus,
+        mergedStatus,
+        conflictStatus,
+        forcedStatus,
+        autoPullAuthor: readEntity('book-hobbit')?.fields.author,
+        autoConflictBanner: bannerText.trim(),
+        resolvedStatus,
+        serverRevision: 7,
+      };
     } finally {
       try {
         deviceB?.close();

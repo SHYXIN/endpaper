@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { openDatabase } from './db.js';
 import { exportJson, exportMarkdown, type ExportSnapshot } from './export.js';
-import { configureSync, disableSync, getSyncConfigView, syncNow } from './sync.js';
+import { configureSync, disableSync, getSyncConfigView, setSyncAutoSync, syncNow } from './sync.js';
 import {
   BLOCK_KINDS,
   DEFAULT_TAGS,
@@ -1536,6 +1536,10 @@ export class Notebook {
 
   disableSync(): SyncConfigView {
     return disableSync(this);
+  }
+
+  setSyncAutoSync(enabled: boolean): SyncConfigView {
+    return setSyncAutoSync(this, Boolean(enabled));
   }
 
   syncNow(options: { force?: 'push' | 'pull' } = {}): Promise<SyncResult> {

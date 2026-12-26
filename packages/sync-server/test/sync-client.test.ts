@@ -170,6 +170,10 @@ describe('core sync client with real server', () => {
     expect(() => a.configureSync({ serverUrl: 'ftp://example.com', notebookId: NOTEBOOK_ID, passphrase: PASSPHRASE })).toThrow(/http/);
     expect(() => a.configureSync({ serverUrl: handle.url, notebookId: 'bad id', passphrase: PASSPHRASE })).toThrow(/Notebook id/);
     configure(a, PASSPHRASE, 'wrong-token');
+    expect(a.getSyncConfig().autoSync).toBe(true);
+    expect(a.setSyncAutoSync(false).autoSync).toBe(false);
+    expect(a.getSyncConfig().autoSync).toBe(false);
+    expect(a.setSyncAutoSync(true).autoSync).toBe(true);
     await expect(a.syncNow()).rejects.toThrow(/401/);
     a.disableSync();
     expect(a.getSyncConfig().configured).toBe(false);

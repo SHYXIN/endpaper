@@ -21,6 +21,7 @@ export interface AppInfo {
   notebookPath: string;
   mcpCliPath: string;
   mcpExists: boolean;
+  syncIntervalMs: number;
 }
 
 const api = {
@@ -56,6 +57,8 @@ const api = {
   disableSync: (): Promise<{ config: SyncConfigView; state: NotebookState }> => ipcRenderer.invoke('endpaper:disableSync'),
   syncNow: (options?: { force?: 'push' | 'pull' }): Promise<{ result: SyncResult; config: SyncConfigView; state: NotebookState }> =>
     ipcRenderer.invoke('endpaper:syncNow', options),
+  setSyncAutoSync: (enabled: boolean): Promise<{ config: SyncConfigView }> =>
+    ipcRenderer.invoke('endpaper:setSyncAutoSync', enabled),
   exportNotebook: (): Promise<{ state: NotebookState; files: ExportResult }> =>
     ipcRenderer.invoke('endpaper:exportNotebook'),
   getRevision: (): Promise<number> => ipcRenderer.invoke('endpaper:getRevision'),

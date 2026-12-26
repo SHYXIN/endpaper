@@ -35,6 +35,7 @@ Run `pnpm typecheck` and the relevant tests after each change. Run `pnpm test:e2
 - Sync encryption uses scrypt with the notebook id as salt, AES-256-GCM with the notebook id as AAD, and deflate before encryption. The server stores opaque envelopes and must never receive the passphrase or plaintext.
 - `syncNow` without force pushes local-only changes, pulls remote-only changes, and runs a three-way merge against `sync_state.baseSnapshot` when both sides changed. Different fields, blocks, and pages merge. Same-field edits with different values, delete-versus-edit, and older op log edits return a conflict. Forced pull replaces local state. Forced push overwrites remote.
 - `packages/core/src/sync-merge.ts` owns the three-way merge. Remote-only new ops get fresh ids after colliding local ids, and `revert_of` and `reverted_by` references are remapped with them.
+- `sync_state.autoSync` is local only, defaults to on once sync is configured, and can be toggled from the Sync drawer. The desktop timer in `App.tsx` skips ticks while `sync_state` config is missing, auto-sync is off, a save is pending, the editor or an input has focus, or an unresolved auto-sync conflict is showing. `ENDPAPER_SYNC_INTERVAL_MS` overrides the 15 second interval for tests.
 - `README_ROWS` in `packages/core/src/db.ts`, the `readme` table, and the README table list must agree.
 - MCP tool names and the six-tool list are a contract. Update `packages/mcp/src/server.ts`, `README.md`, and tests together.
 - MCP uses stdio only. Write logs to stderr, never stdout.

@@ -170,6 +170,7 @@ export interface SyncConfigView {
   notebookId?: string;
   deviceId?: string;
   hasToken?: boolean;
+  autoSync?: boolean;
   baseRemoteRevision?: number;
   lastSyncedAt?: string | null;
 }
