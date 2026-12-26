@@ -1,0 +1,69 @@
+import type { EditorBlock, EntityRecord, PageInfo, TagSchema } from './types.js';
+
+export interface ExportSnapshot {
+  exportedAt: string;
+  tags: TagSchema[];
+  pages: PageInfo[];
+  blocksByPage: Record<string, EditorBlock[]>;
+  entities: EntityRecord[];
+}
+
+function fieldSummary(entity: EntityRecord | undefined, tag: TagSchema | undefined): string {
+  if (!entity) return '';
+  const defs = tag?.fields ?? [];
+  const parts = defs
+    .filter((def) => entity.fields[def.key] !== undefined && entity.fields[def.key] !== '')
+    .map((def) => `${def.label}: ${String(entity.fields[def.key])}`);
+  return parts.length ? ` [${parts.join(', ')}]` : '';
+}
+
+export function exportMarkdown(snapshot: ExportSnapshot): string {
+  const tagBySlug = new Map(snapshot.tags.map((t) => [t.name, t]));
+  const entityById = new Map(snapshot.entities.map((e) => [e.id, e]));
+  const lines: string[] = [];
+  for (const page of snapshot.pages) {
+    const blocks = snapshot.blocksByPage[page.id] ?? [];
+    lines.push(`# ${page.title}`);
+    lines.push('');
+    for (const block of blocks) {
+      const indent = '  '.repeat(block.depth);
+      const entity = block.tag ? entityById.get(block.id) : undefined;
+      const tagSuffix = block.tag
+        ? ` #${block.tag}${fieldSummary(entity, tagBySlug.get(block.tag))}`
+        : '';
+      if (block.kind === 'heading') {
+        lines.push(`${indent}## ${block.text}`);
+      } else if (block.kind === 'paragraph') {
+        lines.push(`${indent}${block.text}${tagSuffix}`);
+      } else if (block.kind === 'task') {
+        const done = entity?.fields.status === 'Done' ? 'x' : ' ';
+        lines.push(`${indent}- [${done}] ${block.text}${tagSuffix}`);
+      } else {
+        lines.push(`${indent}- ${block.text}${tagSuffix}`);
+      }
+      lines.push('');
+    }
+  }
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n';
+}
+
+export function exportJson(snapshot: ExportSnapshot & { opLog?: unknown[]; connections?: unknown[] }): string {
+  return JSON.stringify(
+    {
+      format: 'endpaper-notebook',
+      version: 1,
+      exportedAt: snapshot.exportedAt,
+      tags: snapshot.tags,
+      pages: snapshot.pages.map((page) => ({
+        id: page.id,
+        title: page.title,
+        blocks: snapshot.blocksByPage[page.id] ?? [],
+      })),
+      entities: snapshot.entities,
+      opLog: snapshot.opLog ?? [],
+      connections: snapshot.connections ?? [],
+    },
+    null,
+    2,
+  );
+}

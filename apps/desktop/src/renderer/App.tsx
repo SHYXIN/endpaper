@@ -1,0 +1,526 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { BlockInput, ConnectionPolicy, EditorBlock, NotebookState, TagSchema } from '@endpaper/core';
+import type { AppInfo, PagePayload } from '../preload/index';
+import { BoardView } from './components/BoardView';
+import { ConnectionsDrawer } from './components/ConnectionsDrawer';
+import { FieldDialog } from './components/FieldDialog';
+import { HistoryDrawer } from './components/HistoryDrawer';
+import { TableView } from './components/TableView';
+import { BlockEditor } from './editor/BlockEditor';
+import { EditorContext, type EditorContextValue } from './editor/EditorContext';
+
+type View = 'doc' | 'table' | 'board';
+type SaveStatus = 'saved' | 'saving' | 'error';
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function App() {
+  const [state, setState] = useState<NotebookState | null>(null);
+  const [info, setInfo] = useState<AppInfo | null>(null);
+  const [activePageId, setActivePageId] = useState<string | null>(null);
+  const [pageData, setPageData] = useState<PagePayload | null>(null);
+  const [view, setView] = useState<View>('doc');
+  const [editorReload, setEditorReload] = useState(0);
+  const [dialogEntityId, setDialogEntityId] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [connectionsOpen, setConnectionsOpen] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
+  const [toast, setToast] = useState<string | null>(null);
+  const [bootError, setBootError] = useState('');
+  const [ready, setReady] = useState(false);
+
+  const activePageIdRef = useRef<string | null>(null);
+  const lastRevisionRef = useRef(0);
+  const pendingSaveRef = useRef(false);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const editSeqRef = useRef(0);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(null), 9000);
+  }, []);
+
+  const applyState = useCallback((next: NotebookState) => {
+    setState(next);
+    lastRevisionRef.current = next.revision;
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [st, appInfo] = await Promise.all([window.endpaper.getState(), window.endpaper.getInfo()]);
+        if (cancelled) return;
+        applyState(st);
+        setInfo(appInfo);
+        const firstPage = st.pages[0];
+        if (firstPage) {
+          const payload = await window.endpaper.getPage(firstPage.id);
+          if (cancelled) return;
+          setActivePageId(payload.page.id);
+          activePageIdRef.current = payload.page.id;
+          setPageData(payload);
+        }
+        setReady(true);
+      } catch (error) {
+        if (!cancelled) setBootError(errorText(error));
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, [applyState]);
+
+  useEffect(() => {
+    activePageIdRef.current = activePageId;
+  }, [activePageId]);
+
+  const patchEntity = useCallback(
+    async (entityId: string, patch: Record<string, unknown>) => {
+      const res = await window.endpaper.updateEntityFields(entityId, patch);
+      applyState(res.state);
+      return res.result;
+    },
+    [applyState],
+  );
+
+  const handleEditorChange = useCallback(
+    (blocks: BlockInput[]) => {
+      const pageId = activePageIdRef.current;
+      if (!pageId) return;
+      pendingSaveRef.current = true;
+      setSaveStatus('saving');
+      const seq = ++editSeqRef.current;
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = setTimeout(async () => {
+        saveTimerRef.current = null;
+        try {
+          const res = await window.endpaper.savePage(pageId, blocks);
+          applyState(res.state);
+          if (pageId === activePageIdRef.current && seq === editSeqRef.current) {
+            setPageData(res.page);
+            pendingSaveRef.current = false;
+            setSaveStatus('saved');
+          }
+        } catch (error) {
+          pendingSaveRef.current = false;
+          setSaveStatus('error');
+          showToast(`Save failed: ${errorText(error)}`);
+        }
+      }, 300);
+    },
+    [applyState, showToast],
+  );
+
+  const reloadPage = useCallback(async (pageId: string, bumpEditor: boolean) => {
+    const payload = await window.endpaper.getPage(pageId);
+    if (pageId === activePageIdRef.current) {
+      setPageData(payload);
+      if (bumpEditor) setEditorReload((n) => n + 1);
+    }
+    return payload;
+  }, []);
+
+  // Poll for writes made by the MCP server (or another process) and refresh the UI.
+  useEffect(() => {
+    const timer = setInterval(async () => {
+      if (pendingSaveRef.current || saveTimerRef.current) return;
+      try {
+        const revision = await window.endpaper.getRevision();
+        if (revision > lastRevisionRef.current) {
+          const st = await window.endpaper.getState();
+          applyState(st);
+          const pageId = activePageIdRef.current ?? st.pages[0]?.id ?? null;
+          if (pageId) {
+            const payload = await window.endpaper.getPage(pageId);
+            if (pageId === activePageIdRef.current) {
+              setPageData(payload);
+              setEditorReload((n) => n + 1);
+            }
+          }
+        }
+      } catch {
+        // transient polling errors are ignored; the next tick retries
+      }
+    }, 700);
+    return () => clearInterval(timer);
+  }, [applyState]);
+
+  const openPage = useCallback(async (pageId: string) => {
+    const payload = await window.endpaper.getPage(pageId);
+    activePageIdRef.current = pageId;
+    setActivePageId(pageId);
+    setPageData(payload);
+    setEditorReload((n) => n + 1);
+    setView('doc');
+  }, []);
+
+  const handleNewPage = useCallback(async () => {
+    try {
+      const res = await window.endpaper.createPage('Untitled page');
+      applyState(res.state);
+      activePageIdRef.current = res.page.page.id;
+      setActivePageId(res.page.page.id);
+      setPageData(res.page);
+      setEditorReload((n) => n + 1);
+      setView('doc');
+    } catch (error) {
+      showToast(`Could not create a page: ${errorText(error)}`);
+    }
+  }, [applyState, showToast]);
+
+  const afterOpChange = useCallback(
+    async (res: { state: NotebookState }) => {
+      applyState(res.state);
+      const pageId = activePageIdRef.current;
+      if (pageId) await reloadPage(pageId, true);
+    },
+    [applyState, reloadPage],
+  );
+
+  const handleApprove = useCallback(
+    async (id: number) => {
+      try {
+        await afterOpChange(await window.endpaper.approveOp(id));
+      } catch (error) {
+        showToast(`Approve failed: ${errorText(error)}`);
+      }
+    },
+    [afterOpChange, showToast],
+  );
+
+  const handleReject = useCallback(
+    async (id: number) => {
+      try {
+        await afterOpChange(await window.endpaper.rejectOp(id));
+      } catch (error) {
+        showToast(`Reject failed: ${errorText(error)}`);
+      }
+    },
+    [afterOpChange, showToast],
+  );
+
+  const handleUndo = useCallback(
+    async (id: number) => {
+      try {
+        await afterOpChange(await window.endpaper.undoOp(id));
+      } catch (error) {
+        showToast(`Undo failed: ${errorText(error)}`);
+      }
+    },
+    [afterOpChange, showToast],
+  );
+
+  const handleApproveAll = useCallback(
+    async (ids: number[]) => {
+      try {
+        let last: { state: NotebookState } | null = null;
+        for (const id of ids) last = await window.endpaper.approveOp(id);
+        if (last) await afterOpChange(last);
+      } catch (error) {
+        showToast(`Approve failed: ${errorText(error)}`);
+      }
+    },
+    [afterOpChange, showToast],
+  );
+
+  const handleRejectAll = useCallback(
+    async (ids: number[]) => {
+      try {
+        let last: { state: NotebookState } | null = null;
+        for (const id of ids) last = await window.endpaper.rejectOp(id);
+        if (last) await afterOpChange(last);
+      } catch (error) {
+        showToast(`Reject failed: ${errorText(error)}`);
+      }
+    },
+    [afterOpChange, showToast],
+  );
+
+  const handleCreateConnection = useCallback(
+    async (name: string, policy: ConnectionPolicy) => {
+      const res = await window.endpaper.createConnection(name, policy);
+      applyState(res.state);
+    },
+    [applyState],
+  );
+
+  const handleSetConnectionPolicy = useCallback(
+    async (name: string, policy: ConnectionPolicy) => {
+      const res = await window.endpaper.setConnectionPolicy(name, policy);
+      applyState(res.state);
+    },
+    [applyState],
+  );
+
+  const handleDeleteConnection = useCallback(
+    async (name: string) => {
+      const res = await window.endpaper.deleteConnection(name);
+      applyState(res.state);
+    },
+    [applyState],
+  );
+
+  const handleExport = useCallback(async () => {
+    try {
+      const res = await window.endpaper.exportNotebook();
+      applyState(res.state);
+      showToast(`Exported Markdown and JSON:\n${res.files.markdownPath}\n${res.files.jsonPath}`);
+    } catch (error) {
+      showToast(`Export failed: ${errorText(error)}`);
+    }
+  }, [applyState, showToast]);
+
+  const bookSchema: TagSchema | null = useMemo(() => state?.tags.find((tag) => tag.name === 'book') ?? null, [state]);
+  const bookEntities = useMemo(() => state?.entities.filter((entity) => entity.tag === 'book') ?? [], [state]);
+  const entityMap = useMemo(() => new Map((state?.entities ?? []).map((entity) => [entity.id, entity])), [state]);
+  const dialogEntity = dialogEntityId ? state?.entities.find((entity) => entity.id === dialogEntityId) ?? null : null;
+  const dialogSchema = dialogEntity ? state?.tags.find((tag) => tag.name === dialogEntity.tag) ?? null : null;
+  const pendingCount = state ? state.ops.filter((op) => op.status === 'pending').length : 0;
+
+  const editorContext = useMemo<EditorContextValue>(
+    () => ({
+      entities: entityMap,
+      tags: state?.tags ?? [],
+      onEditEntity: (entityId) => setDialogEntityId(entityId),
+      onOpenTag: (tag) => setView(tag === 'book' ? 'table' : 'doc'),
+      onToggleTask: (entityId) => {
+        const entity = entityMap.get(entityId);
+        if (!entity) return;
+        const nextStatus = entity.fields.status === 'Done' ? 'To do' : 'Done';
+        void patchEntity(entityId, { status: nextStatus }).catch((error) => showToast(`Update failed: ${errorText(error)}`));
+      },
+    }),
+    [entityMap, state?.tags, patchEntity, showToast],
+  );
+
+  if (bootError) {
+    return (
+      <div className="boot-screen" data-testid="boot-error">
+        <h1>Endpaper could not open this notebook</h1>
+        <pre>{bootError}</pre>
+      </div>
+    );
+  }
+
+  if (!ready || !state) {
+    return (
+      <div className="boot-screen" data-testid="loading">
+        Opening notebook…
+      </div>
+    );
+  }
+
+  const tagCounts = new Map<string, number>();
+  for (const entity of state.entities) tagCounts.set(entity.tag, (tagCounts.get(entity.tag) ?? 0) + 1);
+
+  return (
+    <div className="app">
+      <aside className="sidebar" aria-label="Notebook navigation">
+        <div className="brand">
+          <svg className="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M5 4.5h9.5L19 9v10.5H5z" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" />
+            <path d="M14.2 4.7V9H18.5" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" />
+            <path d="M8 12.5h8M8 15.5h5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+          </svg>
+          <span className="brand-name">Endpaper</span>
+          <span className="alpha-chip">alpha</span>
+        </div>
+        <div className="search" aria-hidden="true">
+          <svg viewBox="0 0 24 24">
+            <circle cx="11" cy="11" r="6.2" fill="none" stroke="currentColor" strokeWidth="1.7" />
+            <path d="m15.7 15.7 4 4" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+          </svg>
+          <span>Search</span>
+        </div>
+        <nav className="nav" aria-label="Views">
+          <button type="button" className={`nav-item${view === 'doc' ? ' is-active' : ''}`} data-testid="nav-document" onClick={() => setView('doc')}>
+            <span aria-hidden="true">☀</span> Today
+          </button>
+          <button type="button" className={`nav-item${view === 'table' ? ' is-active' : ''}`} data-testid="nav-table" onClick={() => setView('table')}>
+            <span aria-hidden="true">▦</span> Library
+          </button>
+          <button type="button" className={`nav-item${view === 'board' ? ' is-active' : ''}`} data-testid="nav-board" onClick={() => setView('board')}>
+            <span aria-hidden="true">▤</span> Board
+          </button>
+        </nav>
+
+        <div className="side-section">Pages</div>
+        <div className="page-list">
+          {state.pages.map((page) => (
+            <button
+              key={page.id}
+              type="button"
+              className={`page-item${page.id === activePageId ? ' is-current' : ''}`}
+              data-testid={`page-${page.id}`}
+              onClick={() => void openPage(page.id)}
+            >
+              <span aria-hidden="true">▤</span>
+              <span className="page-item-title">{page.title}</span>
+            </button>
+          ))}
+          <button type="button" className="nav-item nav-new" data-testid="new-page" onClick={() => void handleNewPage()}>
+            <span aria-hidden="true">＋</span> New page
+          </button>
+        </div>
+
+        <div className="side-section">Tags</div>
+        <div className="tag-list">
+          {state.tags.map((tag) =>
+            tag.name === 'book' ? (
+              <button key={tag.name} type="button" className="side-tag" data-testid={`side-tag-${tag.name}`} onClick={() => setView('table')}>
+                <span className={`mini-tag tag-${tag.name}`}>#{tag.name}</span>
+                <span className="side-count">{tagCounts.get(tag.name) ?? 0}</span>
+              </button>
+            ) : (
+              <span key={tag.name} className="side-tag side-tag-static">
+                <span className={`mini-tag tag-${tag.name}`}>#{tag.name}</span>
+                <span className="side-count">{tagCounts.get(tag.name) ?? 0}</span>
+              </span>
+            ),
+          )}
+        </div>
+
+        <div className="side-spacer" />
+        <div className="side-foot">
+          <span className="local-dot" aria-hidden="true" />
+          <div>
+            <div>Local SQLite file · offline</div>
+            <div className="side-path" title={state.path} data-testid="notebook-path">
+              {state.path.split(/[\\/]/).pop()}
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <div className="main">
+        <header className="topbar">
+          <div className="view-tabs" role="tablist" aria-label="Views">
+            <button type="button" role="tab" className="view-tab" data-testid="view-doc" aria-selected={view === 'doc'} onClick={() => setView('doc')}>
+              Document
+            </button>
+            <button type="button" role="tab" className="view-tab" data-testid="view-table" aria-selected={view === 'table'} onClick={() => setView('table')}>
+              Table
+            </button>
+            <button type="button" role="tab" className="view-tab" data-testid="view-board" aria-selected={view === 'board'} onClick={() => setView('board')}>
+              Board
+            </button>
+          </div>
+          <div className="topbar-right">
+            <span className={`save-status ${saveStatus}`} data-testid="save-status" data-state={saveStatus}>
+              {saveStatus === 'saved' ? 'Saved' : saveStatus === 'saving' ? 'Saving…' : 'Save failed'}
+            </span>
+            <button type="button" className="top-btn" data-testid="export-button" onClick={() => void handleExport()}>
+              Export MD + JSON
+            </button>
+            <button type="button" className="top-btn" data-testid="connections-button" onClick={() => setConnectionsOpen(true)}>
+              Connections
+            </button>
+            <button type="button" className="top-btn" data-testid="history-button" onClick={() => setHistoryOpen(true)}>
+              History
+              {pendingCount > 0 ? (
+                <span className="pending-badge" data-testid="pending-badge">
+                  {pendingCount}
+                </span>
+              ) : null}
+            </button>
+          </div>
+        </header>
+
+        <div className="stage">
+          {view === 'doc' ? (
+            <div className="doc-wrap" data-testid="document-view">
+              {pageData ? (
+                <article className="doc">
+                  <div className="crumb">Notebook › {pageData.page.title}</div>
+                  <div className="title-row">
+                    <h1 data-testid="page-title">{pageData.page.title}</h1>
+                    <span className="tag tag-day">Today</span>
+                  </div>
+                  <p className="editor-hint">
+                    Enter new block · Tab indent · Shift+Tab outdent · type #book or #task at the end of a block to make it an entity
+                  </p>
+                  <EditorContext.Provider value={editorContext}>
+                    <BlockEditor
+                      key={`${activePageId}:${editorReload}`}
+                      initialBlocks={pageData.blocks as EditorBlock[]}
+                      onChange={handleEditorChange}
+                    />
+                  </EditorContext.Provider>
+                </article>
+              ) : (
+                <p className="empty-note">Loading page…</p>
+              )}
+            </div>
+          ) : null}
+
+          {view === 'table' && bookSchema ? (
+            <div className="data-wrap">
+              <TableView
+                entities={bookEntities}
+                schema={bookSchema}
+                onPatchField={async (entityId, field, value) => {
+                  await patchEntity(entityId, { [field]: value });
+                }}
+                onError={(message) => showToast(`Update failed: ${message}`)}
+              />
+            </div>
+          ) : null}
+
+          {view === 'board' && bookSchema ? (
+            <div className="data-wrap">
+              <BoardView entities={bookEntities} schema={bookSchema} />
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      {historyOpen ? (
+        <HistoryDrawer
+          ops={state.ops}
+          onClose={() => setHistoryOpen(false)}
+          onApprove={(id) => void handleApprove(id)}
+          onReject={(id) => void handleReject(id)}
+          onUndo={(id) => void handleUndo(id)}
+          onApproveAll={(ids) => void handleApproveAll(ids)}
+          onRejectAll={(ids) => void handleRejectAll(ids)}
+        />
+      ) : null}
+
+      {connectionsOpen ? (
+        <ConnectionsDrawer
+          connections={state.connections}
+          info={info}
+          onClose={() => setConnectionsOpen(false)}
+          onCreate={handleCreateConnection}
+          onSetPolicy={handleSetConnectionPolicy}
+          onDelete={handleDeleteConnection}
+        />
+      ) : null}
+
+      {dialogEntity && dialogSchema ? (
+        <FieldDialog
+          key={dialogEntity.id}
+          entity={dialogEntity}
+          schema={dialogSchema}
+          onClose={() => setDialogEntityId(null)}
+          onSave={async (patch) => {
+            await patchEntity(dialogEntity.id, patch);
+          }}
+        />
+      ) : null}
+
+      {toast ? (
+        <div className="toast" role="status" data-testid="toast">
+          {toast}
+        </div>
+      ) : null}
+    </div>
+  );
+}

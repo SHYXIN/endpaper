@@ -1,0 +1,169 @@
+import { useContext } from 'react';
+import { NodeViewContent, NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
+import { EditorContext } from './EditorContext';
+
+function stars(value: unknown): string {
+  const n = Math.max(0, Math.min(5, Number(value) || 0));
+  return '★'.repeat(n) + '☆'.repeat(5 - n);
+}
+
+export function BlockView({ node, updateAttributes }: NodeViewProps) {
+  const ctx = useContext(EditorContext);
+  const attrs = node.attrs as {
+    id: string;
+    kind: string;
+    tag: string | null;
+    depth: number;
+    folded: boolean;
+  };
+  const entity = attrs.tag ? ctx.entities.get(attrs.id) : undefined;
+  const schema = attrs.tag ? ctx.tags.find((t) => t.name === attrs.tag) : undefined;
+  const isTask = attrs.tag === 'task' || attrs.kind === 'task';
+  const isDone = isTask && entity?.fields.status === 'Done';
+  const depth = Number(attrs.depth) || 0;
+
+  return (
+    <NodeViewWrapper
+      className={`blk blk-${attrs.kind}${attrs.tag ? ' has-tag' : ''}${attrs.folded ? ' is-folded' : ''}`}
+      style={{ marginLeft: `${depth * 24}px` }}
+      data-id={attrs.id}
+      data-depth={depth}
+      data-testid={`block-${attrs.id}`}
+    >
+      <div className="blk-gutter" contentEditable={false}>
+        <button
+          type="button"
+          className="fold"
+          aria-expanded={!attrs.folded}
+          aria-label="Fold block"
+          onClick={(event) => {
+            event.stopPropagation();
+            updateAttributes({ folded: !attrs.folded });
+          }}
+        >
+          ›
+        </button>
+      </div>
+      <div className="blk-main">
+        <div className="blk-line">
+          {isTask ? (
+            <button
+              type="button"
+              className={`check${isDone ? ' is-done' : ''}`}
+              role="checkbox"
+              aria-checked={isDone}
+              aria-label="Toggle done"
+              contentEditable={false}
+              data-testid={`check-${attrs.id}`}
+              disabled={!entity}
+              onClick={(event) => {
+                event.stopPropagation();
+                if (entity) ctx.onToggleTask(entity.id);
+              }}
+            >
+              {isDone ? '✓' : ''}
+            </button>
+          ) : attrs.kind === 'bullet' ? (
+            <span className="bullet" contentEditable={false} aria-hidden="true">
+              •
+            </span>
+          ) : attrs.kind === 'heading' ? (
+            <span className="heading-dot" contentEditable={false} aria-hidden="true" />
+          ) : null}
+
+          <NodeViewContent {...({ as: 'span', className: `blk-text${isDone ? ' is-done' : ''}` } as any)} />
+
+          {attrs.tag ? (
+            <>
+              <button
+                type="button"
+                className={`tag tag-${attrs.tag}`}
+                contentEditable={false}
+                data-testid={`tag-${attrs.id}`}
+                title={`Open #${attrs.tag}`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  ctx.onOpenTag(attrs.tag!);
+                }}
+              >
+                #{attrs.tag}
+              </button>
+              {entity && schema
+                ? schema.fields.map((def) => {
+                    const value = entity.fields[def.key];
+                    if (def.type === 'choice') {
+                      return (
+                        <button
+                          key={def.key}
+                          type="button"
+                          className="chip chip-status"
+                          data-status={String(value ?? '')}
+                          contentEditable={false}
+                          data-testid={`chip-${attrs.id}-${def.key}`}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            ctx.onEditEntity(entity.id);
+                          }}
+                        >
+                          {String(value ?? '')}
+                        </button>
+                      );
+                    }
+                    if (def.type === 'rating') {
+                      return (
+                        <button
+                          key={def.key}
+                          type="button"
+                          className="chip chip-rating"
+                          contentEditable={false}
+                          data-testid={`chip-${attrs.id}-${def.key}`}
+                          aria-label={`${def.label}: ${Number(value) || 0} of 5`}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            ctx.onEditEntity(entity.id);
+                          }}
+                        >
+                          {stars(value)}
+                        </button>
+                      );
+                    }
+                    const display = value === '' || value === undefined || value === null ? '—' : String(value);
+                    return (
+                      <button
+                        key={def.key}
+                        type="button"
+                        className="chip"
+                        contentEditable={false}
+                        data-testid={`chip-${attrs.id}-${def.key}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          ctx.onEditEntity(entity.id);
+                        }}
+                      >
+                        {display}
+                      </button>
+                    );
+                  })
+                : null}
+              {entity && schema && schema.fields.length > 0 ? (
+                <button
+                  type="button"
+                  className="chip chip-add"
+                  contentEditable={false}
+                  aria-label="Edit fields"
+                  data-testid={`edit-${attrs.id}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    ctx.onEditEntity(entity.id);
+                  }}
+                >
+                  ＋
+                </button>
+              ) : null}
+            </>
+          ) : null}
+        </div>
+      </div>
+    </NodeViewWrapper>
+  );
+}

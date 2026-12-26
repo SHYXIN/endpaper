@@ -1,0 +1,28 @@
+{
+  "name": "endpaper",
+  "version": "0.1.0-alpha.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "packageManager": "pnpm@11.21.0",
+  "scripts": {
+    "build": "pnpm --filter @endpaper/core build && pnpm --filter @endpaper/mcp build && pnpm --filter @endpaper/desktop build",
+    "start": "pnpm --filter @endpaper/desktop start",
+    "smoke": "pnpm --filter @endpaper/desktop smoke",
+    "typecheck": "pnpm --filter @endpaper/core typecheck && pnpm --filter @endpaper/mcp typecheck && pnpm --filter @endpaper/desktop exec tsc --noEmit",
+    "test:core": "vitest run packages/core/test",
+    "test:mcp": "pnpm --filter @endpaper/core build && pnpm --filter @endpaper/mcp build && vitest run packages/mcp/test",
+    "test": "pnpm --filter @endpaper/core build && pnpm --filter @endpaper/mcp build && vitest run packages/core/test packages/mcp/test",
+    "test:e2e": "pnpm --filter @endpaper/core build && pnpm --filter @endpaper/mcp build && pnpm --filter @endpaper/desktop test:e2e",
+    "verify": "pnpm test && pnpm test:e2e"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "playwright": "^1.66.1",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2",
+    "zod": "^4.6.7"
+  }
+}

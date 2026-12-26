@@ -1,0 +1,31 @@
+{
+  "name": "@endpaper/desktop",
+  "version": "0.1.0-alpha.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "main": "dist/main/index.cjs",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "electron .",
+    "smoke": "node e2e/smoke.mjs",
+    "test:e2e": "node scripts/build.mjs && node e2e/verify.mjs"
+  },
+  "dependencies": {
+    "@endpaper/core": "workspace:*",
+    "@tiptap/core": "3.35.3",
+    "@tiptap/pm": "3.35.3",
+    "@tiptap/react": "3.35.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "electron": "^45.8.2",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.6"
+  }
+}

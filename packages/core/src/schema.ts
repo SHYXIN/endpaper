@@ -1,0 +1,104 @@
+import type { FieldDef, TagSchema } from './types.js';
+
+export const DEFAULT_TAGS: TagSchema[] = [
+  {
+    name: 'book',
+    icon: 'book',
+    color: 'green',
+    fields: [
+      { key: 'author', label: 'Author', type: 'text', default: '' },
+      { key: 'status', label: 'Status', type: 'choice', options: ['Up next', 'Reading', 'Finished'], default: 'Up next' },
+      { key: 'rating', label: 'Rating', type: 'rating', default: 0 },
+    ],
+  },
+  {
+    name: 'task',
+    icon: 'check',
+    color: 'blue',
+    fields: [
+      { key: 'status', label: 'Status', type: 'choice', options: ['To do', 'Doing', 'Done'], default: 'To do' },
+      { key: 'due', label: 'Due', type: 'text', default: '' },
+    ],
+  },
+  {
+    name: 'project',
+    icon: 'project',
+    color: 'orange',
+    fields: [
+      { key: 'status', label: 'Status', type: 'choice', options: ['Planning', 'Active', 'Paused', 'Done'], default: 'Active' },
+    ],
+  },
+];
+
+export const BLOCK_KINDS = ['paragraph', 'heading', 'bullet', 'task'] as const;
+
+export function emptyTagSchema(name: string): TagSchema {
+  return { name, icon: 'tag', color: 'gray', fields: [] };
+}
+
+export function defaultFieldsFor(tag: TagSchema): Record<string, unknown> {
+  const fields: Record<string, unknown> = {};
+  for (const def of tag.fields) {
+    if (def.type === 'choice') fields[def.key] = def.default ?? def.options?.[0] ?? '';
+    else if (def.type === 'rating' || def.type === 'number') fields[def.key] = def.default ?? 0;
+    else if (def.type === 'checkbox') fields[def.key] = def.default ?? false;
+    else fields[def.key] = def.default ?? '';
+  }
+  return fields;
+}
+
+export function coerceFieldValue(def: FieldDef, value: unknown): unknown {
+  if (def.type === 'text') {
+    if (typeof value !== 'string') throw new Error(`Field "${def.key}" expects text`);
+    return value;
+  }
+  if (def.type === 'number') {
+    if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error(`Field "${def.key}" expects a number`);
+    return value;
+  }
+  if (def.type === 'rating') {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 5) {
+      throw new Error(`Field "${def.key}" expects an integer rating from 0 to 5`);
+    }
+    return value;
+  }
+  if (def.type === 'checkbox') {
+    if (typeof value !== 'boolean') throw new Error(`Field "${def.key}" expects true or false`);
+    return value;
+  }
+  if (def.type === 'choice') {
+    if (typeof value !== 'string' || !(def.options ?? []).includes(value)) {
+      throw new Error(`Field "${def.key}" expects one of: ${(def.options ?? []).join(', ')}`);
+    }
+    return value;
+  }
+  throw new Error(`Unknown field type for "${def.key}"`);
+}
+
+export function validatePatch(tag: TagSchema, patch: Record<string, unknown>): Record<string, unknown> {
+  if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new Error('Fields must be an object');
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, rawValue] of Object.entries(patch)) {
+    const def = tag.fields.find((f) => f.key === key);
+    if (def) {
+      out[key] = coerceFieldValue(def, rawValue);
+      continue;
+    }
+    if (tag.fields.length === 0) {
+      // Custom tags created by typing #tag have no schema yet; accept free-form text.
+      if (rawValue === null || typeof rawValue === 'object') {
+        throw new Error(`Field "${key}" must be a primitive value`);
+      }
+      out[key] = rawValue;
+      continue;
+    }
+    throw new Error(`Unknown field "${key}" for tag #${tag.name}`);
+  }
+  return out;
+}
+
+export function sameJson(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}

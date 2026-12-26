@@ -1,0 +1,85 @@
+import { DatabaseSync } from 'node:sqlite';
+
+export const README_ROWS: Array<[string, string]> = [
+  ['readme', 'This table. One row per table in the notebook file, with plain-English notes for tools and agents.'],
+  ['tags', 'Tag definitions. schema_json is a JSON array of typed fields for the tag.'],
+  ['blocks', 'Every editable block and page. kind = page rows are pages with parent_id NULL; all other rows form a tree through parent_id, and position orders siblings.'],
+  ['entities', 'One row per tagged block. id equals the owning block id. fields_json stores the typed field values.'],
+  ['op_log', 'Append-only change log for humans and agents. status = applied | pending | rejected | reverted. Undo writes a new op that points back through revert_of.'],
+  ['connections', 'Agent connections allowed to use the MCP server. policy = approval (writes wait for review) or direct (writes apply immediately).'],
+];
+
+export function openDatabase(filePath: string): DatabaseSync {
+  const db = new DatabaseSync(filePath);
+  db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec('PRAGMA foreign_keys = ON;');
+  if (filePath !== ':memory:') {
+    db.exec('PRAGMA journal_mode = WAL;');
+    db.exec('PRAGMA synchronous = NORMAL;');
+  }
+  migrate(db);
+  return db;
+}
+
+export function migrate(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS readme (
+      table_name TEXT PRIMARY KEY,
+      description TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS tags (
+      name TEXT PRIMARY KEY,
+      icon TEXT NOT NULL DEFAULT '',
+      color TEXT NOT NULL DEFAULT '',
+      schema_json TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS blocks (
+      id TEXT PRIMARY KEY,
+      parent_id TEXT REFERENCES blocks(id) ON DELETE CASCADE,
+      position INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      text TEXT NOT NULL DEFAULT '',
+      tag TEXT REFERENCES tags(name)
+    );
+    CREATE INDEX IF NOT EXISTS idx_blocks_parent ON blocks(parent_id, position);
+
+    CREATE TABLE IF NOT EXISTS entities (
+      id TEXT PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+      tag TEXT NOT NULL REFERENCES tags(name),
+      fields_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS idx_entities_tag ON entities(tag);
+
+    CREATE TABLE IF NOT EXISTS op_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts TEXT NOT NULL,
+      actor_kind TEXT NOT NULL,
+      actor_name TEXT NOT NULL,
+      action TEXT NOT NULL,
+      target_table TEXT NOT NULL,
+      target_id TEXT NOT NULL,
+      field TEXT,
+      old_value TEXT,
+      new_value TEXT,
+      status TEXT NOT NULL,
+      batch_id TEXT,
+      revert_of INTEGER,
+      reverted_by INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_op_log_status ON op_log(status);
+
+    CREATE TABLE IF NOT EXISTS connections (
+      name TEXT PRIMARY KEY,
+      policy TEXT NOT NULL DEFAULT 'approval',
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  const insertReadme = db.prepare(
+    'INSERT INTO readme (table_name, description) VALUES (?, ?) ON CONFLICT(table_name) DO UPDATE SET description = excluded.description',
+  );
+  for (const [tableName, description] of README_ROWS) insertReadme.run(tableName, description);
+  db.exec('PRAGMA user_version = 1;');
+}

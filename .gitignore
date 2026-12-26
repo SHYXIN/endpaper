@@ -1,0 +1,11 @@
+node_modules/
+dist/
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.scratch/
+Exports/
+test-results/
+playwright-report/
+apps/desktop/e2e-artifacts/

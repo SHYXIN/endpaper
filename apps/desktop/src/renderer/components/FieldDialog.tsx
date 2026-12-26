@@ -1,0 +1,161 @@
+import { useEffect, useRef, useState } from 'react';
+import type { EntityRecord, TagSchema } from '@endpaper/core';
+
+function stars(value: unknown): string {
+  const n = Math.max(0, Math.min(5, Number(value) || 0));
+  return '★'.repeat(n) + '☆'.repeat(5 - n);
+}
+
+interface Props {
+  entity: EntityRecord;
+  schema: TagSchema;
+  onClose: () => void;
+  onSave: (patch: Record<string, unknown>) => Promise<void>;
+}
+
+export function FieldDialog({ entity, schema, onClose, onSave }: Props) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [draft, setDraft] = useState<Record<string, unknown>>(() => ({ ...entity.fields }));
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    dialog.setAttribute('closedby', 'any');
+    if (!dialog.open) dialog.showModal();
+    return () => {
+      if (dialog.open) dialog.close();
+    };
+  }, []);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if ('closedBy' in HTMLDialogElement.prototype) return;
+    const handleClick = (event: MouseEvent) => {
+      if (event.target !== dialog) return;
+      const rect = dialog.getBoundingClientRect();
+      const inside =
+        rect.top <= event.clientY && event.clientY <= rect.bottom && rect.left <= event.clientX && event.clientX <= rect.right;
+      if (!inside) dialog.close();
+    };
+    dialog.addEventListener('click', handleClick);
+    return () => dialog.removeEventListener('click', handleClick);
+  }, []);
+
+  const setField = (key: string, value: unknown) => setDraft((prev) => ({ ...prev, [key]: value }));
+
+  async function handleSave() {
+    setSaving(true);
+    setError('');
+    try {
+      await onSave(draft);
+      dialogRef.current?.close();
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="field-dialog"
+      data-testid="field-dialog"
+      aria-labelledby="field-dialog-title"
+      onClose={onClose}
+      onCancel={onClose}
+    >
+      <header className="dialog-head">
+        <div>
+          <p className="dialog-kicker">
+            #{entity.tag} · block fields
+          </p>
+          <h2 id="field-dialog-title">{entity.name || '(untitled)'}</h2>
+        </div>
+        <button type="button" className="icon-btn" aria-label="Close field editor" data-testid="field-close" onClick={() => dialogRef.current?.close()}>
+          ✕
+        </button>
+      </header>
+
+      <div className="dialog-fields">
+        <div className="field-grid">
+          {schema.fields.map((def) => {
+            const value = draft[def.key];
+            if (def.type === 'choice') {
+              return (
+                <label className="field" key={def.key}>
+                  <span className="field-label">{def.label}</span>
+                  <select data-field={def.key} value={String(value ?? '')} onChange={(event) => setField(def.key, event.target.value)}>
+                    {(def.options ?? []).map((option) => (
+                      <option key={option} value={option}>
+                        {option}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              );
+            }
+            if (def.type === 'rating') {
+              return (
+                <label className="field" key={def.key}>
+                  <span className="field-label">{def.label}</span>
+                  <select data-field={def.key} value={Number(value) || 0} onChange={(event) => setField(def.key, Number(event.target.value))}>
+                    {[0, 1, 2, 3, 4, 5].map((n) => (
+                      <option key={n} value={n}>
+                        {n === 0 ? 'None' : stars(n)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              );
+            }
+            if (def.type === 'checkbox') {
+              return (
+                <label className="field field-check" key={def.key}>
+                  <span className="field-label">{def.label}</span>
+                  <input data-field={def.key} type="checkbox" checked={Boolean(value)} onChange={(event) => setField(def.key, event.target.checked)} />
+                </label>
+              );
+            }
+            if (def.type === 'number') {
+              return (
+                <label className="field" key={def.key}>
+                  <span className="field-label">{def.label}</span>
+                  <input data-field={def.key} type="number" value={Number(value) || 0} onChange={(event) => setField(def.key, event.target.value === '' ? 0 : Number(event.target.value))} />
+                </label>
+              );
+            }
+            return (
+              <label className="field" key={def.key}>
+                <span className="field-label">{def.label}</span>
+                <input data-field={def.key} type="text" value={String(value ?? '')} autoComplete="off" onChange={(event) => setField(def.key, event.target.value)} />
+              </label>
+            );
+          })}
+        </div>
+        {schema.fields.length === 0 ? <p className="dialog-note">This tag has no typed fields yet.</p> : null}
+        {error ? (
+          <p className="dialog-error" role="alert" data-testid="field-error">
+            {error}
+          </p>
+        ) : null}
+      </div>
+
+      <footer className="dialog-foot">
+        <span className="dialog-note">Changes sync to the sentence, table and board.</span>
+        <div className="dialog-actions">
+          <button type="button" className="btn-secondary" data-testid="field-cancel" onClick={() => dialogRef.current?.close()}>
+            Cancel
+          </button>
+          <button type="button" className="btn-primary" data-testid="field-save" disabled={saving} onClick={handleSave}>
+            {saving ? 'Saving…' : 'Save'}
+          </button>
+        </div>
+      </footer>
+    </dialog>
+  );
+}

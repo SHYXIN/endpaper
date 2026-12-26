@@ -1,0 +1,52 @@
+import { contextBridge, ipcRenderer } from 'electron';
+import type {
+  BlockInput,
+  ConnectionPolicy,
+  ExportResult,
+  NotebookState,
+  OpRecord,
+  PageInfo,
+  WriteResult,
+} from '@endpaper/core';
+
+export interface PagePayload {
+  page: PageInfo;
+  blocks: import('@endpaper/core').EditorBlock[];
+}
+
+export interface AppInfo {
+  notebookPath: string;
+  mcpCliPath: string;
+  mcpExists: boolean;
+}
+
+const api = {
+  getState: (): Promise<NotebookState> => ipcRenderer.invoke('endpaper:getState'),
+  getPage: (pageId: string): Promise<PagePayload> => ipcRenderer.invoke('endpaper:getPage', pageId),
+  savePage: (pageId: string, blocks: BlockInput[]): Promise<{ state: NotebookState; page: PagePayload }> =>
+    ipcRenderer.invoke('endpaper:savePage', pageId, blocks),
+  updateEntityFields: (entityId: string, patch: Record<string, unknown>): Promise<{ state: NotebookState; result: WriteResult }> =>
+    ipcRenderer.invoke('endpaper:updateEntityFields', entityId, patch),
+  createPage: (title: string): Promise<{ state: NotebookState; page: PagePayload }> =>
+    ipcRenderer.invoke('endpaper:createPage', title),
+  approveOp: (id: number): Promise<{ state: NotebookState; op: OpRecord }> =>
+    ipcRenderer.invoke('endpaper:approveOp', id),
+  rejectOp: (id: number): Promise<{ state: NotebookState; op: OpRecord }> =>
+    ipcRenderer.invoke('endpaper:rejectOp', id),
+  undoOp: (id: number): Promise<{ state: NotebookState; op: OpRecord }> =>
+    ipcRenderer.invoke('endpaper:undoOp', id),
+  createConnection: (name: string, policy: ConnectionPolicy): Promise<{ state: NotebookState }> =>
+    ipcRenderer.invoke('endpaper:createConnection', name, policy),
+  setConnectionPolicy: (name: string, policy: ConnectionPolicy): Promise<{ state: NotebookState }> =>
+    ipcRenderer.invoke('endpaper:setConnectionPolicy', name, policy),
+  deleteConnection: (name: string): Promise<{ state: NotebookState }> =>
+    ipcRenderer.invoke('endpaper:deleteConnection', name),
+  exportNotebook: (): Promise<{ state: NotebookState; files: ExportResult }> =>
+    ipcRenderer.invoke('endpaper:exportNotebook'),
+  getRevision: (): Promise<number> => ipcRenderer.invoke('endpaper:getRevision'),
+  getInfo: (): Promise<AppInfo> => ipcRenderer.invoke('endpaper:getInfo'),
+};
+
+contextBridge.exposeInMainWorld('endpaper', api);
+
+export type EndpaperApi = typeof api;

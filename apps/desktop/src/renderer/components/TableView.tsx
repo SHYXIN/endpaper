@@ -1,0 +1,201 @@
+import { useMemo, useState } from 'react';
+import type { EntityRecord, TagSchema } from '@endpaper/core';
+
+interface Props {
+  entities: EntityRecord[];
+  schema: TagSchema;
+  onPatchField: (entityId: string, field: string, value: unknown) => Promise<void>;
+  onError: (message: string) => void;
+}
+
+function stars(value: unknown): string {
+  const n = Math.max(0, Math.min(5, Number(value) || 0));
+  return '★'.repeat(n) + '☆'.repeat(5 - n);
+}
+
+function formatValue(value: unknown): string {
+  if (value === null || value === undefined || value === '') return '';
+  return String(value);
+}
+
+export function TableView({ entities, schema, onPatchField, onError }: Props) {
+  const [filter, setFilter] = useState('');
+  const [sort, setSort] = useState<{ key: string; dir: 'ascending' | 'descending' }>({ key: 'name', dir: 'ascending' });
+  const collator = useMemo(() => new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }), []);
+
+  const columns = useMemo(
+    () => [{ key: 'name', label: 'Name', type: 'text' as const }, ...schema.fields.map((def) => ({ key: def.key, label: def.label, type: def.type, def }))],
+    [schema],
+  );
+
+  const filtered = useMemo(() => {
+    const needle = filter.trim().toLowerCase();
+    let rows = entities;
+    if (needle) {
+      rows = rows.filter((entity) => {
+        if (entity.name.toLowerCase().includes(needle)) return true;
+        return Object.values(entity.fields).some((value) => String(value).toLowerCase().includes(needle));
+      });
+    }
+    const factor = sort.dir === 'ascending' ? 1 : -1;
+    const valueOf = (entity: EntityRecord) => {
+      if (sort.key === 'name') return entity.name;
+      const def = schema.fields.find((f) => f.key === sort.key);
+      const raw = entity.fields[sort.key];
+      if (def?.type === 'rating' || def?.type === 'number') return Number(raw) || 0;
+      return String(raw ?? '');
+    };
+    const numeric = sort.key !== 'name' && ['rating', 'number'].includes(schema.fields.find((f) => f.key === sort.key)?.type ?? '');
+    return [...rows].sort((a, b) => {
+      const av = valueOf(a);
+      const bv = valueOf(b);
+      if (numeric) return factor * (Number(av) - Number(bv));
+      return factor * collator.compare(String(av), String(bv));
+    });
+  }, [entities, filter, sort, schema, collator]);
+
+  function toggleSort(key: string) {
+    setSort((prev) => ({ key, dir: prev.key === key && prev.dir === 'ascending' ? 'descending' : 'ascending' }));
+  }
+
+  function patch(entityId: string, field: string, value: unknown) {
+    void onPatchField(entityId, field, value).catch((err) => onError(err instanceof Error ? err.message : String(err)));
+  }
+
+  return (
+    <div className="data-inner" data-testid="table-view">
+      <div className="tag-head">
+        <div className={`tag-icon tag-icon-${schema.name}`} aria-hidden="true">
+          ▤
+        </div>
+        <div>
+          <p className="eyebrow">Tags ›</p>
+          <h1>#{schema.name}</h1>
+          <p className="tag-desc">
+            {entities.length} entities in one local SQLite file. Edit a field here or in the sentence; both read the same rows.
+          </p>
+        </div>
+      </div>
+      <div className="data-toolbar">
+        <input
+          className="filter-input"
+          data-testid="table-filter"
+          type="search"
+          placeholder={`Filter #${schema.name}…`}
+          aria-label={`Filter #${schema.name}`}
+          value={filter}
+          onChange={(event) => setFilter(event.target.value)}
+        />
+        <span className="toolbar-count" data-testid="table-count">
+          {filtered.length} of {entities.length}
+        </span>
+      </div>
+      <div className="table-scroll">
+        <table className="data-table" id="bookTable">
+          <caption className="sr-only">#{schema.name} entities, sortable by column</caption>
+          <thead>
+            <tr>
+              {columns.map((column) => {
+                const active = sort.key === column.key;
+                return (
+                  <th key={column.key} scope="col" data-type={column.type === 'number' || column.type === 'rating' ? 'number' : 'text'} aria-sort={active ? sort.dir : undefined}>
+                    <button type="button" data-testid={`sort-${column.key}`} aria-description="Sortable" onClick={() => toggleSort(column.key)}>
+                      {column.label}
+                      {active ? <span aria-hidden="true">{sort.dir === 'ascending' ? ' ↑' : ' ↓'}</span> : null}
+                    </button>
+                  </th>
+                );
+              })}
+            </tr>
+          </thead>
+          <tbody>
+            {filtered.map((entity) => (
+              <tr key={entity.id} data-entity-id={entity.id} data-testid={`table-row-${entity.id}`}>
+                <td className="cell-name" data-bind={`${entity.id}.name`}>
+                  {entity.name}
+                </td>
+                {schema.fields.map((def) => {
+                  const value = entity.fields[def.key];
+                  if (def.type === 'choice') {
+                    return (
+                      <td key={def.key} data-field={def.key}>
+                        <select
+                          className="cell-select"
+                          data-field={def.key}
+                          data-testid={`table-${entity.id}-${def.key}`}
+                          aria-label={`${def.label} for ${entity.name}`}
+                          value={String(value ?? '')}
+                          onChange={(event) => patch(entity.id, def.key, event.target.value)}
+                        >
+                          {(def.options ?? []).map((option) => (
+                            <option key={option} value={option}>
+                              {option}
+                            </option>
+                          ))}
+                        </select>
+                      </td>
+                    );
+                  }
+                  if (def.type === 'rating') {
+                    return (
+                      <td key={def.key} className="cell-rating" data-field={def.key} data-value={Number(value) || 0}>
+                        <select
+                          className="cell-select cell-select-rating"
+                          data-field={def.key}
+                          data-testid={`table-${entity.id}-${def.key}`}
+                          aria-label={`${def.label} for ${entity.name}`}
+                          value={Number(value) || 0}
+                          onChange={(event) => patch(entity.id, def.key, Number(event.target.value))}
+                        >
+                          {[0, 1, 2, 3, 4, 5].map((n) => (
+                            <option key={n} value={n}>
+                              {n === 0 ? 'None' : stars(n)}
+                            </option>
+                          ))}
+                        </select>
+                      </td>
+                    );
+                  }
+                  if (def.type === 'checkbox') {
+                    return (
+                      <td key={def.key} data-field={def.key}>
+                        <input
+                          type="checkbox"
+                          data-field={def.key}
+                          data-testid={`table-${entity.id}-${def.key}`}
+                          aria-label={`${def.label} for ${entity.name}`}
+                          checked={Boolean(value)}
+                          onChange={(event) => patch(entity.id, def.key, event.target.checked)}
+                        />
+                      </td>
+                    );
+                  }
+                  return (
+                    <td key={def.key} data-field={def.key}>
+                      <input
+                        key={`${entity.id}-${def.key}-${formatValue(value)}`}
+                        className="cell-input"
+                        data-field={def.key}
+                        data-testid={`table-${entity.id}-${def.key}`}
+                        aria-label={`${def.label} for ${entity.name}`}
+                        defaultValue={formatValue(value)}
+                        onBlur={(event) => {
+                          const next = def.type === 'number' ? Number(event.target.value) : event.target.value;
+                          if (String(next) !== formatValue(value)) patch(entity.id, def.key, Number.isNaN(next) ? 0 : next);
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') event.currentTarget.blur();
+                        }}
+                      />
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {filtered.length === 0 ? <p className="empty-note table-empty">No #{schema.name} entities match this filter.</p> : null}
+    </div>
+  );
+}

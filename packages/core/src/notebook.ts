@@ -1,0 +1,1154 @@
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { openDatabase } from './db.js';
+import { exportJson, exportMarkdown, type ExportSnapshot } from './export.js';
+import {
+  BLOCK_KINDS,
+  DEFAULT_TAGS,
+  defaultFieldsFor,
+  emptyTagSchema,
+  sameJson,
+  validatePatch,
+} from './schema.js';
+import type {
+  Actor,
+  BlockInput,
+  ConnectionPolicy,
+  ConnectionRecord,
+  ContentBlockKind,
+  EditorBlock,
+  EntityRecord,
+  ExportResult,
+  NotebookState,
+  OpAction,
+  OpRecord,
+  OpStatus,
+  PageInfo,
+  TagSchema,
+  WriteResult,
+} from './types.js';
+
+const HUMAN: Actor = { kind: 'human', name: 'you' };
+
+interface BlockRow {
+  id: string;
+  parent_id: string | null;
+  position: number;
+  kind: string;
+  text: string;
+  tag: string | null;
+}
+
+interface EntityRow {
+  id: string;
+  tag: string;
+  fields_json: string;
+}
+
+interface TagRow {
+  name: string;
+  icon: string;
+  color: string;
+  schema_json: string;
+}
+
+interface OpRow {
+  id: number;
+  ts: string;
+  actor_kind: string;
+  actor_name: string;
+  action: string;
+  target_table: string;
+  target_id: string;
+  field: string | null;
+  old_value: string | null;
+  new_value: string | null;
+  status: string;
+  batch_id: string | null;
+  revert_of: number | null;
+  reverted_by: number | null;
+}
+
+interface OpInsert {
+  actor: Actor;
+  action: OpAction;
+  targetTable: string;
+  targetId: string;
+  field?: string | null;
+  oldValue?: unknown;
+  newValue?: unknown;
+  status: OpStatus;
+  batchId?: string | null;
+  revertOf?: number | null;
+}
+
+interface OpLike {
+  action: OpAction;
+  targetTable: string;
+  targetId: string;
+  field: string | null;
+  oldValue: unknown;
+  newValue: unknown;
+}
+
+interface EntityFilter {
+  tag?: string;
+  query?: string;
+  limit?: number;
+}
+
+interface AgentEntityInput {
+  tag: string;
+  text: string;
+  fields?: Record<string, unknown>;
+}
+
+function normalizeTagName(raw: string): string {
+  const name = String(raw ?? '').trim().replace(/^#/, '').toLowerCase();
+  if (!name) throw new Error('Tag name is required');
+  if (!/^[\p{L}\p{N}_-]+$/u.test(name)) throw new Error(`Invalid tag name: ${raw}`);
+  return name;
+}
+
+function rowJson(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  return JSON.stringify(value);
+}
+
+function parseJson<T>(raw: string | null): T | null {
+  if (raw === null) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function truncate(text: string, max = 56): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function formatValue(value: unknown): string {
+  if (typeof value === 'string') return `"${truncate(value, 40)}"`;
+  if (value === null || value === undefined) return 'empty';
+  return String(value);
+}
+
+export class Notebook {
+  private constructor(
+    private readonly db: DatabaseSync,
+    readonly filePath: string,
+  ) {}
+
+  static open(filePath: string): Notebook {
+    const absolute = filePath === ':memory:' ? filePath : path.resolve(filePath);
+    if (absolute !== ':memory:') mkdirSync(path.dirname(absolute), { recursive: true });
+    const db = openDatabase(absolute);
+    const notebook = new Notebook(db, absolute);
+    notebook.seedIfEmpty();
+    return notebook;
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private tx<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback errors so the original error survives
+      }
+      throw error;
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* seeding                                                             */
+  /* ------------------------------------------------------------------ */
+
+  private seedIfEmpty(): void {
+    this.tx(() => {
+      const tagCount = this.db.prepare('SELECT COUNT(*) AS n FROM tags').get() as { n: number };
+      if (Number(tagCount.n) === 0) {
+        const insertTag = this.db.prepare('INSERT INTO tags (name, icon, color, schema_json) VALUES (?, ?, ?, ?)');
+        for (const tag of DEFAULT_TAGS) {
+          insertTag.run(tag.name, tag.icon, tag.color, JSON.stringify(tag.fields));
+        }
+      }
+      const pageCount = this.db.prepare("SELECT COUNT(*) AS n FROM blocks WHERE kind = 'page'").get() as { n: number };
+      if (Number(pageCount.n) === 0) this.seedDemoContent();
+    });
+  }
+
+  private seedDemoContent(): void {
+    const insertBlock = this.db.prepare(
+      'INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    const insertEntity = this.db.prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)');
+    const block = (
+      id: string,
+      parentId: string | null,
+      position: number,
+      kind: string,
+      text: string,
+      tag: string | null = null,
+      fields?: Record<string, unknown>,
+    ) => {
+      insertBlock.run(id, parentId, position, kind, text, tag);
+      if (tag && fields) insertEntity.run(id, tag, JSON.stringify(fields));
+    };
+
+    block('page-today', null, 0, 'page', 'Thursday, October 22');
+    block(
+      'b-intro',
+      'page-today',
+      0,
+      'paragraph',
+      'Rain all morning. Tea on the porch, then a first coat of paint on the Garden shed door before anyone else was up.',
+    );
+    block('b-reading', 'page-today', 1, 'heading', 'Reading');
+    block('book-hobbit', 'page-today', 2, 'bullet', 'The Hobbit', 'book', {
+      author: 'J. R. R. Tolkien',
+      status: 'Up next',
+      rating: 4,
+    });
+    block(
+      'b-hobbit-note',
+      'book-hobbit',
+      0,
+      'paragraph',
+      'Chapter 3: A Short Rest. Write down the riddle game for Sunday.',
+    );
+    block('book-secret-garden', 'page-today', 3, 'bullet', 'The Secret Garden', 'book', {
+      author: 'Frances Hodgson Burnett',
+      status: 'Up next',
+      rating: 0,
+    });
+    block('b-week', 'page-today', 4, 'heading', 'This week');
+    block('task-vet', 'page-today', 5, 'task', 'Book the vet for the dog', 'task', {
+      status: 'To do',
+      due: 'Sat, Oct 24',
+    });
+    block('task-pie', 'page-today', 6, 'task', "Apples and cinnamon for Saturday's pie", 'task', {
+      status: 'To do',
+      due: 'Sat, Oct 24',
+    });
+    block('task-library', 'page-today', 7, 'task', 'Return the library books', 'task', {
+      status: 'Done',
+      due: 'Thu, Oct 22',
+    });
+    block('b-evening', 'page-today', 8, 'heading', 'Evening');
+    block(
+      'b-evening-text',
+      'page-today',
+      9,
+      'paragraph',
+      'Soup for supper, then two chapters of The Hobbit by the fire. The maples along the lane are nearly all orange now.',
+    );
+    block('project-bakery', 'page-today', 10, 'bullet', 'Bakery opening', 'project', { status: 'Active' });
+    block(
+      'b-bakery-note',
+      'project-bakery',
+      0,
+      'paragraph',
+      'Theo is painting the shop front. Order the window sign before Friday.',
+    );
+
+    block('page-reading', null, 1, 'page', 'Reading list');
+    block('book-left-hand', 'page-reading', 0, 'bullet', 'The Left Hand of Darkness', 'book', {
+      author: 'Ursula K. Le Guin',
+      status: 'Finished',
+      rating: 5,
+    });
+    block('book-earthsea', 'page-reading', 1, 'bullet', 'A Wizard of Earthsea', 'book', {
+      author: 'Ursula K. Le Guin',
+      status: 'Finished',
+      rating: 5,
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* tags                                                                */
+  /* ------------------------------------------------------------------ */
+
+  private mapTagRow(row: TagRow): TagSchema {
+    const parsed = parseJson<unknown>(row.schema_json);
+    const fields = Array.isArray(parsed)
+      ? (parsed as TagSchema['fields'])
+      : ((parsed as { fields?: TagSchema['fields'] } | null)?.fields ?? []);
+    return { name: row.name, icon: row.icon, color: row.color, fields };
+  }
+
+  listTags(): TagSchema[] {
+    const rows = this.db.prepare('SELECT name, icon, color, schema_json FROM tags ORDER BY name').all() as unknown as TagRow[];
+    return rows.map((row) => this.mapTagRow(row));
+  }
+
+  getTag(name: string): TagSchema | null {
+    const normalized = normalizeTagName(name);
+    const row = this.db.prepare('SELECT name, icon, color, schema_json FROM tags WHERE name = ?').get(normalized) as unknown as TagRow | undefined;
+    return row ? this.mapTagRow(row) : null;
+  }
+
+  private getTagOrThrow(name: string): TagSchema {
+    const tag = this.getTag(name);
+    if (!tag) throw new Error(`Tag not found: #${name}`);
+    return tag;
+  }
+
+  ensureTag(name: string): TagSchema {
+    const normalized = normalizeTagName(name);
+    const existing = this.getTag(normalized);
+    if (existing) return existing;
+    const schema = emptyTagSchema(normalized);
+    this.db
+      .prepare('INSERT INTO tags (name, icon, color, schema_json) VALUES (?, ?, ?, ?)')
+      .run(schema.name, schema.icon, schema.color, JSON.stringify(schema.fields));
+    return schema;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* pages and blocks                                                    */
+  /* ------------------------------------------------------------------ */
+
+  private loadAllBlocks(): Map<string, BlockRow> {
+    const rows = this.db
+      .prepare('SELECT id, parent_id, position, kind, text, tag FROM blocks')
+      .all() as unknown as BlockRow[];
+    return new Map(rows.map((row) => [row.id, row]));
+  }
+
+  private childrenMap(all: Map<string, BlockRow>): Map<string, BlockRow[]> {
+    const map = new Map<string, BlockRow[]>();
+    for (const row of all.values()) {
+      if (!row.parent_id) continue;
+      const list = map.get(row.parent_id) ?? [];
+      list.push(row);
+      map.set(row.parent_id, list);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
+    }
+    return map;
+  }
+
+  private collectDescendants(pageId: string, all: Map<string, BlockRow>): Map<string, number> {
+    const children = this.childrenMap(all);
+    const result = new Map<string, number>();
+    const walk = (parentId: string, depth: number) => {
+      for (const row of children.get(parentId) ?? []) {
+        result.set(row.id, depth);
+        walk(row.id, depth + 1);
+      }
+    };
+    walk(pageId, 0);
+    return result;
+  }
+
+  private pageIdForBlock(blockId: string, all: Map<string, BlockRow>): string | null {
+    let current = all.get(blockId);
+    const seen = new Set<string>();
+    while (current) {
+      if (current.kind === 'page') return current.id;
+      if (!current.parent_id || seen.has(current.parent_id)) return null;
+      seen.add(current.parent_id);
+      current = all.get(current.parent_id);
+    }
+    return null;
+  }
+
+  listPages(): PageInfo[] {
+    const rows = this.db
+      .prepare("SELECT id, text, position FROM blocks WHERE kind = 'page' ORDER BY position, id")
+      .all() as unknown as Array<{ id: string; text: string; position: number }>;
+    return rows.map((row) => ({ id: row.id, title: row.text, position: row.position }));
+  }
+
+  getPage(pageId: string): { page: PageInfo; blocks: EditorBlock[] } {
+    const all = this.loadAllBlocks();
+    const pageRow = all.get(pageId);
+    if (!pageRow || pageRow.kind !== 'page') throw new Error(`Page not found: ${pageId}`);
+    const children = this.childrenMap(all);
+    const blocks: EditorBlock[] = [];
+    const walk = (parentId: string, depth: number) => {
+      for (const row of children.get(parentId) ?? []) {
+        blocks.push({
+          id: row.id,
+          kind: row.kind as ContentBlockKind,
+          text: row.text,
+          tag: row.tag,
+          depth,
+          position: row.position,
+        });
+        walk(row.id, depth + 1);
+      }
+    };
+    walk(pageId, 0);
+    return { page: { id: pageId, title: pageRow.text, position: pageRow.position }, blocks };
+  }
+
+  createPage(title: string): PageInfo {
+    return this.tx(() => {
+      const name = String(title ?? '').trim() || 'Untitled page';
+      const max = this.db
+        .prepare("SELECT COALESCE(MAX(position), -1) AS maxPos FROM blocks WHERE kind = 'page'")
+        .get() as { maxPos: number };
+      const position = Number(max.maxPos) + 1;
+      const id = randomUUID();
+      this.db
+        .prepare("INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, NULL, ?, 'page', ?, NULL)")
+        .run(id, position, name);
+      this.db
+        .prepare("INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, 0, 'paragraph', '', NULL)")
+        .run(randomUUID(), id);
+      return { id, title: name, position };
+    });
+  }
+
+  private normalizeBlockInputs(input: BlockInput[]): BlockInput[] {
+    if (!Array.isArray(input)) throw new Error('Blocks must be an array');
+    const seen = new Set<string>();
+    let previousDepth = 0;
+    return input.map((raw, index) => {
+      const id = String(raw?.id ?? '').trim();
+      if (!id) throw new Error(`Block at index ${index} has no id`);
+      if (seen.has(id)) throw new Error(`Duplicate block id: ${id}`);
+      seen.add(id);
+      const kind = String(raw.kind) as ContentBlockKind;
+      if (!(BLOCK_KINDS as readonly string[]).includes(kind)) throw new Error(`Invalid block kind: ${raw.kind}`);
+      let depth = Number.isFinite(Number(raw.depth)) ? Math.floor(Number(raw.depth)) : 0;
+      depth = Math.max(0, depth);
+      if (index === 0) depth = 0;
+      depth = Math.min(depth, previousDepth + 1);
+      previousDepth = depth;
+      const tag = raw.tag ? normalizeTagName(raw.tag) : null;
+      return { id, kind, text: String(raw.text ?? ''), tag, depth };
+    });
+  }
+
+  private blockSnapshot(id: string): Record<string, unknown> & { id: string; parentId: string | null; position: number; kind: string; text: string; tag: string | null } {
+    const row = this.db
+      .prepare('SELECT id, parent_id, position, kind, text, tag FROM blocks WHERE id = ?')
+      .get(id) as unknown as BlockRow | undefined;
+    if (!row) throw new Error(`Block not found: ${id}`);
+    const snapshot: Record<string, unknown> & {
+      id: string;
+      parentId: string | null;
+      position: number;
+      kind: string;
+      text: string;
+      tag: string | null;
+    } = {
+      id: row.id,
+      parentId: row.parent_id,
+      position: row.position,
+      kind: row.kind,
+      text: row.text,
+      tag: row.tag,
+    };
+    if (row.tag) {
+      const entity = this.db.prepare('SELECT fields_json FROM entities WHERE id = ?').get(id) as { fields_json: string } | undefined;
+      snapshot.fields = entity ? parseJson<Record<string, unknown>>(entity.fields_json) ?? {} : defaultFieldsFor(this.getTagOrThrow(row.tag));
+    }
+    return snapshot;
+  }
+
+  savePage(pageId: string, inputBlocks: BlockInput[], actor: Actor = HUMAN): { opIds: number[] } {
+    return this.tx(() => {
+      const all = this.loadAllBlocks();
+      const pageRow = all.get(pageId);
+      if (!pageRow || pageRow.kind !== 'page') throw new Error(`Page not found: ${pageId}`);
+      const inputs = this.normalizeBlockInputs(inputBlocks);
+
+      // compute tree shape (parentId + sibling position) from the flat depth list
+      const stack: Array<{ depth: number; id: string }> = [];
+      const siblingCounts = new Map<string, number>();
+      const normalized = inputs.map((block) => {
+        while (stack.length && stack[stack.length - 1].depth >= block.depth) stack.pop();
+        const parentId = stack.length ? stack[stack.length - 1].id : pageId;
+        const position = siblingCounts.get(parentId) ?? 0;
+        siblingCounts.set(parentId, position + 1);
+        stack.push({ depth: block.depth, id: block.id });
+        return { ...block, parentId, position };
+      });
+
+      for (const block of normalized) {
+        if (block.tag) this.ensureTag(block.tag);
+      }
+
+      const existingWithDepth = this.collectDescendants(pageId, all);
+      const batchId = randomUUID();
+      const opIds: number[] = [];
+      const recordApplied = (
+        op: Omit<OpInsert, 'actor' | 'status' | 'batchId'>,
+        applyValue: { oldValue: unknown; newValue: unknown },
+      ) => {
+        const opId = this.insertOp({ ...op, actor, status: 'applied', batchId });
+        const opLike: OpLike = {
+          action: op.action,
+          targetTable: op.targetTable,
+          targetId: op.targetId,
+          field: op.field ?? null,
+          oldValue: applyValue.oldValue,
+          newValue: applyValue.newValue,
+        };
+        this.applyDirection(opLike, 'forward');
+        opIds.push(opId);
+      };
+
+      // 1. insert new blocks in preorder so parents exist before children
+      const inputIds = new Set(normalized.map((b) => b.id));
+      for (const block of normalized) {
+        if (existingWithDepth.has(block.id)) continue;
+        if (all.has(block.id)) throw new Error(`Block ${block.id} belongs to another page`);
+        const snapshot = {
+          parentId: block.parentId,
+          position: block.position,
+          kind: block.kind,
+          text: block.text,
+          tag: block.tag,
+          fields: block.tag ? defaultFieldsFor(this.getTagOrThrow(block.tag)) : undefined,
+        };
+        recordApplied(
+          { action: 'create_block', targetTable: 'blocks', targetId: block.id, field: null, oldValue: null, newValue: snapshot },
+          { oldValue: null, newValue: snapshot },
+        );
+      }
+
+      // 2. update surviving blocks (text, kind, tag) and moves
+      for (const block of normalized) {
+        const old = existingWithDepth.has(block.id) ? all.get(block.id) : null;
+        if (!old) continue;
+        if (old.text !== block.text) {
+          recordApplied(
+            { action: 'update_block', targetTable: 'blocks', targetId: block.id, field: 'text', oldValue: old.text, newValue: block.text },
+            { oldValue: old.text, newValue: block.text },
+          );
+        }
+        if (old.kind !== block.kind) {
+          recordApplied(
+            { action: 'update_block', targetTable: 'blocks', targetId: block.id, field: 'kind', oldValue: old.kind, newValue: block.kind },
+            { oldValue: old.kind, newValue: block.kind },
+          );
+        }
+        if ((old.tag ?? null) !== (block.tag ?? null)) {
+          recordApplied(
+            { action: 'update_block', targetTable: 'blocks', targetId: block.id, field: 'tag', oldValue: old.tag, newValue: block.tag },
+            { oldValue: old.tag, newValue: block.tag },
+          );
+        }
+        if (old.parent_id !== block.parentId || old.position !== block.position) {
+          const oldMove = { parentId: old.parent_id, position: old.position };
+          const newMove = { parentId: block.parentId, position: block.position };
+          recordApplied(
+            { action: 'move_block', targetTable: 'blocks', targetId: block.id, field: null, oldValue: oldMove, newValue: newMove },
+            { oldValue: oldMove, newValue: newMove },
+          );
+        }
+      }
+
+      // 3. delete blocks that disappeared from the page, deepest first
+      const toDelete = [...existingWithDepth.entries()]
+        .filter(([id]) => !inputIds.has(id))
+        .sort((a, b) => b[1] - a[1]);
+      for (const [id] of toDelete) {
+        const current = this.db.prepare('SELECT id FROM blocks WHERE id = ?').get(id);
+        if (!current) continue;
+        const snapshot = this.blockSnapshot(id);
+        recordApplied(
+          { action: 'delete_block', targetTable: 'blocks', targetId: id, field: null, oldValue: snapshot, newValue: null },
+          { oldValue: snapshot, newValue: null },
+        );
+      }
+
+      return { opIds };
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* entities                                                            */
+  /* ------------------------------------------------------------------ */
+
+  private entityRowToRecord(row: { id: string; tag: string; fields_json: string; name: string; position: number }, all?: Map<string, BlockRow>): EntityRecord {
+    const blocks = all ?? this.loadAllBlocks();
+    return {
+      id: row.id,
+      tag: row.tag,
+      name: row.name,
+      fields: parseJson<Record<string, unknown>>(row.fields_json) ?? {},
+      blockId: row.id,
+      pageId: this.pageIdForBlock(row.id, blocks),
+      position: row.position,
+    };
+  }
+
+  listEntities(filter: EntityFilter = {}): EntityRecord[] {
+    const rows = this.db
+      .prepare(
+        'SELECT e.id, e.tag, e.fields_json, b.text AS name, b.position FROM entities e JOIN blocks b ON b.id = e.id ORDER BY b.text COLLATE NOCASE, e.id',
+      )
+      .all() as unknown as Array<{ id: string; tag: string; fields_json: string; name: string; position: number }>;
+    const all = this.loadAllBlocks();
+    let entities = rows.map((row) => this.entityRowToRecord(row, all));
+    if (filter.tag) {
+      const tag = normalizeTagName(filter.tag);
+      entities = entities.filter((e) => e.tag === tag);
+    }
+    if (filter.query) {
+      const needle = filter.query.toLowerCase();
+      entities = entities.filter((e) => {
+        if (e.name.toLowerCase().includes(needle)) return true;
+        return Object.values(e.fields).some((v) => String(v).toLowerCase().includes(needle));
+      });
+    }
+    if (filter.limit !== undefined) entities = entities.slice(0, Math.max(0, filter.limit));
+    return entities;
+  }
+
+  getEntity(id: string): EntityRecord | null {
+    const row = this.db
+      .prepare('SELECT e.id, e.tag, e.fields_json, b.text AS name, b.position FROM entities e JOIN blocks b ON b.id = e.id WHERE e.id = ?')
+      .get(id) as unknown as { id: string; tag: string; fields_json: string; name: string; position: number } | undefined;
+    return row ? this.entityRowToRecord(row) : null;
+  }
+
+  private applyFieldPatch(entityId: string, patch: Record<string, unknown>, actor: Actor, status: 'applied' | 'pending'): WriteResult {
+    const row = this.db
+      .prepare('SELECT e.id, e.tag, e.fields_json FROM entities e JOIN blocks b ON b.id = e.id WHERE e.id = ?')
+      .get(entityId) as unknown as EntityRow | undefined;
+    if (!row) throw new Error(`Entity not found: ${entityId}`);
+    const tag = this.getTagOrThrow(row.tag);
+    const clean = validatePatch(tag, patch);
+    const current = parseJson<Record<string, unknown>>(row.fields_json) ?? {};
+    const changes = Object.entries(clean)
+      .filter(([key, value]) => !sameJson(current[key], value))
+      .map(([key, value]) => ({ key, oldValue: current[key] ?? null, newValue: value }));
+    if (changes.length === 0) {
+      return { status, opIds: [], entity: this.getEntity(entityId) };
+    }
+    const batchId = randomUUID();
+    const opIds: number[] = [];
+    for (const change of changes) {
+      const opId = this.insertOp({
+        actor,
+        action: 'update_field',
+        targetTable: 'entities',
+        targetId: entityId,
+        field: change.key,
+        oldValue: change.oldValue,
+        newValue: change.newValue,
+        status,
+        batchId,
+      });
+      opIds.push(opId);
+      if (status === 'applied') {
+        this.applyDirection(
+          {
+            action: 'update_field',
+            targetTable: 'entities',
+            targetId: entityId,
+            field: change.key,
+            oldValue: change.oldValue,
+            newValue: change.newValue,
+          },
+          'forward',
+        );
+      }
+    }
+    return { status, opIds, entity: this.getEntity(entityId) };
+  }
+
+  updateEntityFields(entityId: string, patch: Record<string, unknown>, actor: Actor = HUMAN): WriteResult {
+    return this.tx(() => this.applyFieldPatch(entityId, patch, actor, 'applied'));
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* connections and agent writes                                        */
+  /* ------------------------------------------------------------------ */
+
+  private mapConnection(row: { name: string; policy: string; created_at: string }): ConnectionRecord {
+    return { name: row.name, policy: row.policy as ConnectionPolicy, createdAt: row.created_at };
+  }
+
+  listConnections(): ConnectionRecord[] {
+    const rows = this.db
+      .prepare('SELECT name, policy, created_at FROM connections ORDER BY created_at, name')
+      .all() as unknown as Array<{ name: string; policy: string; created_at: string }>;
+    return rows.map((row) => this.mapConnection(row));
+  }
+
+  getConnection(name: string): ConnectionRecord | null {
+    const row = this.db
+      .prepare('SELECT name, policy, created_at FROM connections WHERE name = ?')
+      .get(String(name ?? '').trim()) as unknown as { name: string; policy: string; created_at: string } | undefined;
+    return row ? this.mapConnection(row) : null;
+  }
+
+  private requireConnection(name: string): ConnectionRecord {
+    const connection = this.getConnection(name);
+    if (!connection) {
+      throw new Error(
+        `Connection "${name}" is not registered in this notebook. Add it in Endpaper under Connections first.`,
+      );
+    }
+    return connection;
+  }
+
+  createConnection(name: string, policy: ConnectionPolicy = 'approval'): ConnectionRecord {
+    return this.tx(() => {
+      const clean = String(name ?? '').trim();
+      if (!clean) throw new Error('Connection name is required');
+      if (clean.length > 64) throw new Error('Connection name is too long (max 64 characters)');
+      if (policy !== 'approval' && policy !== 'direct') throw new Error(`Invalid connection policy: ${policy}`);
+      if (this.getConnection(clean)) throw new Error(`Connection "${clean}" already exists`);
+      const createdAt = new Date().toISOString();
+      this.db.prepare('INSERT INTO connections (name, policy, created_at) VALUES (?, ?, ?)').run(clean, policy, createdAt);
+      return { name: clean, policy, createdAt };
+    });
+  }
+
+  setConnectionPolicy(name: string, policy: ConnectionPolicy): ConnectionRecord {
+    return this.tx(() => {
+      if (policy !== 'approval' && policy !== 'direct') throw new Error(`Invalid connection policy: ${policy}`);
+      const connection = this.requireConnection(name);
+      this.db.prepare('UPDATE connections SET policy = ? WHERE name = ?').run(policy, connection.name);
+      return { ...connection, policy };
+    });
+  }
+
+  deleteConnection(name: string): void {
+    this.tx(() => {
+      this.db.prepare('DELETE FROM connections WHERE name = ?').run(String(name ?? '').trim());
+    });
+  }
+
+  agentUpdateFields(connectionName: string, entityId: string, patch: Record<string, unknown>): WriteResult {
+    return this.tx(() => {
+      const connection = this.requireConnection(connectionName);
+      const status = connection.policy === 'approval' ? 'pending' : 'applied';
+      return this.applyFieldPatch(entityId, patch, { kind: 'agent', name: connection.name }, status);
+    });
+  }
+
+  agentCreateEntity(connectionName: string, input: AgentEntityInput): WriteResult {
+    return this.tx(() => {
+      const connection = this.requireConnection(connectionName);
+      const tagName = normalizeTagName(input.tag);
+      const text = String(input.text ?? '').trim();
+      if (!text) throw new Error('Entity text is required');
+      const tag = this.ensureTag(tagName);
+      const fields = { ...defaultFieldsFor(tag), ...validatePatch(tag, input.fields ?? {}) };
+      const pages = this.listPages();
+      if (pages.length === 0) throw new Error('Notebook has no pages');
+      const pageId = pages[0].id;
+      const max = this.db
+        .prepare('SELECT COALESCE(MAX(position), -1) AS maxPos FROM blocks WHERE parent_id = ?')
+        .get(pageId) as { maxPos: number };
+      const id = randomUUID();
+      const snapshot = {
+        parentId: pageId,
+        position: Number(max.maxPos) + 1,
+        kind: tagName === 'task' ? 'task' : 'bullet',
+        text,
+        tag: tagName,
+        fields,
+      };
+      const status = connection.policy === 'approval' ? 'pending' : 'applied';
+      const opId = this.insertOp({
+        actor: { kind: 'agent', name: connection.name },
+        action: 'create_entity',
+        targetTable: 'entities',
+        targetId: id,
+        field: null,
+        oldValue: null,
+        newValue: snapshot,
+        status,
+        batchId: randomUUID(),
+      });
+      if (status === 'applied') {
+        this.applyDirection(
+          { action: 'create_entity', targetTable: 'entities', targetId: id, field: null, oldValue: null, newValue: snapshot },
+          'forward',
+        );
+      }
+      return { status, opIds: [opId], entity: status === 'applied' ? this.getEntity(id) : null };
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* op log                                                              */
+  /* ------------------------------------------------------------------ */
+
+  private insertOp(op: OpInsert): number {
+    const result = this.db
+      .prepare(
+        `INSERT INTO op_log (ts, actor_kind, actor_name, action, target_table, target_id, field, old_value, new_value, status, batch_id, revert_of)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        new Date().toISOString(),
+        op.actor.kind,
+        op.actor.name,
+        op.action,
+        op.targetTable,
+        op.targetId,
+        op.field ?? null,
+        rowJson(op.oldValue),
+        rowJson(op.newValue),
+        op.status,
+        op.batchId ?? null,
+        op.revertOf ?? null,
+      );
+    return Number(result.lastInsertRowid);
+  }
+
+  private getOpRow(id: number): OpRow | undefined {
+    return this.db.prepare('SELECT * FROM op_log WHERE id = ?').get(id) as unknown as OpRow | undefined;
+  }
+
+  private mapOpRow(row: OpRow, tagMap?: Map<string, TagSchema>): OpRecord & { oldValue: unknown; newValue: unknown } {
+    const parsed: OpLike = {
+      action: row.action as OpAction,
+      targetTable: row.target_table,
+      targetId: row.target_id,
+      field: row.field,
+      oldValue: parseJson<unknown>(row.old_value),
+      newValue: parseJson<unknown>(row.new_value),
+    };
+    return {
+      id: row.id,
+      ts: row.ts,
+      actorKind: row.actor_kind as Actor['kind'],
+      actorName: row.actor_name,
+      action: parsed.action,
+      targetTable: parsed.targetTable,
+      targetId: parsed.targetId,
+      field: parsed.field,
+      oldValue: parsed.oldValue,
+      newValue: parsed.newValue,
+      status: row.status as OpStatus,
+      batchId: row.batch_id,
+      revertOf: row.revert_of,
+      revertedBy: row.reverted_by,
+      summary: this.describeOpRow(row, tagMap),
+    };
+  }
+
+  private describeOpRow(row: OpRow, tagMap?: Map<string, TagSchema>): string {
+    if (row.revert_of !== null) {
+      const original = this.getOpRow(row.revert_of);
+      if (original && original.revert_of === null) {
+        return `Undo of #${row.revert_of}: ${this.describeBasicOp(original, tagMap)}`;
+      }
+      return `Undo of #${row.revert_of}`;
+    }
+    return this.describeBasicOp(row, tagMap);
+  }
+
+  private describeBasicOp(row: OpRow, tagMap?: Map<string, TagSchema>): string {
+    const actor = row.actor_kind === 'human' ? 'You' : `Agent ${row.actor_name}`;
+    const oldValue = parseJson<unknown>(row.old_value);
+    const newValue = parseJson<unknown>(row.new_value);
+    const tags = tagMap ?? new Map(this.listTags().map((t) => [t.name, t]));
+    switch (row.action as OpAction) {
+      case 'update_field': {
+        const entity = this.db
+          .prepare('SELECT e.tag, b.text AS name FROM entities e JOIN blocks b ON b.id = e.id WHERE e.id = ?')
+          .get(row.target_id) as { tag: string; name: string } | undefined;
+        const tagName = entity?.tag ?? '';
+        const fieldDef = tags.get(tagName)?.fields.find((f) => f.key === row.field);
+        const fieldLabel = fieldDef?.label ?? row.field ?? 'field';
+        const subject = entity ? `#${entity.tag} "${truncate(entity.name, 36)}"` : row.target_id;
+        return `${actor} changed ${fieldLabel} of ${subject} from ${formatValue(oldValue)} to ${formatValue(newValue)}`;
+      }
+      case 'create_entity': {
+        const snap = (newValue ?? oldValue) as { tag?: string; text?: string } | null;
+        return `${actor} created #${snap?.tag ?? 'entity'} "${truncate(String(snap?.text ?? row.target_id), 40)}"`;
+      }
+      case 'create_block': {
+        const snap = newValue as { kind?: string; text?: string } | null;
+        const label = snap?.text ? `"${truncate(snap.text, 40)}"` : row.target_id;
+        return `${actor} added a ${snap?.kind ?? 'block'} ${label}`;
+      }
+      case 'update_block': {
+        const block = this.db.prepare('SELECT text FROM blocks WHERE id = ?').get(row.target_id) as { text: string } | undefined;
+        const currentText = block?.text ?? '';
+        if (row.field === 'tag') {
+          if (oldValue) return `${actor} changed ${row.target_id} from #${String(oldValue)} to #${String(newValue)}`;
+          return `${actor} tagged "${truncate(currentText, 40)}" as #${String(newValue)}`;
+        }
+        if (row.field === 'kind') return `${actor} changed block type from ${String(oldValue)} to ${String(newValue)}`;
+        if (row.field === 'text') return `${actor} edited "${truncate(String(oldValue ?? ''), 32)}" to "${truncate(String(newValue ?? ''), 32)}"`;
+        return `${actor} updated block ${row.target_id}`;
+      }
+      case 'delete_block': {
+        const snap = oldValue as { text?: string; tag?: string | null } | null;
+        return `${actor} deleted ${snap?.tag ? `#${snap.tag} ` : 'block '}"${truncate(String(snap?.text ?? row.target_id), 40)}"`;
+      }
+      case 'move_block': {
+        const block = this.db.prepare('SELECT text FROM blocks WHERE id = ?').get(row.target_id) as { text: string } | undefined;
+        return `${actor} moved "${truncate(block?.text ?? row.target_id, 40)}"`;
+      }
+      default:
+        return `${actor} changed ${row.target_id}`;
+    }
+  }
+
+  private mapOpWithoutSummary(row: OpRow): OpLike {
+    return {
+      action: row.action as OpAction,
+      targetTable: row.target_table,
+      targetId: row.target_id,
+      field: row.field,
+      oldValue: parseJson<unknown>(row.old_value),
+      newValue: parseJson<unknown>(row.new_value),
+    };
+  }
+
+  private applyDirection(op: OpLike, direction: 'forward' | 'backward'): void {
+    const value = direction === 'forward' ? op.newValue : op.oldValue;
+    switch (op.action) {
+      case 'create_entity': {
+        if (direction === 'forward') {
+          const snap = op.newValue as {
+            parentId: string;
+            position: number;
+            kind: ContentBlockKind;
+            text: string;
+            tag: string;
+            fields?: Record<string, unknown>;
+          };
+          this.ensureTag(snap.tag);
+          this.db
+            .prepare('INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)')
+            .run(op.targetId, snap.parentId, snap.position, snap.kind, snap.text, snap.tag);
+          this.db
+            .prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
+            .run(op.targetId, snap.tag, JSON.stringify(snap.fields ?? {}));
+        } else {
+          this.db.prepare('DELETE FROM blocks WHERE id = ?').run(op.targetId);
+        }
+        break;
+      }
+      case 'update_field': {
+        const row = this.db.prepare('SELECT fields_json FROM entities WHERE id = ?').get(op.targetId) as { fields_json: string } | undefined;
+        if (!row) throw new Error(`Entity not found: ${op.targetId}`);
+        const fields = parseJson<Record<string, unknown>>(row.fields_json) ?? {};
+        fields[op.field ?? ''] = value;
+        this.db.prepare('UPDATE entities SET fields_json = ? WHERE id = ?').run(JSON.stringify(fields), op.targetId);
+        break;
+      }
+      case 'create_block': {
+        if (direction === 'forward') {
+          const snap = op.newValue as {
+            parentId: string;
+            position: number;
+            kind: ContentBlockKind;
+            text: string;
+            tag: string | null;
+            fields?: Record<string, unknown>;
+          };
+          if (snap.tag) this.ensureTag(snap.tag);
+          this.db
+            .prepare('INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)')
+            .run(op.targetId, snap.parentId, snap.position, snap.kind, snap.text, snap.tag);
+          if (snap.tag) {
+            const fields = snap.fields ?? defaultFieldsFor(this.getTagOrThrow(snap.tag));
+            this.db
+              .prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
+              .run(op.targetId, snap.tag, JSON.stringify(fields));
+          }
+        } else {
+          this.db.prepare('DELETE FROM blocks WHERE id = ?').run(op.targetId);
+        }
+        break;
+      }
+      case 'update_block': {
+        if (op.field === 'tag') {
+          const newTag = value as string | null;
+          if (newTag) this.ensureTag(newTag);
+          this.db.prepare('UPDATE blocks SET tag = ? WHERE id = ?').run(newTag, op.targetId);
+          if (newTag) {
+            const existing = this.db.prepare('SELECT id FROM entities WHERE id = ?').get(op.targetId) as { id: string } | undefined;
+            const defaults = JSON.stringify(defaultFieldsFor(this.getTagOrThrow(newTag)));
+            if (existing) {
+              this.db.prepare('UPDATE entities SET tag = ?, fields_json = ? WHERE id = ?').run(newTag, defaults, op.targetId);
+            } else {
+              this.db
+                .prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
+                .run(op.targetId, newTag, defaults);
+            }
+          } else {
+            this.db.prepare('DELETE FROM entities WHERE id = ?').run(op.targetId);
+          }
+        } else if (op.field === 'text' || op.field === 'kind') {
+          const column = op.field === 'text' ? 'text' : 'kind';
+          this.db.prepare(`UPDATE blocks SET ${column} = ? WHERE id = ?`).run(value as string, op.targetId);
+        } else {
+          throw new Error(`Unsupported block field: ${op.field}`);
+        }
+        break;
+      }
+      case 'delete_block': {
+        if (direction === 'forward') {
+          this.db.prepare('DELETE FROM blocks WHERE id = ?').run(op.targetId);
+        } else {
+          const snap = op.oldValue as {
+            parentId: string | null;
+            position: number;
+            kind: ContentBlockKind;
+            text: string;
+            tag: string | null;
+            fields?: Record<string, unknown>;
+          };
+          if (snap.tag) this.ensureTag(snap.tag);
+          this.db
+            .prepare('INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)')
+            .run(op.targetId, snap.parentId, snap.position, snap.kind, snap.text, snap.tag);
+          if (snap.tag) {
+            this.db
+              .prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
+              .run(op.targetId, snap.tag, JSON.stringify(snap.fields ?? {}));
+          }
+        }
+        break;
+      }
+      case 'move_block': {
+        const move = value as { parentId: string | null; position: number };
+        this.db
+          .prepare('UPDATE blocks SET parent_id = ?, position = ? WHERE id = ?')
+          .run(move.parentId, move.position, op.targetId);
+        break;
+      }
+      default:
+        throw new Error(`Unsupported op action: ${op.action}`);
+    }
+  }
+
+  listOps(limit = 100): OpRecord[] {
+    const clamped = Math.max(1, Math.min(Math.floor(Number(limit) || 100), 5000));
+    const rows = this.db
+      .prepare('SELECT * FROM op_log ORDER BY id DESC LIMIT ?')
+      .all(clamped) as unknown as OpRow[];
+    const tagMap = new Map(this.listTags().map((t) => [t.name, t]));
+    return rows.map((row) => this.mapOpRow(row, tagMap));
+  }
+
+  getOp(id: number): OpRecord | null {
+    const row = this.getOpRow(id);
+    return row ? this.mapOpRow(row) : null;
+  }
+
+  getRevision(): number {
+    const row = this.db.prepare('SELECT COALESCE(MAX(id), 0) AS rev FROM op_log').get() as { rev: number };
+    return Number(row.rev);
+  }
+
+  approveOp(opId: number): OpRecord {
+    return this.tx(() => {
+      const row = this.getOpRow(opId);
+      if (!row) throw new Error(`Change not found: #${opId}`);
+      if (row.status !== 'pending') throw new Error(`Change #${opId} is ${row.status}, not pending`);
+      this.applyDirection(this.mapOpWithoutSummary(row), 'forward');
+      this.db.prepare("UPDATE op_log SET status = 'applied' WHERE id = ?").run(opId);
+      return this.getOp(opId)!;
+    });
+  }
+
+  rejectOp(opId: number): OpRecord {
+    return this.tx(() => {
+      const row = this.getOpRow(opId);
+      if (!row) throw new Error(`Change not found: #${opId}`);
+      if (row.status !== 'pending') throw new Error(`Change #${opId} is ${row.status}, not pending`);
+      this.db.prepare("UPDATE op_log SET status = 'rejected' WHERE id = ?").run(opId);
+      return this.getOp(opId)!;
+    });
+  }
+
+  undoOp(opId: number, actor: Actor = HUMAN): OpRecord {
+    return this.tx(() => {
+      const row = this.getOpRow(opId);
+      if (!row) throw new Error(`Change not found: #${opId}`);
+      if (row.revert_of !== null) throw new Error('An undo change cannot itself be undone');
+      if (row.status !== 'applied') throw new Error(`Change #${opId} is ${row.status}; only applied changes can be undone`);
+      const op = this.mapOpWithoutSummary(row);
+      const inverseId = this.insertOp({
+        actor,
+        action: op.action,
+        targetTable: op.targetTable,
+        targetId: op.targetId,
+        field: op.field,
+        oldValue: op.newValue,
+        newValue: op.oldValue,
+        status: 'applied',
+        batchId: randomUUID(),
+        revertOf: opId,
+      });
+      this.applyDirection(op, 'backward');
+      this.db.prepare("UPDATE op_log SET status = 'reverted', reverted_by = ? WHERE id = ?").run(inverseId, opId);
+      return this.getOp(inverseId)!;
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* state + export                                                      */
+  /* ------------------------------------------------------------------ */
+
+  getState(): NotebookState {
+    return {
+      path: this.filePath,
+      revision: this.getRevision(),
+      pages: this.listPages(),
+      tags: this.listTags(),
+      entities: this.listEntities({ limit: 2000 }),
+      connections: this.listConnections(),
+      ops: this.listOps(100),
+    };
+  }
+
+  private exportSnapshot(): ExportSnapshot {
+    const pages = this.listPages();
+    const blocksByPage: Record<string, EditorBlock[]> = {};
+    for (const page of pages) blocksByPage[page.id] = this.getPage(page.id).blocks;
+    return {
+      exportedAt: new Date().toISOString(),
+      tags: this.listTags(),
+      pages,
+      blocksByPage,
+      entities: this.listEntities({ limit: 100000 }),
+    };
+  }
+
+  exportMarkdown(): string {
+    return exportMarkdown(this.exportSnapshot());
+  }
+
+  exportJSON(): string {
+    const snapshot = this.exportSnapshot();
+    return exportJson({
+      ...snapshot,
+      opLog: this.listOps(5000),
+      connections: this.listConnections(),
+    });
+  }
+
+  exportToFiles(dir?: string): ExportResult {
+    const outDir = dir ?? (this.filePath === ':memory:' ? path.join(process.cwd(), 'Exports') : path.join(path.dirname(this.filePath), 'Exports'));
+    mkdirSync(outDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const markdownPath = path.join(outDir, `Endpaper-${stamp}.md`);
+    const jsonPath = path.join(outDir, `Endpaper-${stamp}.json`);
+    writeFileSync(markdownPath, this.exportMarkdown(), 'utf8');
+    writeFileSync(jsonPath, this.exportJSON(), 'utf8');
+    return { markdownPath, jsonPath };
+  }
+}

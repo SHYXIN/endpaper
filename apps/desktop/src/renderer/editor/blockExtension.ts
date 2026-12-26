@@ -1,0 +1,264 @@
+import { mergeAttributes, Node } from '@tiptap/core';
+import { ReactNodeViewRenderer } from '@tiptap/react';
+import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
+import type { Transaction } from '@tiptap/pm/state';
+import { Decoration, DecorationSet } from '@tiptap/pm/view';
+import { BlockView } from './BlockView';
+
+export const Doc = Node.create({
+  name: 'doc',
+  topNode: true,
+  content: 'block+',
+});
+
+export const TextNode = Node.create({
+  name: 'text',
+  group: 'inline',
+});
+
+let idCounter = 0;
+export function makeBlockId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    try {
+      return crypto.randomUUID();
+    } catch {
+      // fall through to fallback for non-secure contexts
+    }
+  }
+  idCounter += 1;
+  return `b-${Date.now().toString(36)}-${idCounter}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+const normalizeKey = new PluginKey('endpaper-normalize');
+const foldKey = new PluginKey('endpaper-fold');
+
+const normalizePlugin = new Plugin({
+  key: normalizeKey,
+  appendTransaction(transactions: readonly Transaction[], _oldState, newState) {
+    const commitTags = transactions.some((tr) => Boolean(tr.getMeta('endpaperCommitTags')));
+    if (!transactions.some((tr) => tr.docChanged) && !commitTags) return null;
+    let previousDepth = -1;
+    let index = 0;
+    const seen = new Set<string>();
+    const fixes: Array<(tr: Transaction) => void> = [];
+
+    newState.doc.forEach((node, offset) => {
+      if (fixes.length > 0) return;
+      const attrs = node.attrs as Record<string, unknown>;
+      const text = node.textContent;
+      const id = attrs.id as string | null;
+      const pos = offset;
+      const duplicate = Boolean(id) && seen.has(id as string);
+
+      if (!id || duplicate) {
+        const newId = makeBlockId();
+        const newAttrs = duplicate
+          ? { ...attrs, id: newId, kind: 'paragraph', tag: null, depth: Math.max(0, previousDepth), folded: false }
+          : { ...attrs, id: newId };
+        fixes.push((tr) => {
+          tr.setNodeMarkup(pos, undefined, newAttrs);
+        });
+        return;
+      }
+      seen.add(id as string);
+
+      const currentDepth = Number(attrs.depth) || 0;
+      const depth = Math.max(0, Math.min(currentDepth, index === 0 ? 0 : previousDepth + 1));
+
+      if (!attrs.tag) {
+        let markdownKind: string | null = null;
+        let removeLength = 0;
+        if (text.startsWith('# ') && text.length > 2) {
+          markdownKind = 'heading';
+          removeLength = 2;
+        } else if (text.startsWith('- ') && text.length > 2) {
+          markdownKind = 'bullet';
+          removeLength = 2;
+        }
+        if (markdownKind) {
+          fixes.push((tr) => {
+            tr.delete(pos + 1, pos + 1 + removeLength);
+            tr.setNodeMarkup(pos, undefined, { ...attrs, id, kind: markdownKind, depth, folded: false });
+          });
+          return;
+        }
+
+        // While typing, only commit once whitespace follows the tag. On blur, Tab or Enter,
+        // a tag at the very end of the block commits too.
+        const tagPattern = commitTags ? /(?:^|\s)#([\p{L}\p{N}_-]+)\s*$/u : /(?:^|\s)#([\p{L}\p{N}_-]+)\s+$/u;
+        const match = text.match(tagPattern);
+        if (match && match.index !== undefined) {
+          const tag = match[1].toLowerCase();
+          const start = match.index;
+          const newKind = tag === 'task' ? 'task' : attrs.kind === 'paragraph' ? 'bullet' : attrs.kind;
+          fixes.push((tr) => {
+            tr.delete(pos + 1 + start, pos + 1 + text.length);
+            tr.setNodeMarkup(pos, undefined, { ...attrs, id, tag, kind: newKind, depth, folded: false });
+          });
+          return;
+        }
+      }
+
+      if (depth !== currentDepth) {
+        fixes.push((tr) => {
+          tr.setNodeMarkup(pos, undefined, { ...attrs, id, depth });
+        });
+        return;
+      }
+
+      previousDepth = depth;
+      index += 1;
+    });
+
+    if (fixes.length === 0) return null;
+    const tr = newState.tr;
+    fixes[0](tr);
+    return tr;
+  },
+});
+
+const foldPlugin = new Plugin({
+  key: foldKey,
+  props: {
+    decorations(state) {
+      const decorations: Decoration[] = [];
+      let hideBelow: number | null = null;
+      state.doc.forEach((node, offset) => {
+        const depth = Number(node.attrs.depth) || 0;
+        if (hideBelow !== null && depth > hideBelow) {
+          decorations.push(Decoration.node(offset, offset + node.nodeSize, { class: 'is-fold-hidden' }));
+          return;
+        }
+        if (hideBelow !== null) hideBelow = null;
+        if (node.attrs.folded) hideBelow = depth;
+      });
+      return DecorationSet.create(state.doc, decorations);
+    },
+  },
+});
+
+function findTopBlock(editor: any): { node: any; pos: number } | null {
+  const { $from } = editor.state.selection;
+  if ($from.depth < 1) return null;
+  const node = $from.node(1);
+  if (!node || node.type.name !== 'block') return null;
+  return { node, pos: $from.before(1) };
+}
+
+function finalizeTrailingTag(editor: any): boolean {
+  const target = findTopBlock(editor);
+  if (!target) return false;
+  if (target.node.attrs.tag) return false;
+  if (!/(?:^|\s)#([\p{L}\p{N}_-]+)\s*$/u.test(target.node.textContent)) return false;
+  editor.view.dispatch(editor.state.tr.setMeta('endpaperCommitTags', true));
+  return true;
+}
+
+function changeDepth(editor: any, delta: number): boolean {
+  const target = findTopBlock(editor);
+  if (!target) return false;
+  const { node, pos } = target;
+  const current = Number(node.attrs.depth) || 0;
+  const depth = Math.max(0, Math.min(8, current + delta));
+  if (depth === current) return true;
+  const tr = editor.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, depth });
+  editor.view.dispatch(tr);
+  return true;
+}
+
+function splitTopBlock(editor: any): boolean {
+  const { state, view } = editor;
+  const selection = state.selection;
+  if (!selection.empty) return false;
+  const target = findTopBlock(editor);
+  if (!target) return false;
+  const { node, pos } = target;
+  const text: string = node.textContent;
+  const offset: number = selection.$from.parentOffset;
+  const before = text.slice(0, offset);
+  const after = text.slice(offset);
+  const beforeNode = node.type.create(node.attrs, before ? [state.schema.text(before)] : []);
+  const afterNode = node.type.create(
+    {
+      id: makeBlockId(),
+      kind: 'paragraph',
+      tag: null,
+      depth: Number(node.attrs.depth) || 0,
+      folded: false,
+    },
+    after ? [state.schema.text(after)] : [],
+  );
+  const tr = state.tr.replaceWith(pos, pos + node.nodeSize, [beforeNode, afterNode]);
+  const cursor = pos + beforeNode.nodeSize + 1;
+  tr.setSelection(TextSelection.create(tr.doc, cursor));
+  view.dispatch(tr);
+  return true;
+}
+
+function removeEmptyBlock(editor: any): boolean {
+  const { state } = editor;
+  const selection = state.selection;
+  if (!selection.empty) return false;
+  const target = findTopBlock(editor);
+  if (!target) return false;
+  if (target.node.textContent !== '') return false;
+  if (state.doc.childCount <= 1) return false;
+  const { pos, node } = target;
+  const tr = state.tr.delete(pos, pos + node.nodeSize);
+  const near = Math.max(1, Math.min(pos - 1, tr.doc.content.size - 1));
+  tr.setSelection(TextSelection.near(tr.doc.resolve(near)));
+  editor.view.dispatch(tr);
+  return true;
+}
+
+export const BlockExtension = Node.create({
+  name: 'block',
+  group: 'block',
+  content: 'inline*',
+  defining: true,
+  selectable: false,
+
+  addAttributes() {
+    return {
+      id: { default: null },
+      kind: { default: 'paragraph' },
+      tag: { default: null },
+      depth: { default: 0 },
+      folded: { default: false },
+    };
+  },
+
+  parseHTML() {
+    return [{ tag: 'div[data-block]' }];
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ['div', mergeAttributes(HTMLAttributes, { 'data-block': '' }), 0];
+  },
+
+  addNodeView() {
+    return ReactNodeViewRenderer(BlockView);
+  },
+
+  addKeyboardShortcuts() {
+    return {
+      Enter: () => {
+        finalizeTrailingTag(this.editor);
+        return splitTopBlock(this.editor);
+      },
+      Tab: () => {
+        finalizeTrailingTag(this.editor);
+        return changeDepth(this.editor, 1);
+      },
+      'Shift-Tab': () => {
+        finalizeTrailingTag(this.editor);
+        return changeDepth(this.editor, -1);
+      },
+      Backspace: () => removeEmptyBlock(this.editor),
+    };
+  },
+
+  addProseMirrorPlugins() {
+    return [normalizePlugin, foldPlugin];
+  },
+});

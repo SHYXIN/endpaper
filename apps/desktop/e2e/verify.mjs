@@ -1,0 +1,410 @@
+// End-to-end acceptance for Endpaper v0.1. Drives the real Electron app and a real stdio MCP client.
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { Notebook } from '@endpaper/core';
+import { _electron as electron } from 'playwright';
+
+const require = createRequire(import.meta.url);
+const electronPath = require('electron');
+const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const artifactDir = path.join(appRoot, 'e2e-artifacts');
+mkdirSync(artifactDir, { recursive: true });
+
+const tmp = mkdtempSync(path.join(tmpdir(), 'endpaper-e2e-'));
+const notebookPath = path.join(tmp, 'Notebook.sqlite');
+const env = Object.fromEntries(Object.entries(process.env).filter(([, value]) => value !== undefined));
+delete env.ELECTRON_RUN_AS_NODE;
+env.ENDPAPER_NOTEBOOK = notebookPath;
+
+const results = [];
+const consoleErrors = [];
+const shots = [];
+let mcpClient = null;
+let mcpTransport = null;
+let nb = null;
+let raw = null;
+let electronApp = null;
+let page = null;
+
+function expect(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+async function waitFor(fn, message, timeout = 12000) {
+  const started = Date.now();
+  let lastError = null;
+  while (Date.now() - started < timeout) {
+    try {
+      const value = await fn();
+      if (value) return value;
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`${message}${lastError ? ` (last error: ${lastError.message})` : ''}`);
+}
+
+async function step(name, fn) {
+  try {
+    const evidence = await fn();
+    results.push({ name, ok: true, evidence: evidence ?? '' });
+    console.log(`PASS ${name}`);
+  } catch (error) {
+    results.push({ name, ok: false, error: error.message });
+    console.log(`FAIL ${name}: ${error.message}`);
+    try {
+      if (page) await page.screenshot({ path: path.join(artifactDir, `FAIL-${results.length}.png`), scale: 'css' });
+    } catch {
+      // ignore screenshot failure
+    }
+  }
+}
+
+async function shot(name) {
+  const file = path.join(artifactDir, name);
+  await page.screenshot({ path: file, scale: 'css' });
+  shots.push(name);
+  return file;
+}
+
+function readEntity(id) {
+  const row = raw.prepare('SELECT e.tag, e.fields_json, b.text AS name FROM entities e JOIN blocks b ON b.id = e.id WHERE e.id = ?').get(id);
+  return row ? { tag: row.tag, name: row.name, fields: JSON.parse(row.fields_json) } : null;
+}
+
+async function mcpCall(name, args = {}) {
+  const response = await mcpClient.callTool({ name, arguments: args });
+  const content = response.content ?? [];
+  const text = content[0]?.text ?? '';
+  if (response.isError) throw new Error(`MCP tool ${name} failed: ${text}`);
+  return JSON.parse(text);
+}
+
+try {
+  electronApp = await electron.launch({ executablePath: electronPath, args: ['.'], cwd: appRoot, env });
+  page = await electronApp.firstWindow();
+  page.setDefaultTimeout(12000);
+  page.on('pageerror', (error) => consoleErrors.push(`pageerror: ${error}`));
+  page.on('console', (message) => {
+    if (message.type() === 'error') consoleErrors.push(`console: ${message.text()}`);
+  });
+  await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+  nb = Notebook.open(notebookPath);
+  raw = new DatabaseSync(notebookPath);
+
+  await step('criterion 1: boots offline from one local SQLite file, readme table documents schema', async () => {
+    expect(existsSync(notebookPath), 'notebook file was not created');
+    expect((await page.title()) === 'Endpaper', 'window title mismatch');
+    expect((await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'seed page title mismatch');
+    expect((await page.locator('.blk').count()) === 13, 'expected 13 seeded blocks');
+    expect((await page.locator('[data-testid="page-page-reading"]').count()) === 1, 'second seeded page missing');
+    const remote = await page.evaluate(() => performance.getEntriesByType('resource').map((r) => r.name).filter((name) => /^https?:/i.test(name)));
+    expect(remote.length === 0, `expected no network resources, found ${remote.join(', ')}`);
+    const tables = raw.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((row) => row.name);
+    expect(JSON.stringify(tables) === JSON.stringify(['blocks', 'connections', 'entities', 'op_log', 'readme', 'tags']), `unexpected tables ${tables.join(',')}`);
+    const readmeCount = raw.prepare('SELECT COUNT(*) AS n FROM readme').get().n;
+    const blocksNote = raw.prepare("SELECT description FROM readme WHERE table_name='blocks'").get().description;
+    expect(Number(readmeCount) === 6, `readme rows=${readmeCount}`);
+    expect(blocksNote.includes('Every editable block'), 'blocks readme row missing');
+    await shot('01-document.png');
+    return { notebookPath, tables, readmeRows: Number(readmeCount) };
+  });
+
+  let outlineId = null;
+  let childId = null;
+  let duneId = null;
+
+  await step('criterion 2: mixed paragraphs/outline on one page; Enter adds block, Tab indents, fold hides children', async () => {
+    // Put the caret at the end of the last block, then add and indent two blocks.
+    await page.locator('.blk[data-id="b-bakery-note"] .blk-text').click();
+    await page.keyboard.press('Control+End');
+    await page.waitForTimeout(100);
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(120);
+    await page.keyboard.press('Shift+Tab');
+    await page.keyboard.type('Outline test');
+    const outline = await waitFor(() => nb.getPage('page-today').blocks.find((b) => b.text === 'Outline test'), 'new block "Outline test" was not saved');
+    outlineId = outline.id;
+    expect(outline.depth === 0, `outline depth=${outline.depth}`);
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('Indented child');
+    await page.keyboard.press('Tab');
+    const child = await waitFor(() => nb.getPage('page-today').blocks.find((b) => b.text === 'Indented child'), 'indented block was not saved');
+    childId = child.id;
+    expect(child.depth === 1, `child depth=${child.depth}`);
+    const parentRow = raw.prepare('SELECT parent_id FROM blocks WHERE id = ?').get(child.id);
+    expect(parentRow.parent_id === outline.id, `parent_id=${parentRow.parent_id}, expected ${outline.id}`);
+    const domChild = page.locator(`[data-testid="block-${child.id}"]`);
+    await domChild.waitFor();
+    expect((await domChild.getAttribute('data-depth')) === '1', 'DOM depth attribute missing');
+    const margin = await domChild.evaluate((el) => getComputedStyle(el).marginLeft);
+    expect(margin === '24px', `indent margin=${margin}`);
+    // Fold and unfold the parent.
+    await page.locator(`[data-testid="block-${outline.id}"] .fold`).click();
+    await waitFor(async () => !(await domChild.isVisible()), 'fold did not hide the indented child');
+    await page.locator(`[data-testid="block-${outline.id}"] .fold`).click();
+    await waitFor(async () => await domChild.isVisible(), 'unfold did not show the indented child');
+    await shot('02-outline-and-fold.png');
+    return { outlineId, childId, margin };
+  });
+
+  await step('criterion 3a: typing #tag at the end of a block creates an entity with typed fields', async () => {
+    // Refocus the last block, create a top-level block, then type "Dune #book".
+    await page.locator(`[data-testid="block-${childId}"] .blk-text`).click();
+    await page.keyboard.press('Control+End');
+    await page.waitForTimeout(80);
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(100);
+    await page.keyboard.press('Shift+Tab');
+    await page.keyboard.type('Dune #book');
+    await page.keyboard.press('Space');
+    const dune = await waitFor(() => nb.listEntities({ query: 'Dune' }).find((entity) => entity.tag === 'book' && entity.name === 'Dune'), 'Dune was not saved as a #book entity');
+    duneId = dune.id;
+    expect(dune.fields.author === '' && dune.fields.status === 'Up next' && dune.fields.rating === 0, `unexpected default fields ${JSON.stringify(dune.fields)}`);
+    const blockRow = raw.prepare('SELECT text, tag FROM blocks WHERE id = ?').get(dune.id);
+    expect(blockRow.text === 'Dune' && blockRow.tag === 'book', `block row=${JSON.stringify(blockRow)}`);
+    await page.waitForSelector(`[data-testid="tag-${dune.id}"]`);
+    expect((await page.locator(`[data-testid="tag-${dune.id}"]`).textContent())?.trim() === '#book', 'tag pill text mismatch');
+    await page.waitForSelector(`[data-testid="chip-${dune.id}-status"]`);
+    expect((await page.locator(`[data-testid="chip-${dune.id}-status"]`).textContent())?.trim() === 'Up next', 'status chip missing');
+    expect((await page.locator(`[data-testid="chip-${dune.id}-author"]`).textContent())?.trim() === '—', 'author chip missing');
+    await waitFor(async () => (await page.locator('[data-testid="side-tag-book"] .side-count').textContent())?.trim() === '5', 'sidebar #book count did not become 5');
+    await shot('03-tag-entity.png');
+    return { duneId, fields: dune.fields };
+  });
+
+  await step('criterion 3b: editing a field in the sentence/chip dialog and in the table stays in sync both ways', async () => {
+    // Sentence side: open the field dialog from the chip and set Status = Reading.
+    await page.locator('[data-testid="chip-book-hobbit-status"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'visible' });
+    await page.locator('[data-testid="field-dialog"] select[data-field="status"]').selectOption('Reading');
+    await page.locator('[data-testid="field-save"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'hidden' });
+    await waitFor(() => readEntity('book-hobbit')?.fields.status === 'Reading', 'DB status did not become Reading');
+    await waitFor(async () => (await page.locator('[data-testid="chip-book-hobbit-status"]').textContent())?.trim() === 'Reading', 'document chip did not update to Reading');
+
+    // Table side sees the same value.
+    await page.locator('[data-testid="view-table"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    const statusSelect = page.locator('[data-testid="table-book-hobbit-status"]');
+    await waitFor(async () => (await statusSelect.inputValue()) === 'Reading', 'table did not reflect document change');
+
+    // Change it in the table; the document must reflect it.
+    await statusSelect.selectOption('Finished');
+    await waitFor(() => readEntity('book-hobbit')?.fields.status === 'Finished', 'DB status did not become Finished');
+    await waitFor(async () => (await statusSelect.inputValue()) === 'Finished', 'table select did not settle on Finished');
+    await page.locator('[data-testid="view-doc"]').click();
+    await waitFor(async () => (await page.locator('[data-testid="chip-book-hobbit-status"]').textContent())?.trim() === 'Finished', 'document chip did not reflect table change');
+    return { statusAfterTableEdit: readEntity('book-hobbit')?.fields.status };
+  });
+
+  await step('criterion 4: table sorts and filters; board groups by Status and filters', async () => {
+    await page.locator('[data-testid="view-table"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    const filter = page.locator('[data-testid="table-filter"]');
+    await filter.fill('ursula');
+    await waitFor(async () => (await page.locator('#bookTable tbody tr').count()) === 2, 'filter "ursula" did not narrow to 2 rows');
+    const filteredIds = await page.locator('#bookTable tbody tr').evaluateAll((rows) => rows.map((row) => row.getAttribute('data-entity-id')));
+    expect(filteredIds.includes('book-left-hand') && filteredIds.includes('book-earthsea'), `filtered rows=${filteredIds.join(',')}`);
+    await filter.fill('');
+    await waitFor(async () => (await page.locator('#bookTable tbody tr').count()) === 5, 'clearing filter did not restore 5 rows');
+
+    await page.locator('[data-testid="sort-status"]').click();
+    await waitFor(async () => (await page.locator('th:has([data-testid="sort-status"])').getAttribute('aria-sort')) === 'ascending', 'status sort ascending missing aria-sort');
+    let firstStatus = await page.locator('#bookTable tbody tr').first().locator('select[data-field="status"]').inputValue();
+    expect(firstStatus === 'Finished', `ascending first status=${firstStatus}`);
+    await page.locator('[data-testid="sort-status"]').click();
+    await waitFor(async () => (await page.locator('th:has([data-testid="sort-status"])').getAttribute('aria-sort')) === 'descending', 'status sort descending missing aria-sort');
+    firstStatus = await page.locator('#bookTable tbody tr').first().locator('select[data-field="status"]').inputValue();
+    expect(firstStatus === 'Up next', `descending first status=${firstStatus}`);
+    await shot('04-table.png');
+
+    await page.locator('[data-testid="view-board"]').click();
+    await page.waitForSelector('[data-testid="board-view"]');
+    await waitFor(async () => (await page.locator('[data-testid="board-count-Up next"]').textContent())?.trim() === '2', 'board Up next count should be 2');
+    const finishedCount = Number((await page.locator('[data-testid="board-count-Finished"]').textContent())?.trim());
+    expect(finishedCount === 3, `board Finished count=${finishedCount}`);
+    const readingCount = Number((await page.locator('[data-testid="board-count-Reading"]').textContent())?.trim());
+    expect(readingCount === 0, `board Reading count=${readingCount}`);
+    const boardFilter = page.locator('[data-testid="board-filter"]');
+    await boardFilter.fill('hobbit');
+    await waitFor(async () => (await page.locator('.board-card').count()) === 1, 'board filter "hobbit" should show 1 card');
+    await boardFilter.fill('');
+    await waitFor(async () => (await page.locator('.board-card').count()) === 5, 'clearing board filter should show 5 cards');
+    await shot('05-board.png');
+    return { filteredIds, ascendingFirst: 'Finished', descendingFirst: 'Up next', board: { upNext: 2, reading: 0, finished: 3 } };
+  });
+
+  let pendingOpId = null;
+
+  await step('criterion 5: MCP reads entities; approval connection queues writes in History; approve applies them', async () => {
+    // Register the connection through the UI; default policy is approval.
+    await page.locator('[data-testid="connections-button"]').click();
+    await page.waitForSelector('[data-testid="connections-drawer"]');
+    await page.locator('[data-testid="connection-name-input"]').fill('claude');
+    expect((await page.locator('[data-testid="connection-policy-input"]').inputValue()) === 'approval', 'new connection default should be approval');
+    await page.locator('[data-testid="connection-add"]').click();
+    await page.waitForSelector('[data-testid="connection-claude"]');
+    await shot('06-connections.png');
+    await page.locator('[data-testid="connections-close"]').click();
+
+    const cliPath = path.resolve(appRoot, '../../packages/mcp/dist/cli.js');
+    mcpTransport = new StdioClientTransport({
+      command: process.execPath,
+      args: [cliPath, '--notebook', notebookPath, '--connection', 'claude'],
+      stderr: 'ignore',
+    });
+    mcpClient = new Client({ name: 'endpaper-e2e', version: '1.0.0' });
+    await mcpClient.connect(mcpTransport);
+    const tools = await mcpClient.listTools();
+    expect(tools.tools.length === 6, `expected 6 MCP tools, got ${tools.tools.length}`);
+    const search = await mcpCall('search_entities', { tag: 'book' });
+    expect(search.count === 5, `MCP search_entities should see 5 books, got ${search.count}`);
+    const got = await mcpCall('get_entity', { id: 'book-hobbit' });
+    expect(got.entity.fields.status === 'Finished', `MCP get_entity status=${got.entity.fields.status}`);
+
+    const queued = await mcpCall('update_entity_fields', { id: 'book-hobbit', fields: { status: 'Reading' } });
+    expect(queued.status === 'pending', `agent write should be pending, got ${queued.status}`);
+    pendingOpId = queued.opIds[0];
+    expect(readEntity('book-hobbit')?.fields.status === 'Finished', 'pending agent write changed the entity too early');
+
+    await waitFor(async () => (await page.locator('[data-testid="pending-badge"]').textContent())?.trim() === '1', 'pending badge did not appear', 6000);
+    await page.locator('[data-testid="history-button"]').click();
+    await page.waitForSelector('[data-testid="history-drawer"]');
+    const pendingRow = page.locator(`[data-testid="op-row-${pendingOpId}"]`);
+    await pendingRow.waitFor();
+    expect((await pendingRow.getAttribute('data-status')) === 'pending', 'history row should be pending');
+    const pendingSummary = (await page.locator(`[data-testid="op-summary-${pendingOpId}"]`).textContent()) ?? '';
+    expect(pendingSummary.includes('Agent claude changed Status of #book "The Hobbit" from "Finished" to "Reading"'), `pending summary=${pendingSummary}`);
+    await shot('07-history-pending.png');
+
+    await page.locator(`[data-testid="approve-op-${pendingOpId}"]`).click();
+    await waitFor(() => readEntity('book-hobbit')?.fields.status === 'Reading', 'approve did not apply the agent change');
+    await waitFor(async () => (await pendingRow.getAttribute('data-status')) === 'applied', 'history row did not become applied');
+    expect((await page.locator(`[data-testid="op-summary-${pendingOpId}"]`).textContent())?.includes('Agent claude changed Status'), 'applied op lost agent attribution');
+    await page.locator('[data-testid="history-close"]').click();
+    await page.locator('[data-testid="view-doc"]').click();
+    await waitFor(async () => (await page.locator('[data-testid="chip-book-hobbit-status"]').textContent())?.trim() === 'Reading', 'document did not show approved status');
+    return { pendingOpId, pendingSummary, statusAfterApprove: readEntity('book-hobbit')?.fields.status };
+  });
+
+  await step('criterion 5b: direct connection applies immediately, History shows agent attribution and Undo restores', async () => {
+    await page.locator('[data-testid="connections-button"]').click();
+    await page.waitForSelector('[data-testid="connections-drawer"]');
+    await page.locator('[data-testid="connection-policy-claude"]').selectOption('direct');
+    await waitFor(() => nb.getConnection('claude')?.policy === 'direct', 'connection policy did not switch to direct');
+    await page.locator('[data-testid="connections-close"]').click();
+
+    const direct = await mcpCall('update_entity_fields', { id: 'book-hobbit', fields: { rating: 1 } });
+    expect(direct.status === 'applied', `direct write should apply immediately, got ${direct.status}`);
+    const directOpId = direct.opIds[0];
+    expect(readEntity('book-hobbit')?.fields.rating === 1, 'direct rating write was not applied');
+    await waitFor(async () => {
+      const row = raw.prepare('SELECT id FROM op_log WHERE id = ?').get(directOpId);
+      return Boolean(row);
+    }, 'direct op missing from database');
+    await waitFor(async () => (await page.locator('[data-testid="chip-book-hobbit-rating"]').textContent())?.trim() === '★☆☆☆☆', 'document did not pick up direct agent write', 6000);
+
+    await page.locator('[data-testid="history-button"]').click();
+    await page.waitForSelector('[data-testid="history-drawer"]');
+    const directRow = page.locator(`[data-testid="op-row-${directOpId}"]`);
+    await directRow.waitFor();
+    const directSummary = (await page.locator(`[data-testid="op-summary-${directOpId}"]`).textContent()) ?? '';
+    expect(directSummary.includes('Agent claude changed Rating of #book "The Hobbit" from 4 to 1'), `direct summary=${directSummary}`);
+    expect((await directRow.getAttribute('data-status')) === 'applied', 'direct op should be applied');
+    await page.locator(`[data-testid="undo-op-${directOpId}"]`).click();
+    await waitFor(() => readEntity('book-hobbit')?.fields.rating === 4, 'undo did not restore rating 4');
+    await waitFor(async () => (await directRow.getAttribute('data-status')) === 'reverted', 'original op should be marked reverted after undo');
+    await page.locator('[data-testid="history-close"]').click();
+    await waitFor(async () => (await page.locator('[data-testid="chip-book-hobbit-rating"]').textContent())?.trim() === '★★★★☆', 'document did not show restored rating');
+
+    // A direct agent create_entity shows up in the document with attribution.
+    const created = await mcpCall('create_entity', {
+      tag: 'book',
+      text: 'Dune Messiah',
+      fields: { author: 'Frank Herbert', status: 'Reading', rating: 5 },
+    });
+    expect(created.status === 'applied', `direct create should apply, got ${created.status}`);
+    const messiahId = created.entity.id;
+    await waitFor(() => readEntity(messiahId)?.name === 'Dune Messiah', 'agent-created entity missing from DB');
+    await page.waitForSelector(`[data-testid="block-${messiahId}"]`, { timeout: 8000 });
+    expect((await page.locator(`[data-testid="tag-${messiahId}"]`).textContent())?.trim() === '#book', 'agent-created block should have #book pill');
+    const recent = await mcpCall('get_recent_changes', { limit: 10 });
+    expect(recent.changes.some((op) => op.id === directOpId && op.status === 'reverted'), 'get_recent_changes should show the reverted op');
+    expect(recent.changes.some((op) => op.action === 'create_entity' && op.actorName === 'claude' && op.status === 'applied'), 'agent create_entity op missing');
+    await shot('08-document-final.png');
+    return { directOpId, directSummary, messiahId };
+  });
+
+  await step('criterion 6: export whole notebook to Markdown and JSON as files', async () => {
+    await page.locator('[data-testid="export-button"]').click();
+    await page.waitForSelector('[data-testid="toast"]');
+    const toastText = (await page.locator('[data-testid="toast"]').textContent()) ?? '';
+    expect(toastText.includes('Exported Markdown and JSON'), `unexpected toast: ${toastText}`);
+    const lines = toastText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const mdPath = lines.find((line) => line.endsWith('.md'));
+    const jsonPath = lines.find((line) => line.endsWith('.json'));
+    expect(Boolean(mdPath && jsonPath), `could not find export paths in toast: ${toastText}`);
+    expect(existsSync(mdPath) && existsSync(jsonPath), 'export files were not written');
+    const md = readFileSync(mdPath, 'utf8');
+    const json = JSON.parse(readFileSync(jsonPath, 'utf8'));
+    expect(md.includes('# Thursday, October 22') && md.includes('## Reading'), 'markdown missing page/heading');
+    expect(md.includes('Dune #book') && md.includes('Dune Messiah #book'), 'markdown missing entities');
+    expect(md.includes('- [x] Return the library books #task'), 'markdown missing done task');
+    expect(json.format === 'endpaper-notebook' && json.version === 1, 'json header mismatch');
+    const today = json.pages.find((p) => p.id === 'page-today');
+    expect(today && today.blocks.some((b) => b.text === 'Dune Messiah'), 'json missing agent-created entity block');
+    expect(Array.isArray(json.opLog) && json.opLog.length > 0, 'json missing opLog');
+    expect(existsSync(jsonPath), 'json export missing');
+    const readmeRows = raw.prepare('SELECT table_name, description FROM readme ORDER BY table_name').all();
+    expect(readmeRows.length === 6, 'readme table incomplete');
+    const exportedDir = path.dirname(mdPath);
+    expect(exportedDir.includes('Exports'), `exports not under Exports directory: ${exportedDir}`);
+    return { mdPath, jsonPath, mdLines: md.split('\n').length, jsonEntities: json.entities.length };
+  });
+
+  const failed = results.filter((r) => !r.ok);
+  const meaningfulConsoleErrors = consoleErrors.filter((e) => !/favicon/i.test(e));
+  const summary = {
+    passed: results.length - failed.length,
+    failed: failed.length,
+    consoleErrors: meaningfulConsoleErrors,
+    notebookPath,
+    artifacts: shots,
+    results,
+  };
+  console.log(JSON.stringify(summary, null, 2));
+  process.exitCode = failed.length > 0 || meaningfulConsoleErrors.length > 0 ? 1 : 0;
+} catch (error) {
+  console.error('FATAL', error);
+  console.log(JSON.stringify({ results, consoleErrors }, null, 2));
+  process.exitCode = 1;
+} finally {
+  try {
+    if (mcpClient) await mcpClient.close();
+  } catch {}
+  try {
+    if (mcpTransport) await mcpTransport.close();
+  } catch {}
+  try {
+    raw?.close();
+  } catch {}
+  try {
+    nb?.close();
+  } catch {}
+  try {
+    if (electronApp) await electronApp.close();
+  } catch {}
+  if ((process.exitCode ?? 0) === 0) {
+    try {
+      rmSync(tmp, { recursive: true, force: true });
+    } catch {}
+  }
+}

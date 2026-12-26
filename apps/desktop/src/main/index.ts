@@ -1,0 +1,135 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { app, BrowserWindow, ipcMain, Menu, shell } from 'electron';
+import { Notebook, type BlockInput, type ConnectionPolicy } from '@endpaper/core';
+
+let notebook: Notebook | null = null;
+let mainWindow: BrowserWindow | null = null;
+
+function createNotebook(): Notebook {
+  if (notebook) return notebook;
+  const filePath =
+    process.env.ENDPAPER_NOTEBOOK ||
+    path.join(app.getPath('documents'), 'Endpaper', 'Notebook.sqlite');
+  notebook = Notebook.open(filePath);
+  return notebook;
+}
+
+function nb(): Notebook {
+  if (!notebook) throw new Error('Notebook is not open yet');
+  return notebook;
+}
+
+function registerIpc(): void {
+  ipcMain.handle('endpaper:getState', () => nb().getState());
+  ipcMain.handle('endpaper:getPage', (_event, pageId: string) => nb().getPage(pageId));
+  ipcMain.handle('endpaper:savePage', (_event, pageId: string, blocks: BlockInput[]) => {
+    nb().savePage(pageId, blocks);
+    return { state: nb().getState(), page: nb().getPage(pageId) };
+  });
+  ipcMain.handle('endpaper:updateEntityFields', (_event, entityId: string, patch: Record<string, unknown>) => {
+    const result = nb().updateEntityFields(entityId, patch);
+    return { state: nb().getState(), result };
+  });
+  ipcMain.handle('endpaper:createPage', (_event, title: string) => {
+    const page = nb().createPage(title);
+    return { state: nb().getState(), page: nb().getPage(page.id) };
+  });
+  ipcMain.handle('endpaper:approveOp', (_event, id: number) => {
+    const op = nb().approveOp(id);
+    return { state: nb().getState(), op };
+  });
+  ipcMain.handle('endpaper:rejectOp', (_event, id: number) => {
+    const op = nb().rejectOp(id);
+    return { state: nb().getState(), op };
+  });
+  ipcMain.handle('endpaper:undoOp', (_event, id: number) => {
+    const op = nb().undoOp(id);
+    return { state: nb().getState(), op };
+  });
+  ipcMain.handle('endpaper:createConnection', (_event, name: string, policy: ConnectionPolicy) => {
+    nb().createConnection(name, policy);
+    return { state: nb().getState() };
+  });
+  ipcMain.handle('endpaper:setConnectionPolicy', (_event, name: string, policy: ConnectionPolicy) => {
+    nb().setConnectionPolicy(name, policy);
+    return { state: nb().getState() };
+  });
+  ipcMain.handle('endpaper:deleteConnection', (_event, name: string) => {
+    nb().deleteConnection(name);
+    return { state: nb().getState() };
+  });
+  ipcMain.handle('endpaper:exportNotebook', () => {
+    const files = nb().exportToFiles();
+    return { state: nb().getState(), files };
+  });
+  ipcMain.handle('endpaper:getRevision', () => nb().getRevision());
+  ipcMain.handle('endpaper:getInfo', () => {
+    const root = path.resolve(__dirname, '../../../..');
+    const mcpCliPath = path.join(root, 'packages', 'mcp', 'dist', 'cli.js');
+    return {
+      notebookPath: nb().filePath,
+      mcpCliPath,
+      mcpExists: existsSync(mcpCliPath),
+    };
+  });
+}
+
+async function createWindow(): Promise<void> {
+  mainWindow = new BrowserWindow({
+    width: 1440,
+    height: 960,
+    minWidth: 1024,
+    minHeight: 680,
+    backgroundColor: '#ffffff',
+    title: 'Endpaper',
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, '../preload/index.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+  mainWindow.once('ready-to-show', () => mainWindow?.show());
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//.test(url)) void shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  await mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
+}
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+
+  app.whenReady().then(async () => {
+    Menu.setApplicationMenu(null);
+    createNotebook();
+    registerIpc();
+    await createWindow();
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) void createWindow();
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit();
+  });
+
+  app.on('before-quit', () => {
+    try {
+      notebook?.close();
+    } catch {
+      // ignore close errors on shutdown
+    }
+    notebook = null;
+  });
+}

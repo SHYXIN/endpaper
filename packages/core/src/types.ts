@@ -1,0 +1,116 @@
+export type FieldType = 'text' | 'number' | 'choice' | 'rating' | 'checkbox';
+
+export interface FieldDef {
+  key: string;
+  label: string;
+  type: FieldType;
+  options?: string[];
+  default?: string | number | boolean;
+}
+
+export interface TagSchema {
+  name: string;
+  icon: string;
+  color: string;
+  fields: FieldDef[];
+}
+
+export interface PageInfo {
+  id: string;
+  title: string;
+  position: number;
+}
+
+export type BlockKind = 'page' | 'paragraph' | 'heading' | 'bullet' | 'task';
+export type ContentBlockKind = Exclude<BlockKind, 'page'>;
+
+export interface EditorBlock {
+  id: string;
+  kind: ContentBlockKind;
+  text: string;
+  tag: string | null;
+  depth: number;
+  position: number;
+}
+
+export interface BlockInput {
+  id: string;
+  kind: ContentBlockKind;
+  text: string;
+  tag: string | null;
+  depth: number;
+}
+
+export interface EntityRecord {
+  id: string;
+  tag: string;
+  name: string;
+  fields: Record<string, unknown>;
+  blockId: string;
+  pageId: string | null;
+  position: number;
+}
+
+export type ConnectionPolicy = 'approval' | 'direct';
+
+export interface ConnectionRecord {
+  name: string;
+  policy: ConnectionPolicy;
+  createdAt: string;
+}
+
+export type ActorKind = 'human' | 'agent';
+
+export interface Actor {
+  kind: ActorKind;
+  name: string;
+}
+
+export type OpAction =
+  | 'update_field'
+  | 'create_entity'
+  | 'create_block'
+  | 'update_block'
+  | 'delete_block'
+  | 'move_block';
+
+export type OpStatus = 'applied' | 'pending' | 'rejected' | 'reverted';
+
+export interface OpRecord {
+  id: number;
+  ts: string;
+  actorKind: ActorKind;
+  actorName: string;
+  action: OpAction;
+  targetTable: string;
+  targetId: string;
+  field: string | null;
+  oldValue: unknown;
+  newValue: unknown;
+  status: OpStatus;
+  batchId: string | null;
+  revertOf: number | null;
+  revertedBy: number | null;
+  summary: string;
+}
+
+export interface NotebookState {
+  path: string;
+  revision: number;
+  pages: PageInfo[];
+  tags: TagSchema[];
+  entities: EntityRecord[];
+  connections: ConnectionRecord[];
+  ops: OpRecord[];
+}
+
+export interface WriteResult {
+  status: 'applied' | 'pending';
+  opIds: number[];
+  entity: EntityRecord | null;
+}
+
+export interface ExportResult {
+  markdownPath: string;
+  jsonPath: string;
+}
