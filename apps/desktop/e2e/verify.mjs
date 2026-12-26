@@ -60,7 +60,7 @@ async function step(name, fn) {
     results.push({ name, ok: false, error: error.message });
     console.log(`FAIL ${name}: ${error.message}`);
     try {
-      if (page) await page.screenshot({ path: path.join(artifactDir, `FAIL-${results.length}.png`), scale: 'css' });
+      if (page) await page.screenshot({ path: path.join(artifactDir, `FAIL-${results.length}.png`), scale: 'css', timeout: 30000, animations: 'disabled' });
     } catch {
       // ignore screenshot failure
     }
@@ -69,7 +69,7 @@ async function step(name, fn) {
 
 async function shot(name) {
   const file = path.join(artifactDir, name);
-  await page.screenshot({ path: file, scale: 'css' });
+  await page.screenshot({ path: file, scale: 'css', timeout: 30000, animations: 'disabled' });
   shots.push(name);
   return file;
 }
@@ -268,6 +268,61 @@ try {
       bookBoard: { upNext: 2, reading: 0, finished: 3 },
       taskBoard: { toDo: 2, doing: 0, done: 1 },
     };
+  });
+
+  await step('page management: create, type, rename, delete and undo delete restore content', async () => {
+    await page.locator('[data-testid="view-doc"]').click();
+    await page.waitForSelector('[data-testid="document-view"]');
+    await page.locator('[data-testid="new-page"]').click();
+    await waitFor(() => nb.listPages().length === 3, 'new page was not created');
+    const scratch = nb.listPages().find((p) => p.title === 'Untitled page');
+    expect(Boolean(scratch), 'new page should start as "Untitled page"');
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Untitled page', 'new page did not open');
+
+    await page.waitForTimeout(350);
+    await page.locator('.endpaper-editor .blk-text').first().click();
+    await page.waitForSelector('.endpaper-editor.ProseMirror-focused');
+    await page.keyboard.type('Page manage test');
+    await waitFor(() => nb.getPage(scratch.id).blocks.some((b) => b.text === 'Page manage test'), 'text on the new page was not saved');
+
+    await page.locator(`[data-testid="rename-page-${scratch.id}"]`).click();
+    const renameInput = page.locator('[data-testid="rename-page-input"]');
+    await renameInput.waitFor();
+    await renameInput.fill('Scratch pad');
+    await renameInput.press('Enter');
+    await waitFor(() => nb.listPages().find((p) => p.id === scratch.id)?.title === 'Scratch pad', 'page rename was not saved');
+    await waitFor(async () => (await page.locator(`[data-testid="page-${scratch.id}"]`).textContent())?.includes('Scratch pad'), 'sidebar did not show the new page title');
+    expect((await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Scratch pad', 'document title did not update after rename');
+    const renameRow = raw.prepare("SELECT id FROM op_log WHERE action = 'rename_page' AND target_id = ? ORDER BY id DESC LIMIT 1").get(scratch.id);
+    expect(Boolean(renameRow), 'rename_page op missing');
+    const renameRecord = nb.getOp(renameRow.id);
+    expect(renameRecord.summary === 'You renamed page "Untitled page" to "Scratch pad"', `rename summary=${renameRecord.summary}`);
+
+    await page.locator(`[data-testid="delete-page-${scratch.id}"]`).click();
+    await page.locator(`[data-testid="confirm-delete-page-${scratch.id}"]`).click();
+    await waitFor(() => !nb.listPages().some((p) => p.id === scratch.id), 'page was not deleted');
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'deleting the active page did not fall back to the first page');
+    expect((await page.locator(`[data-testid="page-${scratch.id}"]`).count()) === 0, 'deleted page still shows in the sidebar');
+    const deleteOp = raw.prepare("SELECT id FROM op_log WHERE action = 'delete_page' AND target_id = ? ORDER BY id DESC LIMIT 1").get(scratch.id);
+    expect(Boolean(deleteOp), 'delete_page op missing');
+    const deleteRecord = nb.getOp(deleteOp.id);
+    expect(deleteRecord.summary === 'You deleted page "Scratch pad" with 1 blocks', `delete summary=${deleteRecord.summary}`);
+
+    await page.locator('[data-testid="history-button"]').click();
+    await page.waitForSelector('[data-testid="history-drawer"]');
+    await page.locator(`[data-testid="undo-op-${deleteOp.id}"]`).click();
+    await waitFor(() => nb.listPages().some((p) => p.id === scratch.id && p.title === 'Scratch pad'), 'undo delete did not restore the page');
+    await waitFor(async () => (await page.locator(`[data-testid="op-row-${deleteOp.id}"]`).getAttribute('data-status')) === 'reverted', 'delete page op was not marked reverted');
+    await page.locator('[data-testid="history-close"]').click();
+    await waitFor(async () => await page.locator(`[data-testid="page-${scratch.id}"]`).count() === 1, 'restored page missing from sidebar');
+    await page.locator(`[data-testid="page-${scratch.id}"]`).click();
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Scratch pad', 'restored page did not open');
+    await waitFor(async () => (await page.locator('.endpaper-editor').textContent())?.includes('Page manage test'), 'restored page block content missing');
+    await shot('05b-page-restored.png');
+
+    await page.locator('[data-testid="page-page-today"]').click();
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'could not return to the seeded page');
+    return { pageId: scratch.id, deleteOpId: deleteOp.id, restoredTitle: nb.listPages().find((p) => p.id === scratch.id)?.title };
   });
 
   let pendingOpId = null;

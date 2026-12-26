@@ -72,7 +72,10 @@ export type OpAction =
   | 'create_block'
   | 'update_block'
   | 'delete_block'
-  | 'move_block';
+  | 'move_block'
+  | 'create_page'
+  | 'rename_page'
+  | 'delete_page';
 
 export type OpStatus = 'applied' | 'pending' | 'rejected' | 'reverted';
 

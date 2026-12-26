@@ -82,8 +82,35 @@ button:focus-visible, [tabindex]:focus-visible, select:focus-visible, input:focu
   text-transform: uppercase; color: #9a9ea5;
 }
 .page-list { display: flex; flex-direction: column; gap: 1px; }
+.page-row { display: flex; align-items: center; gap: 2px; border-radius: 8px; padding-right: 2px; }
+.page-row:hover { background: var(--bg-hover); }
+.page-row.is-current { background: #ece9e3; }
+.page-row.is-current .page-item { color: var(--ink); font-weight: 600; }
+.page-row .page-item { flex: 1; min-width: 0; background: transparent; }
+.page-row .page-item:hover { background: transparent; }
+.page-row .page-item.is-current { background: transparent; }
+.page-actions { display: inline-flex; gap: 1px; opacity: 0; transition: opacity .12s ease; }
+.page-row:hover .page-actions, .page-row:focus-within .page-actions { opacity: 1; }
+.page-row.is-current .page-actions { opacity: .65; }
+.page-row.is-current:hover .page-actions { opacity: 1; }
+.page-action {
+  width: 22px; height: 24px; border: 0; background: transparent; color: var(--muted); border-radius: 5px;
+  cursor: pointer; font-size: 12px; display: inline-flex; align-items: center; justify-content: center; padding: 0;
+}
+.page-action:hover { background: #e3dfd8; color: var(--ink); }
+.page-action.danger:hover { background: #fee2e2; color: #b91c1c; }
+.page-rename-input {
+  flex: 1; min-width: 0; font: inherit; font-size: 13.5px; color: var(--ink); background: #fff;
+  border: 1px solid #b9c9f7; border-radius: 7px; padding: 5px 8px; box-shadow: 0 0 0 2px rgba(37, 99, 235, .12);
+}
+.page-row.is-editing { padding: 2px 4px; background: #fff; }
+.page-icon { color: var(--muted); font-size: 12px; padding-left: 6px; }
+.page-row.is-confirming { flex-wrap: wrap; background: #fff7f7; padding: 6px 8px; gap: 6px; }
+.page-confirm-text { flex: 1; min-width: 0; font-size: 12.5px; color: #7f1d1d; overflow-wrap: anywhere; }
+.btn-small.danger { border-color: #fecaca; color: #b91c1c; }
+.btn-small.danger:hover { background: #fee2e2; color: #b91c1c; }
 .page-item {
-  display: flex; align-items: center; gap: 8px; border: 0; background: transparent; cursor: pointer;
+  display: flex; align-items: center; gap: 8px; border: 0; background: transparent; cursor: pointer; width: 100%;
   padding: 6px 8px; border-radius: 8px; font-size: 13.5px; color: var(--ink-2); text-align: left;
 }
 .page-item > span:first-child { color: var(--muted); width: 14px; font-size: 12px; }

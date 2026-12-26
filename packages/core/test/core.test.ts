@@ -253,6 +253,49 @@ describe('connections and agent governance', () => {
   });
 });
 
+describe('pages: create, rename, delete with ops and undo', () => {
+  it('logs page ops and restores a deleted subtree with entity fields on undo', () => {
+    const page = nb.createPage('Scratch');
+    const createOp = nb.listOps().find((op) => op.action === 'create_page' && op.targetId === page.id)!;
+    expect(createOp.summary).toBe('You created page "Scratch"');
+    expect(nb.getPage(page.id).blocks).toHaveLength(1);
+
+    nb.savePage(page.id, [{ id: 'p-scratch-book', kind: 'bullet', text: 'Dune', tag: 'book', depth: 0 }]);
+    nb.updateEntityFields('p-scratch-book', { author: 'Frank Herbert', status: 'Reading', rating: 5 });
+    nb.renamePage(page.id, 'Scratch pad');
+    const renameOp = nb.listOps().find((op) => op.action === 'rename_page' && op.targetId === page.id)!;
+    expect(renameOp.summary).toBe('You renamed page "Scratch" to "Scratch pad"');
+    nb.undoOp(renameOp.id);
+    expect(nb.listPages().find((p) => p.id === page.id)?.title).toBe('Scratch');
+
+    nb.renamePage(page.id, 'Scratch pad');
+    expect(nb.deletePage(page.id).title).toBe('Scratch pad');
+    expect(nb.listPages().some((p) => p.id === page.id)).toBe(false);
+    expect(nb.getEntity('p-scratch-book')).toBeNull();
+    const deleteOp = nb.listOps().find((op) => op.action === 'delete_page' && op.targetId === page.id)!;
+    expect(deleteOp.summary).toBe('You deleted page "Scratch pad" with 1 blocks');
+
+    nb.undoOp(deleteOp.id);
+    expect(nb.listPages().find((p) => p.id === page.id)?.title).toBe('Scratch pad');
+    expect(nb.getPage(page.id).blocks).toHaveLength(1);
+    expect(nb.getEntity('p-scratch-book')?.fields).toMatchObject({
+      author: 'Frank Herbert',
+      status: 'Reading',
+      rating: 5,
+    });
+  });
+
+  it('undoes a created page and refuses to delete the last page', () => {
+    const page = nb.createPage('Temporary');
+    const createOp = nb.listOps().find((op) => op.action === 'create_page' && op.targetId === page.id)!;
+    nb.undoOp(createOp.id);
+    expect(nb.listPages().some((p) => p.id === page.id)).toBe(false);
+    expect(nb.listPages().map((p) => p.title)).toEqual(['Thursday, October 22', 'Reading list']);
+    nb.deletePage('page-reading');
+    expect(() => nb.deletePage('page-today')).toThrow(/Cannot delete the last page/);
+  });
+});
+
 describe('exports', () => {
   it('renders markdown and json and writes both files', () => {
     const md = nb.exportMarkdown();

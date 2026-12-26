@@ -105,6 +105,20 @@ interface AgentEntityInput {
   fields?: Record<string, unknown>;
 }
 
+interface StoredBlockSnapshot {
+  parentId: string | null;
+  position: number;
+  kind: string;
+  text: string;
+  tag: string | null;
+  fields?: Record<string, unknown>;
+}
+
+interface PageSnapshot {
+  page: StoredBlockSnapshot;
+  blocks: Array<StoredBlockSnapshot & { id: string }>;
+}
+
 function normalizeTagName(raw: string): string {
   const name = String(raw ?? '').trim().replace(/^#/, '').toLowerCase();
   if (!name) throw new Error('Tag name is required');
@@ -399,19 +413,114 @@ export class Notebook {
   createPage(title: string): PageInfo {
     return this.tx(() => {
       const name = String(title ?? '').trim() || 'Untitled page';
+      if (name.length > 200) throw new Error('Page title is too long (max 200 characters)');
       const max = this.db
         .prepare("SELECT COALESCE(MAX(position), -1) AS maxPos FROM blocks WHERE kind = 'page'")
         .get() as { maxPos: number };
       const position = Number(max.maxPos) + 1;
       const id = randomUUID();
-      this.db
-        .prepare("INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, NULL, ?, 'page', ?, NULL)")
-        .run(id, position, name);
-      this.db
-        .prepare("INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, 0, 'paragraph', '', NULL)")
-        .run(randomUUID(), id);
+      const snapshot: PageSnapshot = {
+        page: { parentId: null, position, kind: 'page', text: name, tag: null },
+        blocks: [{ id: randomUUID(), parentId: id, position: 0, kind: 'paragraph', text: '', tag: null }],
+      };
+      this.insertOp({
+        actor: HUMAN,
+        action: 'create_page',
+        targetTable: 'blocks',
+        targetId: id,
+        field: null,
+        oldValue: null,
+        newValue: snapshot,
+        status: 'applied',
+        batchId: randomUUID(),
+      });
+      this.applyDirection(
+        { action: 'create_page', targetTable: 'blocks', targetId: id, field: null, oldValue: null, newValue: snapshot },
+        'forward',
+      );
       return { id, title: name, position };
     });
+  }
+
+  renamePage(pageId: string, title: string, actor: Actor = HUMAN): PageInfo {
+    return this.tx(() => {
+      const name = String(title ?? '').trim();
+      if (!name) throw new Error('Page title is required');
+      if (name.length > 200) throw new Error('Page title is too long (max 200 characters)');
+      const row = this.db
+        .prepare("SELECT id, text, position FROM blocks WHERE id = ? AND kind = 'page'")
+        .get(pageId) as { id: string; text: string; position: number } | undefined;
+      if (!row) throw new Error(`Page not found: ${pageId}`);
+      if (row.text !== name) {
+        this.insertOp({
+          actor,
+          action: 'rename_page',
+          targetTable: 'blocks',
+          targetId: pageId,
+          field: 'text',
+          oldValue: row.text,
+          newValue: name,
+          status: 'applied',
+          batchId: randomUUID(),
+        });
+        this.applyDirection(
+          { action: 'rename_page', targetTable: 'blocks', targetId: pageId, field: 'text', oldValue: row.text, newValue: name },
+          'forward',
+        );
+      }
+      return { id: row.id, title: name, position: row.position };
+    });
+  }
+
+  deletePage(pageId: string, actor: Actor = HUMAN): PageInfo {
+    return this.tx(() => {
+      const row = this.db
+        .prepare("SELECT id, text, position FROM blocks WHERE id = ? AND kind = 'page'")
+        .get(pageId) as { id: string; text: string; position: number } | undefined;
+      if (!row) throw new Error(`Page not found: ${pageId}`);
+      const count = this.db.prepare("SELECT COUNT(*) AS n FROM blocks WHERE kind = 'page'").get() as { n: number };
+      if (Number(count.n) <= 1) throw new Error('Cannot delete the last page');
+      const snapshot = this.pageSnapshot(pageId);
+      this.insertOp({
+        actor,
+        action: 'delete_page',
+        targetTable: 'blocks',
+        targetId: pageId,
+        field: null,
+        oldValue: snapshot,
+        newValue: null,
+        status: 'applied',
+        batchId: randomUUID(),
+      });
+      this.applyDirection(
+        { action: 'delete_page', targetTable: 'blocks', targetId: pageId, field: null, oldValue: snapshot, newValue: null },
+        'forward',
+      );
+      return { id: row.id, title: row.text, position: row.position };
+    });
+  }
+
+  private pageSnapshot(pageId: string): PageSnapshot {
+    const all = this.loadAllBlocks();
+    const pageRow = all.get(pageId);
+    if (!pageRow || pageRow.kind !== 'page') throw new Error(`Page not found: ${pageId}`);
+    const descendants = this.collectDescendants(pageId, all);
+    const toSnapshot = (id: string): StoredBlockSnapshot & { id: string } => {
+      const snap = this.blockSnapshot(id);
+      return {
+        id,
+        parentId: snap.parentId,
+        position: snap.position,
+        kind: snap.kind,
+        text: snap.text,
+        tag: snap.tag,
+        ...(snap.fields !== undefined ? { fields: snap.fields as Record<string, unknown> } : {}),
+      };
+    };
+    return {
+      page: toSnapshot(pageId),
+      blocks: [...descendants.keys()].map((id) => toSnapshot(id)),
+    };
   }
 
   private normalizeBlockInputs(input: BlockInput[]): BlockInput[] {
@@ -898,6 +1007,17 @@ export class Notebook {
         const block = this.db.prepare('SELECT text FROM blocks WHERE id = ?').get(row.target_id) as { text: string } | undefined;
         return `${actor} moved "${truncate(block?.text ?? row.target_id, 40)}"`;
       }
+      case 'create_page': {
+        const snap = (newValue ?? oldValue) as PageSnapshot | null;
+        return `${actor} created page "${truncate(String(snap?.page?.text ?? row.target_id), 40)}"`;
+      }
+      case 'rename_page': {
+        return `${actor} renamed page "${truncate(String(oldValue ?? ''), 32)}" to "${truncate(String(newValue ?? ''), 32)}"`;
+      }
+      case 'delete_page': {
+        const snap = oldValue as PageSnapshot | null;
+        return `${actor} deleted page "${truncate(String(snap?.page?.text ?? row.target_id), 40)}" with ${snap?.blocks?.length ?? 0} blocks`;
+      }
       default:
         return `${actor} changed ${row.target_id}`;
     }
@@ -1027,6 +1147,59 @@ export class Notebook {
         this.db
           .prepare('UPDATE blocks SET parent_id = ?, position = ? WHERE id = ?')
           .run(move.parentId, move.position, op.targetId);
+        break;
+      }
+      case 'create_page': {
+        if (direction === 'forward') {
+          const snap = op.newValue as PageSnapshot;
+          this.db
+            .prepare("INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, NULL, ?, 'page', ?, NULL)")
+            .run(op.targetId, snap.page.position, snap.page.text);
+          for (const block of snap.blocks) {
+            if (block.tag) this.ensureTag(block.tag);
+            this.db
+              .prepare('INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)')
+              .run(block.id, block.parentId, block.position, block.kind, block.text, block.tag);
+            if (block.tag) {
+              const fields = block.fields ?? defaultFieldsFor(this.getTagOrThrow(block.tag));
+              this.db
+                .prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
+                .run(block.id, block.tag, JSON.stringify(fields));
+            }
+          }
+        } else {
+          this.db.prepare('DELETE FROM blocks WHERE id = ?').run(op.targetId);
+        }
+        break;
+      }
+      case 'rename_page': {
+        const result = this.db
+          .prepare("UPDATE blocks SET text = ? WHERE id = ? AND kind = 'page'")
+          .run(String(value ?? ''), op.targetId);
+        if (Number(result.changes) === 0) throw new Error(`Page not found: ${op.targetId}`);
+        break;
+      }
+      case 'delete_page': {
+        if (direction === 'forward') {
+          this.db.prepare('DELETE FROM blocks WHERE id = ?').run(op.targetId);
+        } else {
+          const snap = op.oldValue as PageSnapshot;
+          this.db
+            .prepare("INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, NULL, ?, 'page', ?, NULL)")
+            .run(op.targetId, snap.page.position, snap.page.text);
+          for (const block of snap.blocks) {
+            if (block.tag) this.ensureTag(block.tag);
+            this.db
+              .prepare('INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)')
+              .run(block.id, block.parentId, block.position, block.kind, block.text, block.tag);
+            if (block.tag) {
+              const fields = block.fields ?? defaultFieldsFor(this.getTagOrThrow(block.tag));
+              this.db
+                .prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
+                .run(block.id, block.tag, JSON.stringify(fields));
+            }
+          }
+        }
         break;
       }
       default:

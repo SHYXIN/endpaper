@@ -35,6 +35,14 @@ function registerIpc(): void {
     const page = nb().createPage(title);
     return { state: nb().getState(), page: nb().getPage(page.id) };
   });
+  ipcMain.handle('endpaper:renamePage', (_event, pageId: string, title: string) => {
+    const page = nb().renamePage(pageId, title);
+    return { state: nb().getState(), page: nb().getPage(page.id) };
+  });
+  ipcMain.handle('endpaper:deletePage', (_event, pageId: string) => {
+    const removed = nb().deletePage(pageId);
+    return { state: nb().getState(), removed };
+  });
   ipcMain.handle('endpaper:approveOp', (_event, id: number) => {
     const op = nb().approveOp(id);
     return { state: nb().getState(), op };

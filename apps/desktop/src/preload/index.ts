@@ -29,6 +29,10 @@ const api = {
     ipcRenderer.invoke('endpaper:updateEntityFields', entityId, patch),
   createPage: (title: string): Promise<{ state: NotebookState; page: PagePayload }> =>
     ipcRenderer.invoke('endpaper:createPage', title),
+  renamePage: (pageId: string, title: string): Promise<{ state: NotebookState; page: PagePayload }> =>
+    ipcRenderer.invoke('endpaper:renamePage', pageId, title),
+  deletePage: (pageId: string): Promise<{ state: NotebookState; removed: PageInfo }> =>
+    ipcRenderer.invoke('endpaper:deletePage', pageId),
   approveOp: (id: number): Promise<{ state: NotebookState; op: OpRecord }> =>
     ipcRenderer.invoke('endpaper:approveOp', id),
   rejectOp: (id: number): Promise<{ state: NotebookState; op: OpRecord }> =>

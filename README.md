@@ -14,6 +14,7 @@ Status: **v0.1 alpha** under AGPL-3.0. Sync, sharing, and packaging are not in t
 - Edit a field from the chip dialog in the document or from the table. Both views read and write the same row.
 - Every tag in the sidebar opens a table and a board. Table view sorts by any column and filters by text. Board view groups entities by the tag's first choice field, such as `Status`, and filters by text.
 - Append-only change log with per-change undo. History lists changes from you and from agents.
+- Pages can be created, renamed, and deleted. Page changes are logged and undoable.
 - Local stdio MCP server with six tools. Agent writes use a named connection, are attributed in History, and wait for approval by default.
 - Export the whole notebook to Markdown and JSON. The SQLite file includes a `readme` table that describes each table.
 
@@ -43,6 +44,8 @@ pnpm start
 ```
 
 The app opens a seeded notebook on first run. Use **New page** in the sidebar to add a page.
+
+In the sidebar, hover a page and use the pencil button to rename it or the cross button to delete it. Deleting a page asks for confirmation. A deleted page can be restored from **History** with **Undo this**, including its blocks and entity fields.
 
 ## Use the editor
 
@@ -145,15 +148,16 @@ pnpm verify        # runs both
 pnpm typecheck     # tsc for core, MCP, and desktop
 ```
 
-On 2026-12-26, `pnpm test` passed 12 core tests and 6 MCP tests. `pnpm test:e2e` passed 8 checks with zero console errors. The E2E script covers these points:
+On 2026-12-26, `pnpm test` passed 14 core tests and 6 MCP tests. `pnpm test:e2e` passed 9 checks with zero console errors. The E2E script covers these points:
 
 1. The app boots offline from one local SQLite file and the `readme` table lists all six tables.
 2. **Enter** adds a block, **Tab** indents it, the saved row stores the new parent, and the fold arrow hides and restores the child.
 3. Typing `Dune #book` creates a `#book` entity with default fields. Editing `Status` in the chip dialog updates the table. Editing `Status` in the table updates the document chip.
 4. A task tag pill opens the `#task` table and board with the expected counts. The `#book` table filters, sorts with `aria-sort`, and restores all rows. The board groups by `Status` and filters cards.
-5. A connection added through the UI defaults to approval. The MCP server reads entities. A queued agent change waits in History, then applies after **Approve**.
-6. A direct connection applies an agent change at once. History shows the agent name, **Undo this** restores the old value, and an agent-created entity appears in the document.
-7. Export writes Markdown and JSON files under `Exports/` with the expected blocks and entities.
+5. A new page accepts text, renames from the sidebar, deletes with confirmation, and returns with its block content after **Undo this** in History.
+6. A connection added through the UI defaults to approval. The MCP server reads entities. A queued agent change waits in History, then applies after **Approve**.
+7. A direct connection applies an agent change at once. History shows the agent name, **Undo this** restores the old value, and an agent-created entity appears in the document.
+8. Export writes Markdown and JSON files under `Exports/` with the expected blocks and entities.
 
 The E2E run writes screenshots to `apps/desktop/e2e-artifacts/` (ignored by git). The README uses copies in `docs/screenshots/`.
 
@@ -162,7 +166,7 @@ The E2E run writes screenshots to `apps/desktop/e2e-artifacts/` (ignored by git)
 - Sync, sharing, and a web app are not built. The first sync target is self-hosted sync with end-to-end encryption and the same History approval flow.
 - Custom tags start with no fields. The UI cannot edit tag schemas yet.
 - Custom tags with no fields have only a Name column in Table and a single All column in Board.
-- Page titles are fixed after creation. There is no page rename, delete, or reorder UI.
+- Pages cannot be reordered yet.
 - Undoing a delete restores that block alone. Deleting a parent logs one undo entry per descendant. Undoing a block creation that later gained children removes the children too, with no separate undo entry for each child.
 - Changing a block's tag resets its fields to the new tag defaults.
 - MCP runs through Node and relies on a local trust model. A connection name identifies the agent and sets its write policy. There is no per-connection token or user account.
