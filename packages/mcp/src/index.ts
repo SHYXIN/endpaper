@@ -1,1 +1,1 @@
-export { createEndpaperServer } from './server.js';
+export { createEndpaperServer, serveStdio } from './server.js';

@@ -9,3 +9,5 @@ Exports/
 test-results/
 playwright-report/
 apps/desktop/e2e-artifacts/
+
+apps/desktop/release/

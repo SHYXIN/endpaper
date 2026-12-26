@@ -19,6 +19,7 @@ Run `pnpm typecheck` and the relevant tests after each change. Run `pnpm test:e2
 - `packages/mcp/src/server.ts` registers the six MCP tools. `packages/mcp/src/cli.ts` parses `--notebook` and `--connection`.
 - `packages/sync-server` stores encrypted snapshot revisions in SQLite. `packages/sync-server/src/server.ts` owns the HTTP routes and conflict check.
 - `apps/desktop/src/main/index.ts` opens one `Notebook` and exposes IPC handlers. `apps/desktop/src/preload/index.ts` exposes `window.endpaper`. The renderer lives in `apps/desktop/src/renderer`, and `SyncDrawer.tsx` is the Sync panel.
+- `apps/desktop/src/mcp/cli.ts` builds to `dist/mcp/cli.cjs` for the installed app. `apps/desktop/resources/endpaper-mcp.cmd` sets `ELECTRON_RUN_AS_NODE=1` and runs that bundle through the app executable. `apps/desktop/e2e/packaged-smoke.mjs` starts the unpacked packaged app and calls its bundled MCP server.
 - `apps/desktop/e2e/verify.mjs` is the acceptance test. `apps/desktop/e2e/smoke.mjs` is a quick launch check.
 
 ## Invariants
@@ -41,6 +42,8 @@ Run `pnpm typecheck` and the relevant tests after each change. Run `pnpm test:e2
 - MCP tool names and the six-tool list are a contract. Update `packages/mcp/src/server.ts`, `README.md`, and tests together.
 - MCP uses stdio only. Write logs to stderr, never stdout.
 - The renderer reaches the main process only through `window.endpaper`.
+- Desktop runtime code is bundled into `dist` by Vite and esbuild. Desktop packages stay in `devDependencies` so electron-builder packages only `dist` and `package.json`. In a packaged app, `AppInfo.mcpMode` is `bundled` and `mcpExecutable` points to `resources/endpaper-mcp.cmd`. Do not run MCP over Electron's GUI main process stdin; use the bundled CLI with `ELECTRON_RUN_AS_NODE=1`.
+- `pnpm package:win` writes the NSIS installer under `apps/desktop/release/`, which is gitignored. `pnpm --filter @endpaper/desktop smoke:packaged` requires that build and checks the packaged app plus the MCP wrapper. The sync server is not part of the installer.
 
 ## Docs and commits
 

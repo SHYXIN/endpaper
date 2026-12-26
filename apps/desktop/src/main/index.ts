@@ -100,7 +100,9 @@ function registerIpc(): void {
     return {
       notebookPath: nb().filePath,
       mcpCliPath,
-      mcpExists: existsSync(mcpCliPath),
+      mcpExists: app.isPackaged ? true : existsSync(mcpCliPath),
+      mcpMode: app.isPackaged ? 'bundled' : 'node',
+      mcpExecutable: app.isPackaged ? path.join(process.resourcesPath, 'endpaper-mcp.cmd') : process.execPath,
       syncIntervalMs,
     };
   });

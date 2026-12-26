@@ -46,4 +46,10 @@ await esbuild({
   outfile: path.join(dist, 'preload/index.cjs'),
 });
 
+await esbuild({
+  ...nodeBuild,
+  entryPoints: [path.join(appRoot, 'src/mcp/cli.ts')],
+  outfile: path.join(dist, 'mcp/cli.cjs'),
+});
+
 console.log('Built Endpaper desktop app.');

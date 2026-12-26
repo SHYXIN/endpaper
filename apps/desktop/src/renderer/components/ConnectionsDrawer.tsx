@@ -16,8 +16,15 @@ export function ConnectionsDrawer({ connections, info, onClose, onCreate, onSetP
   const [policy, setPolicy] = useState<ConnectionPolicy>('approval');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const cliPath = info?.mcpCliPath ?? '<path-to-endpaper-mcp>';
   const notebookPath = info?.notebookPath ?? '<path-to-Notebook.sqlite>';
+
+  function commandFor(connectionName: string): string {
+    if (info?.mcpMode === 'bundled') {
+      return `"${info.mcpExecutable}" --notebook "${notebookPath}" --connection "${connectionName}"`;
+    }
+    const cliPath = info?.mcpCliPath ?? '<path-to-endpaper-mcp>';
+    return `node "${cliPath}" --notebook "${notebookPath}" --connection "${connectionName}"`;
+  }
 
   async function handleCreate(event: React.FormEvent) {
     event.preventDefault();
@@ -107,7 +114,7 @@ export function ConnectionsDrawer({ connections, info, onClose, onCreate, onSetP
                 </button>
               </div>
               <pre className="mcp-command" data-testid={`mcp-command-${connection.name}`}>
-                node &quot;{cliPath}&quot; --notebook &quot;{notebookPath}&quot; --connection &quot;{connection.name}&quot;
+                {commandFor(connection.name)}
               </pre>
             </article>
           ))}
@@ -119,7 +126,7 @@ export function ConnectionsDrawer({ connections, info, onClose, onCreate, onSetP
             Register the command above as a stdio MCP server in your agent client. Tools: list_tags, search_entities, get_entity,
             create_entity, update_entity_fields, get_recent_changes.
           </p>
-          {info && !info.mcpExists ? (
+          {info && info.mcpMode !== 'bundled' && !info.mcpExists ? (
             <p className="dialog-error">MCP CLI not built yet. Run: pnpm --filter @endpaper/mcp build</p>
           ) : null}
         </div>

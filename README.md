@@ -2,7 +2,7 @@
 
 Endpaper is an open-source, local-first notebook. It mixes paragraphs and outlines on one page, turns tagged blocks into entities with typed fields, and shows the same entities as a table or a board. Each notebook is one SQLite file you own.
 
-Status: **v0.2 alpha** under AGPL-3.0. Self-hosted encrypted sync is in. Sharing, a web app, mobile apps, and packaging are not in this release.
+Status: **v0.2 alpha** under AGPL-3.0. Self-hosted encrypted sync and a Windows installer are in. Sharing, a web app, and mobile apps are not in this release.
 
 ![Endpaper document view](docs/screenshots/document.png)
 
@@ -49,6 +49,27 @@ The app opens a seeded notebook on first run. Use **New page** in the sidebar to
 
 In the sidebar, hover a page and use the pencil button to rename it or the cross button to delete it. Deleting a page asks for confirmation. A deleted page can be restored from **History** with **Undo this**, including its blocks and entity fields.
 
+## Windows installer
+
+Download the latest Windows x64 installer from the GitHub releases page, or build one from source:
+
+```powershell
+pnpm install
+pnpm package:win
+```
+
+The installer is written to `apps/desktop/release/Endpaper-Setup-0.2.0-alpha.0.exe` (ignored by git). The packaged app does not need Node.js. It includes the MCP server. In **Connections**, the installed app shows a command that points to `resources\endpaper-mcp.cmd`, a wrapper that runs the bundled MCP code through the app's own Electron runtime. No separate Node install is needed for agents either.
+
+The sync server is not included in the installer. Run it from the repository with Node.js, or deploy it separately.
+
+To check a packaged build:
+
+```powershell
+pnpm --filter @endpaper/desktop smoke:packaged
+```
+
+This starts `apps/desktop/release/win-unpacked/Endpaper.exe`, checks the Connections command, then launches the bundled MCP CLI through its wrapper and calls `list_tags` and `search_entities`.
+
 ## Use the editor
 
 - Press **Enter** to insert a new block below the cursor. Press **Tab** to indent the block under the block above it. Press **Shift+Tab** to outdent it.
@@ -71,6 +92,8 @@ In the sidebar, hover a page and use the pencil button to rename it or the cross
 ```text
 node "<repo>/packages/mcp/dist/cli.js" --notebook "<path>/Notebook.sqlite" --connection "claude"
 ```
+
+A source checkout uses the `node` command above. An installed build shows the bundled `resources\endpaper-mcp.cmd` command instead.
 
 Example MCP client config:
 
@@ -235,6 +258,8 @@ pnpm test          # core, MCP, and sync unit/integration tests
 pnpm test:e2e      # builds everything, drives Electron, the stdio MCP server, and a real sync server
 pnpm verify        # runs both
 pnpm typecheck     # tsc for core, MCP, sync-server, and desktop
+pnpm package:win   # builds the Windows x64 installer under apps/desktop/release
+pnpm smoke:packaged  # starts the unpacked packaged app and its bundled MCP wrapper
 ```
 
 On 2026-12-26, `pnpm test` passed 37 tests: 16 core, 6 MCP, and 15 sync. `pnpm test:e2e` passed 11 checks with zero console errors. The E2E script covers these points:
@@ -263,8 +288,8 @@ The E2E run writes screenshots to `apps/desktop/e2e-artifacts/` (ignored by git)
 - Pages cannot be reordered yet.
 - Undoing a delete restores that block alone. Deleting a parent logs one undo entry per descendant. Undoing a block creation that later gained children removes the children too, with no separate undo entry for each child.
 - Changing a block's tag resets its fields to the new tag defaults.
-- MCP runs through Node and relies on a local trust model. A connection name identifies the agent and sets its write policy. There is no per-connection token or user account.
-- Only Windows was tested. There is no installer or auto-update yet.
+- MCP relies on a local trust model. A connection name identifies the agent and sets its write policy. There is no per-connection token or user account. A source checkout runs the MCP server through Node; the installed app runs the bundled wrapper.
+- Only Windows x64 was packaged and tested. The installer is not code signed, uses the default Electron icon, and has no auto-update yet. The packaged app and its bundled MCP were smoke tested; the installer wizard itself has not been run in CI. The sync server is not in the installer.
 
 ## License
 

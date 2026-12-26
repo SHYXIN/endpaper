@@ -21,6 +21,8 @@ export interface AppInfo {
   notebookPath: string;
   mcpCliPath: string;
   mcpExists: boolean;
+  mcpMode: 'node' | 'bundled';
+  mcpExecutable: string;
   syncIntervalMs: number;
 }
 

@@ -1,4 +1,5 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -6,6 +7,11 @@ import {
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
 import type { Notebook } from '@endpaper/core';
+
+export async function serveStdio(notebook: Notebook, connectionName: string): Promise<void> {
+  const server = createEndpaperServer(notebook, connectionName);
+  await server.connect(new StdioServerTransport());
+}
 
 const TOOLS: Tool[] = [
   {
