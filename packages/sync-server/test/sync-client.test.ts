@@ -119,7 +119,7 @@ describe('core sync client with real server', () => {
     expect(hashOf(a)).toBe(hashOf(b));
   });
 
-  it('detects concurrent edits as a conflict and resolves them with forced pull and forced push', async () => {
+  it('auto-merges concurrent edits to different fields, reports same-field conflicts, and supports forced pull and push', async () => {
     const a = device('device-a');
     configure(a);
     await a.syncNow();
@@ -130,28 +130,35 @@ describe('core sync client with real server', () => {
     a.updateEntityFields('book-hobbit', { rating: 3 });
     expect((await a.syncNow()).remoteRevision).toBe(2);
     b.updateEntityFields('book-hobbit', { author: 'Someone Else' });
+    const mergedPush = await b.syncNow();
+    expect(mergedPush).toMatchObject({ action: 'pushed', remoteRevision: 3, merged: true });
+    expect(b.getEntity('book-hobbit')?.fields).toMatchObject({ author: 'Someone Else', rating: 3 });
+    expect(await a.syncNow()).toMatchObject({ action: 'pulled', remoteRevision: 3 });
+    expect(a.getEntity('book-hobbit')?.fields).toMatchObject({ author: 'Someone Else', rating: 3 });
+    expect(hashOf(a)).toBe(hashOf(b));
+    // Concurrent new ops collided on local integer ids and were renumbered by the merge.
+    const mergedOps = a.listOps(10);
+    expect(mergedOps.map((op) => op.id).sort((x, y) => x - y)).toEqual([1, 2]);
+    expect(new Set(mergedOps.map((op) => op.actorName)).size).toBe(1);
+
+    // Same field edited differently on both sides is a real conflict.
+    a.updateEntityFields('book-hobbit', { status: 'Reading' });
+    await a.syncNow();
+    b.updateEntityFields('book-hobbit', { status: 'Finished' });
     const conflict = await b.syncNow();
     expect(conflict.action).toBe('conflict');
-    expect(conflict.conflict).toEqual({ localRevision: b.getRevision(), remoteRevision: 2 });
-    expect(b.getEntity('book-hobbit')?.fields.author).toBe('Someone Else');
-
+    expect(conflict.message).toContain('status');
+    expect(b.getEntity('book-hobbit')?.fields.status).toBe('Finished');
     const pulled = await b.syncNow({ force: 'pull' });
     expect(pulled.action).toBe('pulled');
-    expect(b.getEntity('book-hobbit')?.fields).toMatchObject({ author: 'J. R. R. Tolkien', rating: 3 });
-    expect(b.getSyncConfig().baseRemoteRevision).toBe(2);
-
-    b.updateEntityFields('book-hobbit', { author: 'Device B author' });
-    const bPush = await b.syncNow();
-    expect(bPush).toMatchObject({ action: 'pushed', remoteRevision: 3 });
-    expect(await a.syncNow()).toMatchObject({ action: 'pulled', remoteRevision: 3 });
-    expect(a.getEntity('book-hobbit')?.fields).toMatchObject({ author: 'Device B author', rating: 3 });
-    expect(hashOf(a)).toBe(hashOf(b));
+    expect(b.getEntity('book-hobbit')?.fields.status).toBe('Reading');
+    expect(b.getSyncConfig().baseRemoteRevision).toBe(4);
 
     b.updateEntityFields('book-hobbit', { author: 'Force push author' });
     a.updateEntityFields('book-hobbit', { rating: 5 });
     await a.syncNow();
     const forcedPush = await b.syncNow({ force: 'push' });
-    expect(forcedPush).toMatchObject({ action: 'pushed', remoteRevision: 5 });
+    expect(forcedPush).toMatchObject({ action: 'pushed', remoteRevision: 6 });
     await a.syncNow();
     expect(a.getEntity('book-hobbit')?.fields).toMatchObject({ author: 'Force push author', rating: 3 });
     expect(hashOf(a)).toBe(hashOf(b));

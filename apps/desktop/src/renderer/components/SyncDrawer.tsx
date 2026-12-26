@@ -178,8 +178,9 @@ export function SyncDrawer({ config, onClose, onConfigure, onDisable, onSync }: 
               </p>
             ) : null}
             <p className="drawer-sub">
-              Sync now pushes when only local files changed, pulls when only the server changed, and stops with a conflict when
-              both changed. Local edits made before a forced pull are replaced by the remote snapshot.
+              Sync now pushes when only local files changed, pulls when only the server changed, and merges edits to different
+              fields. When both sides changed the same field, it stops with a conflict. Local edits made before a forced pull
+              are replaced by the remote snapshot.
             </p>
             <button
               type="button"

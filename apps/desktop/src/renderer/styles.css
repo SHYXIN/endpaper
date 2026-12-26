@@ -184,6 +184,11 @@ button.side-tag:hover { background: var(--bg-hover); }
 .endpaper-editor { outline: none; min-height: 240px; padding-bottom: 40px; }
 .endpaper-editor:focus { outline: none; }
 .is-fold-hidden { display: none !important; }
+.add-block-btn {
+  margin: 6px 0 0 30px; border: 1px dashed #d7d3cb; background: transparent; color: var(--muted);
+  border-radius: 8px; padding: 6px 12px; font-size: 13px; cursor: pointer;
+}
+.add-block-btn:hover { background: #f8f7f4; color: var(--ink); }
 .blk { display: flex; align-items: flex-start; gap: 2px; padding: 1px 0; border-radius: 8px; transition: margin-left .12s ease; }
 .blk.is-fold-hidden { display: none !important; }
 .blk-gutter { width: 22px; flex: 0 0 22px; display: flex; justify-content: center; padding-top: 3px; }

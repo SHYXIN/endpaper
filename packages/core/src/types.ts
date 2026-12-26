@@ -182,4 +182,5 @@ export interface SyncResult {
   localRevision: number;
   message: string;
   conflict?: { localRevision: number; remoteRevision: number };
+  merged?: boolean;
 }

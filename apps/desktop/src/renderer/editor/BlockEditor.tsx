@@ -1,7 +1,8 @@
 import { useEffect } from 'react';
 import { useEditor, EditorContent } from '@tiptap/react';
+import { TextSelection } from '@tiptap/pm/state';
 import type { BlockInput, EditorBlock } from '@endpaper/core';
-import { BlockExtension, Doc, TextNode } from './blockExtension';
+import { BlockExtension, Doc, TextNode, makeBlockId } from './blockExtension';
 
 function emptyBlock(): EditorBlock {
   return { id: `b-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, kind: 'paragraph', text: '', tag: null, depth: 0, position: 0 };
@@ -40,6 +41,22 @@ export function editorToBlocks(editor: any): BlockInput[] {
   return blocks;
 }
 
+function appendBlock(editor: any): void {
+  const { state, view } = editor;
+  const endPos = state.doc.content.size;
+  const node = state.schema.nodes.block.create({
+    id: makeBlockId(),
+    kind: 'paragraph',
+    tag: null,
+    depth: 0,
+    folded: false,
+  });
+  const tr = state.tr.insert(endPos, node);
+  tr.setSelection(TextSelection.create(tr.doc, endPos + 1));
+  view.dispatch(tr);
+  view.focus();
+}
+
 export function BlockEditor({
   initialBlocks,
   onChange,
@@ -75,5 +92,12 @@ export function BlockEditor({
   }, [editor]);
 
   if (!editor) return null;
-  return <EditorContent editor={editor} />;
+  return (
+    <>
+      <EditorContent editor={editor} />
+      <button type="button" className="add-block-btn" data-testid="add-block" onClick={() => appendBlock(editor)}>
+        ＋ Add block
+      </button>
+    </>
+  );
 }

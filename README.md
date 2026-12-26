@@ -52,6 +52,7 @@ In the sidebar, hover a page and use the pencil button to rename it or the cross
 ## Use the editor
 
 - Press **Enter** to insert a new block below the cursor. Press **Tab** to indent the block under the block above it. Press **Shift+Tab** to outdent it.
+- Click **＋ Add block** below the editor to append a new top-level paragraph and place the caret in it.
 - Click the arrow in the block gutter to fold or unfold its children.
 - Type `#book`, `#task`, or `#project` at the end of a block, then press **Space**, **Tab**, **Enter**, or click outside the block. The tag moves into a pill and the block gets the tag fields. Any other `#tag` creates a tag with no fields yet.
 - Start a block with `# ` and text to make a heading. Start a block with `- ` and text to make a bullet.
@@ -117,6 +118,7 @@ Every write row records `actor_kind`, `actor_name`, the field, the old value, an
 Endpaper syncs a notebook as one encrypted snapshot per revision. The server stores opaque ciphertext and metadata. It never receives the passphrase, the derived key, or the notebook plaintext.
 
 ![Sync drawer reporting a conflict](docs/screenshots/sync-conflict.png)
+![Sync drawer after an automatic field merge](docs/screenshots/sync-merged.png)
 
 ### Run the sync server
 
@@ -142,8 +144,9 @@ The server listens on `127.0.0.1` by default. For remote devices, set `--host 0.
 ### Sync rules
 
 - **Sync now** pushes when only the local snapshot changed, pulls when only the remote revision changed, and reports up to date when neither changed.
-- When both sides changed, **Sync now** reports a conflict and changes nothing. Choose **Pull remote (replace local)** or **Push local (overwrite remote)**.
-- Sync is snapshot based. There is no field-level merge and no automatic background sync in this version.
+- When both sides changed, **Sync now** runs a three-way merge against the last synced snapshot. Edits to different fields, different blocks, and different pages merge automatically. New ops from both devices get fresh op ids when their local integer ids collide.
+- When both sides changed the same field to different values, changed a row on one side while deleting it on the other, or changed older change-log rows, **Sync now** reports a conflict and changes nothing. Choose **Pull remote (replace local)** or **Push local (overwrite remote)**.
+- Sync runs only when you click **Sync now**. There is no automatic background sync in this version.
 - Each push sends `baseRevision`. The server returns HTTP 409 when the stored revision moved, which prevents a silent overwrite.
 - A pull or push replaces the whole notebook state. Pages, blocks, entities, tags, change log, connections, and pending approvals move together. Sync settings stay local.
 
@@ -162,6 +165,7 @@ The server listens on `127.0.0.1` by default. For remote devices, set `--host 0.
 | `GET /health` | Liveness check. No token required. |
 | `GET /v1/notebooks/:id` | Latest revision metadata, or revision 0 when empty. |
 | `GET /v1/notebooks/:id/latest` | Latest revision metadata plus encrypted envelope. |
+| `GET /v1/notebooks/:id/revisions/:revision` | Metadata plus the encrypted envelope for one stored revision. |
 | `PUT /v1/notebooks/:id` | Store a new encrypted revision. Body: `baseRevision`, `deviceId`, `envelope`, optional `force`. Returns 409 on a stale `baseRevision`. |
 
 ## Data file
@@ -207,7 +211,7 @@ pnpm verify        # runs both
 pnpm typecheck     # tsc for core, MCP, sync-server, and desktop
 ```
 
-On 2026-12-26, `pnpm test` passed 29 tests: 16 core, 6 MCP, and 7 sync. `pnpm test:e2e` passed 11 checks with zero console errors. The E2E script covers these points:
+On 2026-12-26, `pnpm test` passed 35 tests: 16 core, 6 MCP, and 13 sync. `pnpm test:e2e` passed 11 checks with zero console errors. The E2E script covers these points:
 
 1. The app boots offline from one local SQLite file and the `readme` table lists all seven tables.
 2. **Enter** adds a block, **Tab** indents it, the saved row stores the new parent, and the fold arrow hides and restores the child.
@@ -218,14 +222,14 @@ On 2026-12-26, `pnpm test` passed 29 tests: 16 core, 6 MCP, and 7 sync. `pnpm te
 7. A connection added through the UI defaults to approval. The MCP server reads entities. A queued agent change waits in History, then applies after **Approve**.
 8. A direct connection applies an agent change at once. History shows the agent name, **Undo this** restores the old value, and an agent-created entity appears in the document.
 9. Export writes Markdown and JSON files under `Exports/` with the expected blocks and entities.
-10. The Sync panel pushes an encrypted snapshot to a real server. A second device pulls it, edits an entity, and pushes the edit. The app pulls that edit. A concurrent local edit reports a conflict that **Pull remote** resolves. The server payload contains no notebook plaintext.
+10. The Sync panel pushes an encrypted snapshot to a real server. A second device pulls it, edits an entity, and pushes the edit. The app pulls that edit. Concurrent edits to different fields auto-merge, including colliding op ids. Concurrent edits to the same field report a conflict that **Pull remote** resolves. The server payload contains no notebook plaintext.
 
 The E2E run writes screenshots to `apps/desktop/e2e-artifacts/` (ignored by git). The README uses copies in `docs/screenshots/`.
 
 ## Known limits and next steps
 
 - Sync runs only when you click **Sync now**. It has no background timer or file watcher yet.
-- Sync merges at snapshot level. Concurrent edits raise a conflict and require **Push local** or **Pull remote**; there is no field-level merge.
+- Auto-merge covers edits to different fields, blocks, and pages. Same-field edits with different values, delete-versus-edit cases, and changes to older op log rows still raise a conflict that requires **Push local** or **Pull remote**.
 - The sync server uses one optional shared bearer token. It has no user accounts, per-notebook ACLs, or built-in TLS. The server keeps every revision row and does not prune old snapshots yet.
 - Sharing, a web app, and mobile apps are not built.
 - Tags cannot be renamed or deleted yet. A new custom tag starts with no fields until you add them in **Tag settings**.

@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, 
 import { deflateSync, inflateSync } from 'node:zlib';
 import type { Notebook } from './notebook.js';
 import type { SyncConfigInput, SyncConfigView, SyncResult, SyncSnapshotData } from './types.js';
+import { mergeSnapshots } from './sync-merge.js';
 
 const NOTEBOOK_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const SCRYPT_OPTIONS = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
@@ -114,6 +115,7 @@ export function configureSync(notebook: Notebook, input: SyncConfigInput): SyncC
     deviceId,
     baseRemoteRevision: '0',
     baseLocalHash: '',
+    baseSnapshot: null,
     lastSyncedAt: null,
   });
   return getSyncConfigView(notebook);
@@ -127,6 +129,7 @@ export function disableSync(notebook: Notebook): SyncConfigView {
     key: null,
     baseRemoteRevision: null,
     baseLocalHash: null,
+    baseSnapshot: null,
     lastSyncedAt: null,
   });
   return getSyncConfigView(notebook);
@@ -176,7 +179,7 @@ async function pullLatest(
   notebookId: string,
   token: string | undefined,
   key: string,
-): Promise<{ revision: number; hash: string }> {
+): Promise<{ revision: number; hash: string; snapshot: SyncSnapshotData }> {
   const response = await requestJson(`${baseUrl}/v1/notebooks/${encodeURIComponent(notebookId)}/latest`, { method: 'GET' }, token);
   if (response.status === 404) throw new Error('The sync server has no snapshot for this notebook yet.');
   if (response.status !== 200) throw httpError(response.status, response.body);
@@ -184,7 +187,23 @@ async function pullLatest(
   if (!Number.isFinite(revision) || revision < 1) throw new Error('Sync server returned an invalid revision.');
   const snapshot = decryptSnapshot(response.body?.envelope, key, notebookId);
   notebook.importSyncSnapshot(snapshot, notebookId);
-  return { revision, hash: snapshotHash(notebook.exportSyncSnapshot(notebookId)) };
+  return { revision, hash: snapshotHash(notebook.exportSyncSnapshot(notebookId)), snapshot };
+}
+
+async function loadSnapshotAt(
+  baseUrl: string,
+  notebookId: string,
+  revision: number,
+  token: string | undefined,
+  key: string,
+): Promise<SyncSnapshotData> {
+  const response = await requestJson(
+    `${baseUrl}/v1/notebooks/${encodeURIComponent(notebookId)}/revisions/${revision}`,
+    { method: 'GET' },
+    token,
+  );
+  if (response.status !== 200) throw httpError(response.status, response.body);
+  return decryptSnapshot(response.body?.envelope, key, notebookId);
 }
 
 async function pushSnapshot(
@@ -238,6 +257,7 @@ export async function syncNow(notebook: Notebook, options: { force?: 'push' | 'p
 
   const doPull = async (): Promise<SyncResult> => {
     const pulled = await pullLatest(notebook, baseUrl, notebookId, token, key);
+    notebook.setSyncStateValues({ baseSnapshot: JSON.stringify(pulled.snapshot) });
     saveBase(pulled.revision, pulled.hash);
     return {
       action: 'pulled',
@@ -246,9 +266,15 @@ export async function syncNow(notebook: Notebook, options: { force?: 'push' | 'p
       message: `Pulled revision ${pulled.revision} from the server.`,
     };
   };
-  const doPush = async (expectedBase: number, force: boolean): Promise<SyncResult> => {
-    const pushed = await pushSnapshot(baseUrl, notebookId, deviceId, token, key, localSnapshot, expectedBase, force);
-    saveBase(pushed.revision, localHash);
+  const doPush = async (
+    expectedBase: number,
+    force: boolean,
+    snapshotToPush: SyncSnapshotData = localSnapshot,
+    hashToSave: string = localHash,
+  ): Promise<SyncResult> => {
+    const pushed = await pushSnapshot(baseUrl, notebookId, deviceId, token, key, snapshotToPush, expectedBase, force);
+    notebook.setSyncStateValues({ baseSnapshot: JSON.stringify(snapshotToPush) });
+    saveBase(pushed.revision, hashToSave);
     return {
       action: 'pushed',
       remoteRevision: pushed.revision,
@@ -265,6 +291,65 @@ export async function syncNow(notebook: Notebook, options: { force?: 'push' | 'p
   }
   if (!localDirty && remoteDirty) return doPull();
   if (localDirty && !remoteDirty) return doPush(remoteRevision, false);
+  // Both sides changed. Try a three-way merge against the last synced snapshot.
+  if (baseRemoteRevision > 0) {
+    let baseSnapshot: SyncSnapshotData | null = null;
+    if (state.baseSnapshot) {
+      try {
+        baseSnapshot = JSON.parse(state.baseSnapshot) as SyncSnapshotData;
+      } catch {
+        baseSnapshot = null;
+      }
+    }
+    if (!baseSnapshot) {
+      try {
+        baseSnapshot = await loadSnapshotAt(baseUrl, notebookId, baseRemoteRevision, token, key);
+      } catch {
+        baseSnapshot = null;
+      }
+    }
+    const latestResponse = await requestJson(
+      `${baseUrl}/v1/notebooks/${encodeURIComponent(notebookId)}/latest`,
+      { method: 'GET' },
+      token,
+    );
+    if (latestResponse.status !== 200) throw httpError(latestResponse.status, latestResponse.body);
+    const latestRevision = Number(latestResponse.body?.revision);
+    const remoteSnapshot = decryptSnapshot(latestResponse.body?.envelope, key, notebookId);
+    if (baseSnapshot) {
+      const merge = mergeSnapshots(baseSnapshot, localSnapshot, remoteSnapshot);
+      if (merge.ok) {
+        const mergedRevision = await pushSnapshot(
+          baseUrl,
+          notebookId,
+          deviceId,
+          token,
+          key,
+          merge.snapshot,
+          latestRevision,
+          false,
+        );
+        notebook.importSyncSnapshot(merge.snapshot, notebookId);
+        const mergedHash = snapshotHash(notebook.exportSyncSnapshot(notebookId));
+        notebook.setSyncStateValues({ baseSnapshot: JSON.stringify(merge.snapshot) });
+        saveBase(mergedRevision.revision, mergedHash);
+        return {
+          action: 'pushed',
+          remoteRevision: mergedRevision.revision,
+          localRevision: notebook.getRevision(),
+          message: `Merged local and remote changes and pushed revision ${mergedRevision.revision}.`,
+          merged: true,
+        };
+      }
+      return {
+        action: 'conflict',
+        remoteRevision,
+        localRevision,
+        message: `Conflict: ${merge.conflicts.slice(0, 3).join('; ')}. Choose Push local or Pull remote.`,
+        conflict: { localRevision, remoteRevision },
+      };
+    }
+  }
   return {
     action: 'conflict',
     remoteRevision,

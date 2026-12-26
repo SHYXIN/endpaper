@@ -33,7 +33,8 @@ Run `pnpm typecheck` and the relevant tests after each change. Run `pnpm test:e2
 - Sync snapshots contain tags, pages, blocks, entities, `op_log`, and connections in canonical order. They never contain `sync_state`, the derived key, the token, or sync config.
 - `sync_state` is local only. `baseLocalHash` compares `snapshotHash(exportSyncSnapshot(...))`, which detects approval status changes that add no new op id.
 - Sync encryption uses scrypt with the notebook id as salt, AES-256-GCM with the notebook id as AAD, and deflate before encryption. The server stores opaque envelopes and must never receive the passphrase or plaintext.
-- `syncNow` without force pushes local-only changes, pulls remote-only changes, and returns a conflict when both sides changed. Forced pull replaces local state. Forced push overwrites remote.
+- `syncNow` without force pushes local-only changes, pulls remote-only changes, and runs a three-way merge against `sync_state.baseSnapshot` when both sides changed. Different fields, blocks, and pages merge. Same-field edits with different values, delete-versus-edit, and older op log edits return a conflict. Forced pull replaces local state. Forced push overwrites remote.
+- `packages/core/src/sync-merge.ts` owns the three-way merge. Remote-only new ops get fresh ids after colliding local ids, and `revert_of` and `reverted_by` references are remapped with them.
 - `README_ROWS` in `packages/core/src/db.ts`, the `readme` table, and the README table list must agree.
 - MCP tool names and the six-tool list are a contract. Update `packages/mcp/src/server.ts`, `README.md`, and tests together.
 - MCP uses stdio only. Write logs to stderr, never stdout.

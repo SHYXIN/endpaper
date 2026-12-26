@@ -121,6 +121,9 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
   const latestStmt = db.prepare(
     'SELECT notebook_id, revision, device_id, updated_at, envelope_json FROM snapshots WHERE notebook_id = ? ORDER BY revision DESC LIMIT 1',
   );
+  const revisionStmt = db.prepare(
+    'SELECT notebook_id, revision, device_id, updated_at, envelope_json FROM snapshots WHERE notebook_id = ? AND revision = ?',
+  );
   const insertStmt = db.prepare(
     'INSERT INTO snapshots (notebook_id, revision, device_id, updated_at, envelope_json) VALUES (?, ?, ?, ?, ?)',
   );
@@ -137,7 +140,7 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
       return;
     }
 
-    const match = pathname.match(/^\/v1\/notebooks\/([^/]+)(\/latest)?$/);
+    const match = pathname.match(/^\/v1\/notebooks\/([^/]+)(?:\/(latest)|\/revisions\/(\d+))?$/);
     if (!match) {
       sendJson(res, 404, { error: 'not_found' });
       return;
@@ -158,9 +161,10 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
       return;
     }
     const wantsLatest = Boolean(match[2]);
+    const revisionParam = match[3] ? Number(match[3]) : null;
 
-    if (method === 'GET' && wantsLatest) {
-      const row = latestRow(notebookId);
+    if (method === 'GET' && (wantsLatest || revisionParam !== null)) {
+      const row = revisionParam !== null ? (revisionStmt.get(notebookId, revisionParam) as unknown as SnapshotRow | undefined) : latestRow(notebookId);
       if (!row) {
         sendJson(res, 404, { error: 'not_found', message: 'No snapshot stored for this notebook' });
         return;
@@ -190,7 +194,7 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
       return;
     }
 
-    if (method === 'PUT' && !wantsLatest) {
+    if (method === 'PUT' && !wantsLatest && revisionParam === null) {
       const body = await readJson(req);
       if (!isRecord(body)) throw new HttpError(400, 'Request body must be an object');
       const baseRevision = body.baseRevision;

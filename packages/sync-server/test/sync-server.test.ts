@@ -69,6 +69,13 @@ describe('sync server', () => {
     expect(latestBody.envelope).toEqual(envelope('forced'));
     const meta = await (await call('/v1/notebooks/demo')).json();
     expect(meta).toMatchObject({ revision: 3, deviceId: 'device-c' });
+    const oldRevision = await call('/v1/notebooks/demo/revisions/1');
+    expect(oldRevision.status).toBe(200);
+    const oldBody = await oldRevision.json();
+    expect(oldBody).toMatchObject({ revision: 1, deviceId: 'device-a' });
+    expect(oldBody.envelope).toEqual(envelope('first'));
+    expect((await call('/v1/notebooks/demo/revisions/99')).status).toBe(404);
+    expect((await call('/v1/notebooks/demo/revisions/1', {}, '')).status).toBe(401);
 
     expect((await put({ baseRevision: 3, deviceId: 'a', envelope: { hello: 'plain' } })).status).toBe(400);
     expect((await put({ baseRevision: -1, deviceId: 'a', envelope: envelope('x') })).status).toBe(400);

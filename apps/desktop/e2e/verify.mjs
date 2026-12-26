@@ -159,14 +159,10 @@ try {
   let duneId = null;
 
   await step('criterion 2: mixed paragraphs/outline on one page; Enter adds block, Tab indents, fold hides children', async () => {
-    // Put the caret at the end of the last block, then add and indent two blocks.
-    await page.locator('.blk[data-id="b-bakery-note"] .blk-text').click();
-    await page.keyboard.press('End');
-    await page.waitForTimeout(80);
-    await page.waitForTimeout(100);
-    await page.keyboard.press('Enter');
-    await page.waitForTimeout(120);
-    await page.keyboard.press('Shift+Tab');
+    // Append two fresh top-level blocks, then indent the second one.
+    await page.locator('[data-testid="add-block"]').click();
+    await waitFor(async () => (await page.locator('.endpaper-editor.ProseMirror-focused').count()) === 1, 'editor did not focus after Add block');
+    await page.waitForTimeout(150);
     await typeSlow('Outline test');
     const outline = await waitFor(() => nb.getPage('page-today').blocks.find((b) => b.text === 'Outline test'), 'new block "Outline test" was not saved');
     outlineId = outline.id;
@@ -194,14 +190,10 @@ try {
   });
 
   await step('criterion 3a: typing #tag at the end of a block creates an entity with typed fields', async () => {
-    // Refocus the last block, create a top-level block, then type "Dune #book".
-    await page.locator(`[data-testid="block-${childId}"] .blk-text`).click();
-    await page.keyboard.press('End');
-    await page.waitForTimeout(80);
-    await page.waitForTimeout(80);
-    await page.keyboard.press('Enter');
-    await page.waitForTimeout(100);
-    await page.keyboard.press('Shift+Tab');
+    // Add a fresh top-level block with the Add block button, then type "Dune #book".
+    await page.locator('[data-testid="add-block"]').click();
+    await waitFor(async () => (await page.locator('.endpaper-editor.ProseMirror-focused').count()) === 1, 'editor did not focus after Add block');
+    await page.waitForTimeout(150);
     await typeSlow('Dune #book');
     await page.keyboard.press('Space');
     const dune = await waitFor(() => nb.listEntities({ query: 'Dune' }).find((entity) => entity.tag === 'book' && entity.name === 'Dune'), 'Dune was not saved as a #book entity');
@@ -548,7 +540,7 @@ try {
     return { mdPath, jsonPath, mdLines: md.split('\n').length, jsonEntities: json.entities.length };
   });
 
-  await step('sync: encrypted push and pull across two devices, conflict handling, ciphertext only on server', async () => {
+  await step('sync: encrypted push and pull across two devices, field-level auto-merge, same-field conflict, ciphertext only on server', async () => {
     const syncData = path.join(tmp, 'sync-server.sqlite');
     const syncToken = 'e2e-sync-token';
     const server = await startSyncServer(syncData, syncToken);
@@ -607,16 +599,45 @@ try {
       await page.waitForSelector('[data-testid="table-view"]');
       await waitFor(async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#book', 'sync step should open the #book table');
       const authorInput = page.locator('[data-testid="table-book-hobbit-author"]');
-      await authorInput.fill('Local Edit');
-      await authorInput.press('Tab');
-      await waitFor(() => readEntity('book-hobbit')?.fields.author === 'Local Edit', 'local table edit did not save');
+      const ratingSelect = page.locator('[data-testid="table-book-hobbit-rating"]');
+      await ratingSelect.selectOption('2');
+      await waitFor(() => readEntity('book-hobbit')?.fields.rating === 2, 'local rating edit did not save');
+      await page.locator('[data-testid="sync-button"]').click();
+      await page.waitForSelector('[data-testid="sync-drawer"]');
+      await page.locator('[data-testid="sync-now"]').click();
+      const mergedStatus = await waitFor(async () => {
+        const text = (await page.locator('[data-testid="sync-status"]').textContent())?.trim();
+        return text && text.includes('Merged') ? text : null;
+      }, 'sync should auto-merge edits to different fields');
+      expect(readEntity('book-hobbit')?.fields.author === 'Frank Herbert', 'auto-merge did not keep the remote author');
+      expect(readEntity('book-hobbit')?.fields.rating === 2, 'auto-merge did not keep the local rating');
+      expect(readEntity('book-hobbit')?.fields.status === 'Finished', 'auto-merge lost the unchanged status');
+      await waitFor(async () => (await authorInput.inputValue()) === 'Frank Herbert', 'table did not show the merged author');
+      expect((await ratingSelect.inputValue()) === '2', 'table did not show the merged rating');
+      await shot('10-sync-merged.png');
+      await page.locator('[data-testid="sync-close"]').click();
+      const bPullMerge = await deviceB.syncNow();
+      expect(bPullMerge.action === 'pulled' && bPullMerge.remoteRevision === 4, `device B pull after merge=${JSON.stringify(bPullMerge)}`);
+      const bMergedFields = deviceB.getEntity('book-hobbit')?.fields;
+      expect(
+        bMergedFields?.author === 'Frank Herbert' && bMergedFields?.status === 'Finished' && bMergedFields?.rating === 2,
+        `device B merged fields=${JSON.stringify(bMergedFields)}`,
+      );
+
+      // Same field changed on both sides is a real conflict.
+      deviceB.updateEntityFields('book-hobbit', { status: 'Reading' });
+      const bPush3 = await deviceB.syncNow();
+      expect(bPush3.action === 'pushed' && bPush3.remoteRevision === 5, `device B conflict push=${JSON.stringify(bPush3)}`);
+      const statusSelect = page.locator('[data-testid="table-book-hobbit-status"]');
+      await statusSelect.selectOption('Up next');
+      await waitFor(() => readEntity('book-hobbit')?.fields.status === 'Up next', 'local status edit did not save');
       await page.locator('[data-testid="sync-button"]').click();
       await page.waitForSelector('[data-testid="sync-drawer"]');
       await page.locator('[data-testid="sync-now"]').click();
       const conflictStatus = await waitFor(async () => {
         const text = (await page.locator('[data-testid="sync-status"]').textContent())?.trim();
-        return text && text.includes('Conflict') ? text : null;
-      }, 'sync should report a conflict when both sides changed');
+        return text && text.includes('Conflict') && text.includes('status') ? text : null;
+      }, 'sync should report a conflict when both sides changed the same field');
       await shot('10-sync-conflict.png');
       await page.locator('[data-testid="sync-force-pull"]').click();
       const forcedStatus = await waitFor(async () => {
@@ -624,9 +645,11 @@ try {
         return text && text.includes('Pulled') ? text : null;
       }, 'force pull should resolve the conflict');
       await page.locator('[data-testid="sync-close"]').click();
-      await waitFor(() => readEntity('book-hobbit')?.fields.author === 'Frank Herbert', 'force pull did not replace local state with remote');
-      await waitFor(async () => (await authorInput.inputValue()) === 'Frank Herbert', 'table did not refresh after force pull');
-      return { serverUrl: server.url, firstStatus, pullStatus, conflictStatus, forcedStatus, serverRevision: 3 };
+      await waitFor(() => readEntity('book-hobbit')?.fields.status === 'Reading', 'force pull did not replace local state with remote');
+      const finalFields = readEntity('book-hobbit')?.fields;
+      expect(finalFields?.author === 'Frank Herbert' && finalFields?.rating === 2, `final fields=${JSON.stringify(finalFields)}`);
+      await waitFor(async () => (await statusSelect.inputValue()) === 'Reading', 'table did not refresh after force pull');
+      return { serverUrl: server.url, firstStatus, pullStatus, mergedStatus, conflictStatus, forcedStatus, serverRevision: 5 };
     } finally {
       try {
         deviceB?.close();
