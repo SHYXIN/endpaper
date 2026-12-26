@@ -1,6 +1,8 @@
 import { mkdtempSync, rmSync } from 'node:fs';
+import https from 'node:https';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import selfsigned from 'selfsigned';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createSyncServer, type SyncServerHandle } from '../src/server.js';
 
@@ -93,5 +95,84 @@ describe('sync server', () => {
     const latest = await (await call('/v1/notebooks/demo/latest')).json();
     expect(latest.revision).toBe(1);
     expect(latest.envelope.data).toBe(envelope('opaque').data);
+  });
+
+  it('supports a global token plus scoped tokens per notebook', async () => {
+    const scoped = await createSyncServer({
+      dataFile: path.join(dir, 'scoped.sqlite'),
+      port: 0,
+      token: 'global',
+      tokens: { 'team-a': ['nb-a'], admin: ['nb-a', 'nb-b'] },
+    });
+    try {
+      const put = (notebookId: string, token?: string) =>
+        fetch(`${scoped.url}/v1/notebooks/${notebookId}`, {
+          method: 'PUT',
+          headers: {
+            'content-type': 'application/json',
+            ...(token ? { authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ baseRevision: 0, deviceId: 'device', envelope: envelope('scoped') }),
+        });
+      expect((await put('nb-a')).status).toBe(401);
+      expect((await put('nb-a', 'unknown')).status).toBe(401);
+      expect((await put('nb-a', 'team-a')).status).toBe(201);
+      expect((await put('nb-b', 'team-a')).status).toBe(403);
+      expect((await put('nb-b', 'global')).status).toBe(201);
+      const adminRead = await fetch(`${scoped.url}/v1/notebooks/nb-b/latest`, { headers: { authorization: 'Bearer admin' } });
+      expect(adminRead.status).toBe(200);
+      const teamRead = await fetch(`${scoped.url}/v1/notebooks/nb-a/latest`, { headers: { authorization: 'Bearer team-a' } });
+      expect(teamRead.status).toBe(200);
+      expect((await fetch(`${scoped.url}/v1/notebooks/nb-b/latest`, { headers: { authorization: 'Bearer team-a' } })).status).toBe(403);
+    } finally {
+      await scoped.close();
+    }
+  });
+
+  it('serves HTTPS when a certificate and key are provided', async () => {
+    const pems = await selfsigned.generate([{ name: 'commonName', value: '127.0.0.1' }], { days: 1, keySize: 2048 });
+    const secure = await createSyncServer({
+      dataFile: path.join(dir, 'tls.sqlite'),
+      port: 0,
+      token: 'secret',
+      tls: { cert: pems.cert, key: pems.private },
+    });
+    try {
+      expect(secure.url.startsWith('https://')).toBe(true);
+      const health = await new Promise<{ status: number; body: { ok: boolean } }>((resolve, reject) => {
+        const request = https.get(`${secure.url}/health`, { rejectUnauthorized: false }, (response) => {
+          let body = '';
+          response.on('data', (chunk) => (body += chunk));
+          response.on('end', () => resolve({ status: response.statusCode ?? 0, body: JSON.parse(body) }));
+        });
+        request.on('error', reject);
+      });
+      expect(health.status).toBe(200);
+      expect(health.body.ok).toBe(true);
+      const put = await new Promise<number>((resolve, reject) => {
+        const payload = JSON.stringify({ baseRevision: 0, deviceId: 'device', envelope: envelope('tls') });
+        const request = https.request(
+          `${secure.url}/v1/notebooks/tls-nb`,
+          {
+            method: 'PUT',
+            rejectUnauthorized: false,
+            headers: {
+              'content-type': 'application/json',
+              'content-length': Buffer.byteLength(payload),
+              authorization: 'Bearer secret',
+            },
+          },
+          (response) => {
+            response.resume();
+            response.on('end', () => resolve(response.statusCode ?? 0));
+          },
+        );
+        request.on('error', reject);
+        request.end(payload);
+      });
+      expect(put).toBe(201);
+    } finally {
+      await secure.close();
+    }
   });
 });

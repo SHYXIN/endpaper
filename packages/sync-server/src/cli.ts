@@ -1,11 +1,14 @@
 #!/usr/bin/env node
-import { createSyncServer } from './server.js';
+import { readFileSync } from 'node:fs';
+import { createSyncServer, type SyncServerOptions } from './server.js';
 
 function usage(): string {
   return [
-    'Usage: endpaper-sync [--port 8787] [--host 127.0.0.1] [--data ./endpaper-sync.sqlite] [--token <token>]',
+    'Usage: endpaper-sync [--port 8787] [--host 127.0.0.1] [--data ./endpaper-sync.sqlite]',
+    '                     [--token <token>] [--tokens <tokens.json>] [--cert <cert.pem> --key <key.pem>]',
     '',
     'Environment: ENDPAPER_SYNC_TOKEN sets the optional bearer token.',
+    'Tokens file format: {"token": "*"} or {"token": ["notebook-id", ...]}',
   ].join('\n');
 }
 
@@ -14,6 +17,9 @@ interface Options {
   host: string;
   data: string;
   token?: string;
+  tokensFile?: string;
+  cert?: string;
+  key?: string;
 }
 
 function parseArgs(argv: string[]): Options | null {
@@ -39,9 +45,35 @@ function parseArgs(argv: string[]): Options | null {
     } else if (arg === '--host') options.host = take();
     else if (arg === '--data') options.data = take();
     else if (arg === '--token') options.token = take();
+    else if (arg === '--tokens') options.tokensFile = take();
+    else if (arg === '--cert') options.cert = take();
+    else if (arg === '--key') options.key = take();
     else throw new Error(`Unknown argument: ${arg}`);
   }
   return options;
+}
+
+function loadTokens(file: string): Record<string, '*' | string[]> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(file, 'utf8'));
+  } catch (error) {
+    throw new Error(`Could not read tokens file "${file}": ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Tokens file must be a JSON object that maps each token to "*" or a notebook id array');
+  }
+  const out: Record<string, '*' | string[]> = {};
+  for (const [token, scope] of Object.entries(raw as Record<string, unknown>)) {
+    if (!token.trim()) throw new Error('Tokens file contains an empty token');
+    if (scope === '*') out[token] = '*';
+    else if (Array.isArray(scope) && scope.every((id) => typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id))) {
+      out[token] = scope as string[];
+    } else {
+      throw new Error(`Token "${token}" must map to "*" or an array of notebook ids`);
+    }
+  }
+  return out;
 }
 
 async function main(): Promise<void> {
@@ -58,15 +90,34 @@ async function main(): Promise<void> {
     console.log(usage());
     return;
   }
-  const handle = await createSyncServer({
-    dataFile: options.data,
-    host: options.host,
-    port: options.port,
-    token: options.token,
-  });
+  if (Boolean(options.cert) !== Boolean(options.key)) {
+    console.error('--cert and --key must be provided together.');
+    process.exitCode = 1;
+    return;
+  }
+  let serverOptions: SyncServerOptions;
+  try {
+    serverOptions = {
+      dataFile: options.data,
+      host: options.host,
+      port: options.port,
+      token: options.token,
+      ...(options.tokensFile ? { tokens: loadTokens(options.tokensFile) } : {}),
+      ...(options.cert && options.key
+        ? { tls: { cert: readFileSync(options.cert), key: readFileSync(options.key) } }
+        : {}),
+    };
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+    return;
+  }
+  const handle = await createSyncServer(serverOptions);
   console.log(`Endpaper sync server listening on ${handle.url}`);
   console.log(`Data file: ${handle.dataFile}`);
-  if (options.token) console.log('Bearer token required for /v1 endpoints.');
+  if (serverOptions.tls) console.log('TLS enabled.');
+  if (serverOptions.token) console.log('Global bearer token enabled for /v1 endpoints.');
+  if (serverOptions.tokens) console.log(`Scoped tokens loaded: ${Object.keys(serverOptions.tokens).length}.`);
   const shutdown = () => {
     void handle.close().then(() => process.exit(0));
   };

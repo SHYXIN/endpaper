@@ -1,17 +1,20 @@
 import { mkdirSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 export interface SyncServerOptions {
   dataFile: string;
   token?: string;
+  tokens?: Record<string, '*' | string[]>;
+  tls?: { cert: string | Buffer; key: string | Buffer };
   host?: string;
   port?: number;
 }
 
 export interface SyncServerHandle {
-  server: Server;
+  server: Server | HttpsServer;
   url: string;
   port: number;
   dataFile: string;
@@ -115,6 +118,8 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
 export async function createSyncServer(options: SyncServerOptions): Promise<SyncServerHandle> {
   const dataFile = options.dataFile;
   const token = options.token?.trim() || '';
+  const tokens = options.tokens && Object.keys(options.tokens).length > 0 ? options.tokens : null;
+  const tls = options.tls ?? null;
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 8787;
   const db = openStore(dataFile);
@@ -145,10 +150,6 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
       sendJson(res, 404, { error: 'not_found' });
       return;
     }
-    if (token && req.headers.authorization !== `Bearer ${token}`) {
-      sendJson(res, 401, { error: 'unauthorized', message: 'Missing or invalid bearer token' });
-      return;
-    }
     let notebookId: string;
     try {
       notebookId = decodeURIComponent(match[1]);
@@ -159,6 +160,23 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
     if (!NOTEBOOK_ID.test(notebookId)) {
       sendJson(res, 400, { error: 'bad_request', message: 'Invalid notebook id' });
       return;
+    }
+    if (token || tokens) {
+      const authorization = req.headers.authorization ?? '';
+      const bearer = authorization.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
+      let allowed = false;
+      let known = false;
+      if (token && bearer === token) allowed = true;
+      if (tokens && bearer && Object.prototype.hasOwnProperty.call(tokens, bearer)) {
+        known = true;
+        const scope = tokens[bearer];
+        if (scope === '*' || (Array.isArray(scope) && scope.includes(notebookId))) allowed = true;
+      }
+      if (!allowed) {
+        if (known) sendJson(res, 403, { error: 'forbidden', message: 'Token is not allowed for this notebook' });
+        else sendJson(res, 401, { error: 'unauthorized', message: 'Missing or invalid bearer token' });
+        return;
+      }
     }
     const wantsLatest = Boolean(match[2]);
     const revisionParam = match[3] ? Number(match[3]) : null;
@@ -234,7 +252,7 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
     sendJson(res, 405, { error: 'method_not_allowed' });
   };
 
-  const server = createServer((req, res) => {
+  const nodeHandler = (req: IncomingMessage, res: ServerResponse) => {
     handler(req, res).catch((error: unknown) => {
       if (res.headersSent) {
         res.end();
@@ -246,7 +264,8 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
       }
       sendJson(res, 500, { error: 'internal_error', message: error instanceof Error ? error.message : String(error) });
     });
-  });
+  };
+  const server = tls ? createHttpsServer({ cert: tls.cert, key: tls.key }, nodeHandler) : createServer(nodeHandler);
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -258,7 +277,7 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
   return {
     server,
     port: actualPort,
-    url: `http://${shownHost}:${actualPort}`,
+    url: `${tls ? 'https' : 'http'}://${shownHost}:${actualPort}`,
     dataFile,
     close: () =>
       new Promise<void>((resolve) => {

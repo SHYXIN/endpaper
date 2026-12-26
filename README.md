@@ -129,6 +129,28 @@ node packages/sync-server/dist/cli.js --port 8787 --data .\sync-data\endpaper-sy
 
 The server listens on `127.0.0.1` by default. For remote devices, set `--host 0.0.0.0` behind a TLS reverse proxy and use an `https://` server URL in the app. The bearer token is optional and protects every `/v1` endpoint.
 
+To serve HTTPS directly, pass a certificate and private key in PEM format. Both flags are required together. Use an `https://` server URL in the app.
+
+```powershell
+node packages/sync-server/dist/cli.js --host 0.0.0.0 --port 8787 --data .\sync-data\endpaper-sync.sqlite --cert .\tls\cert.pem --key .\tls\key.pem --token "change-me"
+```
+
+For more than one token, write a token file. Each key is a bearer token. A value of `"*"` allows every notebook id. An array allows only the listed notebook ids.
+
+```json
+{
+  "work-laptop-token": ["work"],
+  "personal-token": ["home"],
+  "admin-token": "*"
+}
+```
+
+```powershell
+node packages/sync-server/dist/cli.js --tokens .\sync-tokens.json --data .\sync-data\endpaper-sync.sqlite
+```
+
+`--token` and `--tokens` can be used together. Unknown or missing tokens get HTTP 401. A known token without access to the requested notebook gets HTTP 403.
+
 ### Enable sync in the app
 
 1. Click **Sync** in the top bar.
@@ -158,6 +180,7 @@ The server listens on `127.0.0.1` by default. For remote devices, set `--host 0.
 - Each device derives a 32-byte key locally with scrypt from the passphrase and the notebook id (`N=16384`, `r=8`, `p=1`).
 - The snapshot is canonical JSON, deflated, then encrypted with AES-256-GCM using a random 96-bit IV and the notebook id as additional authenticated data.
 - The server stores the envelope fields `v`, `alg`, `iv`, `tag`, `data`, plus `revision`, `deviceId`, and `updatedAt`.
+- TLS with `--cert` and `--key` protects the connection. The snapshot stays encrypted end to end, so the server still cannot read it even when a reverse proxy terminates TLS.
 - The local SQLite file is not encrypted. The `sync_state` table in that file stores the server URL, notebook id, derived key, optional token, and base revisions. Protect the local file as you would protect its plaintext.
 - The passphrase itself is never stored or sent.
 
@@ -214,7 +237,7 @@ pnpm verify        # runs both
 pnpm typecheck     # tsc for core, MCP, sync-server, and desktop
 ```
 
-On 2026-12-26, `pnpm test` passed 35 tests: 16 core, 6 MCP, and 13 sync. `pnpm test:e2e` passed 11 checks with zero console errors. The E2E script covers these points:
+On 2026-12-26, `pnpm test` passed 37 tests: 16 core, 6 MCP, and 15 sync. `pnpm test:e2e` passed 11 checks with zero console errors. The E2E script covers these points:
 
 1. The app boots offline from one local SQLite file and the `readme` table lists all seven tables.
 2. **Enter** adds a block, **Tab** indents it, the saved row stores the new parent, and the fold arrow hides and restores the child.
@@ -233,7 +256,7 @@ The E2E run writes screenshots to `apps/desktop/e2e-artifacts/` (ignored by git)
 
 - Auto-sync runs on a timer only while the desktop app is open. A closed app does not sync in the background.
 - Auto-merge covers edits to different fields, blocks, and pages. Same-field edits with different values, delete-versus-edit cases, and changes to older op log rows still raise a conflict that requires **Push local** or **Pull remote**.
-- The sync server uses one optional shared bearer token. It has no user accounts, per-notebook ACLs, or built-in TLS. The server keeps every revision row and does not prune old snapshots yet.
+- The sync server supports TLS with `--cert` and `--key`, a global `--token`, or a `--tokens` file that scopes tokens to notebook ids. There are still no user accounts, invitation flows, or a UI for token management. The server keeps every revision row and does not prune old snapshots yet.
 - Sharing, a web app, and mobile apps are not built.
 - Tags cannot be renamed or deleted yet. A new custom tag starts with no fields until you add them in **Tag settings**.
 - Custom tags with no fields have only a Name column in Table and a single All column in Board.
