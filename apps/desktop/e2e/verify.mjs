@@ -1,4 +1,5 @@
 // End-to-end acceptance for Endpaper v0.1. Drives the real Electron app and a real stdio MCP client.
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -91,6 +92,38 @@ async function typeSlow(text) {
   await page.keyboard.type(text, { delay: 25 });
 }
 
+function startSyncServer(dataFile, token) {
+  return new Promise((resolve, reject) => {
+    const cli = path.resolve(appRoot, '../../packages/sync-server/dist/cli.js');
+    const child = spawn(process.execPath, [cli, '--port', '0', '--data', dataFile, '--token', token], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`sync server did not start: ${stdout} ${stderr}`));
+    }, 10000);
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString();
+      const match = stdout.match(/listening on (http:\/\/[^\s]+)/);
+      if (match) {
+        clearTimeout(timer);
+        resolve({ child, url: match[1] });
+      }
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on('exit', (code) => {
+      if (!stdout.includes('listening on')) {
+        clearTimeout(timer);
+        reject(new Error(`sync server exited ${code}: ${stderr}`));
+      }
+    });
+  });
+}
+
 try {
   electronApp = await electron.launch({ executablePath: electronPath, args: ['.'], cwd: appRoot, env });
   page = await electronApp.firstWindow();
@@ -112,10 +145,10 @@ try {
     const remote = await page.evaluate(() => performance.getEntriesByType('resource').map((r) => r.name).filter((name) => /^https?:/i.test(name)));
     expect(remote.length === 0, `expected no network resources, found ${remote.join(', ')}`);
     const tables = raw.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((row) => row.name);
-    expect(JSON.stringify(tables) === JSON.stringify(['blocks', 'connections', 'entities', 'op_log', 'readme', 'tags']), `unexpected tables ${tables.join(',')}`);
+    expect(JSON.stringify(tables) === JSON.stringify(['blocks', 'connections', 'entities', 'op_log', 'readme', 'sync_state', 'tags']), `unexpected tables ${tables.join(',')}`);
     const readmeCount = raw.prepare('SELECT COUNT(*) AS n FROM readme').get().n;
     const blocksNote = raw.prepare("SELECT description FROM readme WHERE table_name='blocks'").get().description;
-    expect(Number(readmeCount) === 6, `readme rows=${readmeCount}`);
+    expect(Number(readmeCount) === 7, `readme rows=${readmeCount}`);
     expect(blocksNote.includes('Every editable block'), 'blocks readme row missing');
     await shot('01-document.png');
     return { notebookPath, tables, readmeRows: Number(readmeCount) };
@@ -509,10 +542,99 @@ try {
     expect(Array.isArray(json.opLog) && json.opLog.length > 0, 'json missing opLog');
     expect(existsSync(jsonPath), 'json export missing');
     const readmeRows = raw.prepare('SELECT table_name, description FROM readme ORDER BY table_name').all();
-    expect(readmeRows.length === 6, 'readme table incomplete');
+    expect(readmeRows.length === 7, 'readme table incomplete');
     const exportedDir = path.dirname(mdPath);
     expect(exportedDir.includes('Exports'), `exports not under Exports directory: ${exportedDir}`);
     return { mdPath, jsonPath, mdLines: md.split('\n').length, jsonEntities: json.entities.length };
+  });
+
+  await step('sync: encrypted push and pull across two devices, conflict handling, ciphertext only on server', async () => {
+    const syncData = path.join(tmp, 'sync-server.sqlite');
+    const syncToken = 'e2e-sync-token';
+    const server = await startSyncServer(syncData, syncToken);
+    let deviceB = null;
+    try {
+      await page.locator('[data-testid="sync-button"]').click();
+      await page.waitForSelector('[data-testid="sync-drawer"]');
+      await page.locator('[data-testid="sync-server-url"]').fill(server.url);
+      await page.locator('[data-testid="sync-notebook-id"]').fill('e2e-sync-nb');
+      await page.locator('[data-testid="sync-passphrase"]').fill('correct horse battery staple');
+      await page.locator('[data-testid="sync-token"]').fill(syncToken);
+      await page.locator('[data-testid="sync-enable"]').click();
+      await page.waitForSelector('[data-testid="sync-now"]');
+      expect((await page.locator('[data-testid="sync-info-server"]').textContent())?.trim() === server.url, 'sync drawer did not show the configured server');
+
+      await page.locator('[data-testid="sync-now"]').click();
+      const firstStatus = await waitFor(async () => {
+        const text = (await page.locator('[data-testid="sync-status"]').textContent())?.trim();
+        return text && text.includes('Pushed') ? text : null;
+      }, 'first sync should push the local notebook');
+      const latest = await (
+        await fetch(`${server.url}/v1/notebooks/e2e-sync-nb/latest`, { headers: { authorization: `Bearer ${syncToken}` } })
+      ).json();
+      expect(latest.revision === 1, `server revision=${latest.revision}`);
+      const envelopeText = JSON.stringify(latest.envelope);
+      expect(envelopeText.length > 100, 'encrypted envelope too small');
+      expect(!envelopeText.includes('The Hobbit') && !envelopeText.includes('Rain all morning') && !envelopeText.includes('Tolkien'), 'server snapshot leaked plaintext');
+      expect(!envelopeText.includes('"pages"'), 'server snapshot leaked plaintext JSON keys');
+      expect(latest.envelope.alg === 'aes-256-gcm', 'envelope algorithm mismatch');
+
+      deviceB = Notebook.open(path.join(tmp, 'DeviceB.sqlite'));
+      deviceB.configureSync({ serverUrl: server.url, notebookId: 'e2e-sync-nb', passphrase: 'correct horse battery staple', token: syncToken });
+      const bPull = await deviceB.syncNow({ force: 'pull' });
+      expect(bPull.action === 'pulled', `device B pull action=${bPull.action}`);
+      expect(deviceB.getEntity('book-hobbit')?.fields.status === 'Reading', 'device B did not receive the app status after pull');
+      expect(deviceB.getEntity('book-hobbit')?.fields.rating === 4, 'device B did not receive the app rating after pull');
+      expect(deviceB.listPages().length === 4, `device B page count=${deviceB.listPages().length}`);
+
+      deviceB.updateEntityFields('book-hobbit', { status: 'Finished', rating: 5 });
+      const bPush = await deviceB.syncNow();
+      expect(bPush.action === 'pushed' && bPush.remoteRevision === 2, `device B push=${JSON.stringify(bPush)}`);
+      await page.locator('[data-testid="sync-now"]').click();
+      const pullStatus = await waitFor(async () => {
+        const text = (await page.locator('[data-testid="sync-status"]').textContent())?.trim();
+        return text && text.includes('Pulled') ? text : null;
+      }, 'second app sync should pull the device B change');
+      await page.locator('[data-testid="sync-close"]').click();
+      await waitFor(async () => (await page.locator('[data-testid="chip-book-hobbit-status"]').textContent())?.trim() === 'Finished', 'document did not show pulled status');
+      expect((await page.locator('[data-testid="chip-book-hobbit-rating"]').textContent())?.trim() === '★★★★★', 'document did not show pulled rating');
+
+      deviceB.updateEntityFields('book-hobbit', { author: 'Frank Herbert' });
+      const bPush2 = await deviceB.syncNow();
+      expect(bPush2.action === 'pushed' && bPush2.remoteRevision === 3, `device B second push=${JSON.stringify(bPush2)}`);
+
+      await page.locator('[data-testid="side-tag-book"]').click();
+      await page.waitForSelector('[data-testid="table-view"]');
+      await waitFor(async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#book', 'sync step should open the #book table');
+      const authorInput = page.locator('[data-testid="table-book-hobbit-author"]');
+      await authorInput.fill('Local Edit');
+      await authorInput.press('Tab');
+      await waitFor(() => readEntity('book-hobbit')?.fields.author === 'Local Edit', 'local table edit did not save');
+      await page.locator('[data-testid="sync-button"]').click();
+      await page.waitForSelector('[data-testid="sync-drawer"]');
+      await page.locator('[data-testid="sync-now"]').click();
+      const conflictStatus = await waitFor(async () => {
+        const text = (await page.locator('[data-testid="sync-status"]').textContent())?.trim();
+        return text && text.includes('Conflict') ? text : null;
+      }, 'sync should report a conflict when both sides changed');
+      await shot('10-sync-conflict.png');
+      await page.locator('[data-testid="sync-force-pull"]').click();
+      const forcedStatus = await waitFor(async () => {
+        const text = (await page.locator('[data-testid="sync-status"]').textContent())?.trim();
+        return text && text.includes('Pulled') ? text : null;
+      }, 'force pull should resolve the conflict');
+      await page.locator('[data-testid="sync-close"]').click();
+      await waitFor(() => readEntity('book-hobbit')?.fields.author === 'Frank Herbert', 'force pull did not replace local state with remote');
+      await waitFor(async () => (await authorInput.inputValue()) === 'Frank Herbert', 'table did not refresh after force pull');
+      return { serverUrl: server.url, firstStatus, pullStatus, conflictStatus, forcedStatus, serverRevision: 3 };
+    } finally {
+      try {
+        deviceB?.close();
+      } catch {}
+      try {
+        server.child.kill();
+      } catch {}
+    }
   });
 
   const failed = results.filter((r) => !r.ok);

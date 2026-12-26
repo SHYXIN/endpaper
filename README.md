@@ -2,11 +2,11 @@
 
 Endpaper is an open-source, local-first notebook. It mixes paragraphs and outlines on one page, turns tagged blocks into entities with typed fields, and shows the same entities as a table or a board. Each notebook is one SQLite file you own.
 
-Status: **v0.1 alpha** under AGPL-3.0. Sync, sharing, and packaging are not in this release.
+Status: **v0.2 alpha** under AGPL-3.0. Self-hosted encrypted sync is in. Sharing, a web app, mobile apps, and packaging are not in this release.
 
 ![Endpaper document view](docs/screenshots/document.png)
 
-## What works in v0.1
+## What works in v0.2
 
 - Local notebook in one SQLite file. No account and no network access are needed.
 - Paragraphs, headings, bullets, and tasks on one page. Blocks indent, fold, and save as you type.
@@ -18,6 +18,7 @@ Status: **v0.1 alpha** under AGPL-3.0. Sync, sharing, and packaging are not in t
 - Pages can be created, renamed, and deleted. Page changes are logged and undoable.
 - Local stdio MCP server with six tools. Agent writes use a named connection, are attributed in History, and wait for approval by default.
 - Export the whole notebook to Markdown and JSON. The SQLite file includes a `readme` table that describes each table.
+- Optional self-hosted sync over encrypted snapshots. The server stores ciphertext only. **Sync now** pushes, pulls, or reports a conflict.
 
 ![Table view](docs/screenshots/table.png)
 ![Board view](docs/screenshots/board.png)
@@ -111,6 +112,58 @@ Each connection has a policy in the **Connections** panel.
 
 Every write row records `actor_kind`, `actor_name`, the field, the old value, and the new value. An undo adds a new inverse row with `revert_of` set to the original row id.
 
+## Sync (v0.2 alpha)
+
+Endpaper syncs a notebook as one encrypted snapshot per revision. The server stores opaque ciphertext and metadata. It never receives the passphrase, the derived key, or the notebook plaintext.
+
+![Sync drawer reporting a conflict](docs/screenshots/sync-conflict.png)
+
+### Run the sync server
+
+```powershell
+node packages/sync-server/dist/cli.js --port 8787 --data .\sync-data\endpaper-sync.sqlite --token "change-me"
+```
+
+The server listens on `127.0.0.1` by default. For remote devices, set `--host 0.0.0.0` behind a TLS reverse proxy and use an `https://` server URL in the app. The bearer token is optional and protects every `/v1` endpoint.
+
+### Enable sync in the app
+
+1. Click **Sync** in the top bar.
+2. Enter the server URL, a notebook id, a passphrase of at least 8 characters, and the optional bearer token.
+3. Click **Enable sync**, then **Sync now**. On an empty server this pushes the local notebook as revision 1.
+
+### Join from a second device
+
+1. Open a separate local notebook, on another computer or through another `ENDPAPER_NOTEBOOK` file.
+2. Open **Sync** and enter the same server URL, notebook id, passphrase, and token.
+3. Click **Enable sync**, then **Sync now**. The fresh notebook reports a conflict because its seed differs from the remote snapshot.
+4. Click **Pull remote (replace local)** to replace the local state with the remote snapshot.
+
+### Sync rules
+
+- **Sync now** pushes when only the local snapshot changed, pulls when only the remote revision changed, and reports up to date when neither changed.
+- When both sides changed, **Sync now** reports a conflict and changes nothing. Choose **Pull remote (replace local)** or **Push local (overwrite remote)**.
+- Sync is snapshot based. There is no field-level merge and no automatic background sync in this version.
+- Each push sends `baseRevision`. The server returns HTTP 409 when the stored revision moved, which prevents a silent overwrite.
+- A pull or push replaces the whole notebook state. Pages, blocks, entities, tags, change log, connections, and pending approvals move together. Sync settings stay local.
+
+### Encryption and trust
+
+- Each device derives a 32-byte key locally with scrypt from the passphrase and the notebook id (`N=16384`, `r=8`, `p=1`).
+- The snapshot is canonical JSON, deflated, then encrypted with AES-256-GCM using a random 96-bit IV and the notebook id as additional authenticated data.
+- The server stores the envelope fields `v`, `alg`, `iv`, `tag`, `data`, plus `revision`, `deviceId`, and `updatedAt`.
+- The local SQLite file is not encrypted. The `sync_state` table in that file stores the server URL, notebook id, derived key, optional token, and base revisions. Protect the local file as you would protect its plaintext.
+- The passphrase itself is never stored or sent.
+
+### Server API
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /health` | Liveness check. No token required. |
+| `GET /v1/notebooks/:id` | Latest revision metadata, or revision 0 when empty. |
+| `GET /v1/notebooks/:id/latest` | Latest revision metadata plus encrypted envelope. |
+| `PUT /v1/notebooks/:id` | Store a new encrypted revision. Body: `baseRevision`, `deviceId`, `envelope`, optional `force`. Returns 409 on a stale `baseRevision`. |
+
 ## Data file
 
 Every notebook is one SQLite file in WAL mode. Open it with any SQLite tool. The `readme` table describes every table in plain text.
@@ -122,6 +175,7 @@ Every notebook is one SQLite file in WAL mode. Open it with any SQLite tool. The
 | `entities` | One row per tagged block. `id` equals the block id. `fields_json` stores field values. |
 | `op_log` | Append-only change log for people and agents. Columns include `actor_kind`, `actor_name`, `action`, `field`, `old_value`, `new_value`, `status`, `batch_id`, `revert_of`, and `reverted_by`. |
 | `connections` | Agent connection names and write policies (`approval` or `direct`). |
+| `sync_state` | Local-only sync settings: server URL, notebook id, optional token, derived key, base remote revision, and last local snapshot hash. Never included in sync snapshots. |
 | `readme` | One row per table with a short description. |
 
 Click **Export MD + JSON** to write both formats under `Exports/` next to the notebook file. Markdown keeps page headings, indentation, tasks, tags, and field values. JSON includes tags, pages, blocks, entities, the change log, and connections.
@@ -132,27 +186,30 @@ Click **Export MD + JSON** to write both formats under `Exports/` next to the no
 endpaper/
   packages/core/      TypeScript data layer on node:sqlite
   packages/mcp/       stdio MCP server and CLI
+  packages/sync-server/  Self-hosted encrypted snapshot server and CLI
   apps/desktop/       Electron main, preload, and React + TipTap renderer
   docs/screenshots/   Selected screenshots from the E2E run
 ```
 
 - `packages/core` owns the schema, validation, change log, undo, approvals, connections, and exports. All writes go through one `Notebook` instance API.
+- `packages/core/src/sync.ts` owns key derivation, snapshot encryption, local sync state, conflict detection, and push and pull calls.
 - `apps/desktop/src/main` opens one `Notebook`, registers IPC handlers, and creates the window. The preload script exposes a typed `window.endpaper` API through `contextBridge`.
 - `apps/desktop/src/renderer` is React. The editor is TipTap with one custom top-level `block` node. Depth values stay in the editor, and `savePage` turns the flat block list into `parent_id` and `position` rows.
 - `packages/mcp` wraps the same `Notebook` API in a stdio MCP server. It writes logs to stderr only, so stdout stays clean for the protocol.
+- `packages/sync-server` stores encrypted snapshot revisions in SQLite and enforces optimistic concurrency and the optional bearer token.
 
 ## Tests
 
 ```powershell
-pnpm test          # core and MCP unit/integration tests
-pnpm test:e2e      # builds the app, drives Electron and the real stdio MCP server
+pnpm test          # core, MCP, and sync unit/integration tests
+pnpm test:e2e      # builds everything, drives Electron, the stdio MCP server, and a real sync server
 pnpm verify        # runs both
-pnpm typecheck     # tsc for core, MCP, and desktop
+pnpm typecheck     # tsc for core, MCP, sync-server, and desktop
 ```
 
-On 2026-12-26, `pnpm test` passed 16 core tests and 6 MCP tests. `pnpm test:e2e` passed 10 checks with zero console errors. The E2E script covers these points:
+On 2026-12-26, `pnpm test` passed 29 tests: 16 core, 6 MCP, and 7 sync. `pnpm test:e2e` passed 11 checks with zero console errors. The E2E script covers these points:
 
-1. The app boots offline from one local SQLite file and the `readme` table lists all six tables.
+1. The app boots offline from one local SQLite file and the `readme` table lists all seven tables.
 2. **Enter** adds a block, **Tab** indents it, the saved row stores the new parent, and the fold arrow hides and restores the child.
 3. Typing `Dune #book` creates a `#book` entity with default fields. Editing `Status` in the chip dialog updates the table. Editing `Status` in the table updates the document chip.
 4. A task tag pill opens the `#task` table and board with the expected counts. The `#book` table filters, sorts with `aria-sort`, and restores all rows. The board groups by `Status` and filters cards.
@@ -161,12 +218,16 @@ On 2026-12-26, `pnpm test` passed 16 core tests and 6 MCP tests. `pnpm test:e2e`
 7. A connection added through the UI defaults to approval. The MCP server reads entities. A queued agent change waits in History, then applies after **Approve**.
 8. A direct connection applies an agent change at once. History shows the agent name, **Undo this** restores the old value, and an agent-created entity appears in the document.
 9. Export writes Markdown and JSON files under `Exports/` with the expected blocks and entities.
+10. The Sync panel pushes an encrypted snapshot to a real server. A second device pulls it, edits an entity, and pushes the edit. The app pulls that edit. A concurrent local edit reports a conflict that **Pull remote** resolves. The server payload contains no notebook plaintext.
 
 The E2E run writes screenshots to `apps/desktop/e2e-artifacts/` (ignored by git). The README uses copies in `docs/screenshots/`.
 
 ## Known limits and next steps
 
-- Sync, sharing, and a web app are not built. The first sync target is self-hosted sync with end-to-end encryption and the same History approval flow.
+- Sync runs only when you click **Sync now**. It has no background timer or file watcher yet.
+- Sync merges at snapshot level. Concurrent edits raise a conflict and require **Push local** or **Pull remote**; there is no field-level merge.
+- The sync server uses one optional shared bearer token. It has no user accounts, per-notebook ACLs, or built-in TLS. The server keeps every revision row and does not prune old snapshots yet.
+- Sharing, a web app, and mobile apps are not built.
 - Tags cannot be renamed or deleted yet. A new custom tag starts with no fields until you add them in **Tag settings**.
 - Custom tags with no fields have only a Name column in Table and a single All column in Board.
 - Pages cannot be reordered yet.

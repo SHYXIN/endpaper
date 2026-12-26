@@ -121,7 +121,7 @@ export function createEndpaperServer(notebook: Notebook, connectionName: string)
     );
   }
   const server = new Server(
-    { name: 'endpaper', version: '0.1.0-alpha.0' },
+    { name: 'endpaper', version: '0.2.0-alpha.0' },
     { capabilities: { tools: {} } },
   );
 

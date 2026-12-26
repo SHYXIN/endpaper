@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { BlockInput, ConnectionPolicy, EditorBlock, NotebookState, TagSchema } from '@endpaper/core';
+import type { BlockInput, ConnectionPolicy, EditorBlock, NotebookState, SyncConfigInput, SyncConfigView, SyncResult, TagSchema } from '@endpaper/core';
 import type { AppInfo, PagePayload } from '../preload/index';
 import { BoardView } from './components/BoardView';
 import { ConnectionsDrawer } from './components/ConnectionsDrawer';
@@ -7,6 +7,7 @@ import { FieldDialog } from './components/FieldDialog';
 import { HistoryDrawer } from './components/HistoryDrawer';
 import { TableView } from './components/TableView';
 import { TagSettingsDialog } from './components/TagSettingsDialog';
+import { SyncDrawer } from './components/SyncDrawer';
 import { BlockEditor } from './editor/BlockEditor';
 import { EditorContext, type EditorContextValue } from './editor/EditorContext';
 
@@ -31,6 +32,8 @@ export function App() {
   const [dialogEntityId, setDialogEntityId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [connectionsOpen, setConnectionsOpen] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [syncConfig, setSyncConfig] = useState<SyncConfigView | null>(null);
   const [tagSettingsTag, setTagSettingsTag] = useState<string | null>(null);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
   const [toast, setToast] = useState<string | null>(null);
@@ -60,10 +63,15 @@ export function App() {
     let cancelled = false;
     (async () => {
       try {
-        const [st, appInfo] = await Promise.all([window.endpaper.getState(), window.endpaper.getInfo()]);
+        const [st, appInfo, syncCfg] = await Promise.all([
+          window.endpaper.getState(),
+          window.endpaper.getInfo(),
+          window.endpaper.getSyncConfig(),
+        ]);
         if (cancelled) return;
         applyState(st);
         setInfo(appInfo);
+        setSyncConfig(syncCfg);
         const firstPage = st.pages[0];
         if (firstPage) {
           const payload = await window.endpaper.getPage(firstPage.id);
@@ -328,6 +336,50 @@ export function App() {
     }
   }, [applyState, showToast]);
 
+  const handleConfigureSync = useCallback(
+    async (input: SyncConfigInput) => {
+      const res = await window.endpaper.configureSync(input);
+      applyState(res.state);
+      setSyncConfig(res.config);
+    },
+    [applyState],
+  );
+
+  const handleDisableSync = useCallback(async () => {
+    const res = await window.endpaper.disableSync();
+    applyState(res.state);
+    setSyncConfig(res.config);
+  }, [applyState]);
+
+  const reloadAfterSync = useCallback(
+    async (nextState: NotebookState) => {
+      applyState(nextState);
+      const current = activePageIdRef.current;
+      const pageId = current && nextState.pages.some((page) => page.id === current) ? current : nextState.pages[0]?.id ?? null;
+      if (pageId) {
+        const payload = await window.endpaper.getPage(pageId);
+        activePageIdRef.current = pageId;
+        setActivePageId(pageId);
+        setPageData(payload);
+        setEditorReload((n) => n + 1);
+      }
+    },
+    [applyState],
+  );
+
+  const handleSyncNow = useCallback(
+    async (force?: 'push' | 'pull'): Promise<SyncResult> => {
+      if (pendingSaveRef.current || saveTimerRef.current) {
+        await new Promise((resolve) => setTimeout(resolve, 450));
+      }
+      const res = await window.endpaper.syncNow(force ? { force } : {});
+      setSyncConfig(res.config);
+      await reloadAfterSync(res.state);
+      return res.result;
+    },
+    [reloadAfterSync],
+  );
+
   const activeSchema: TagSchema | null = useMemo(() => {
     if (!state) return null;
     return state.tags.find((tag) => tag.name === dataTag) ?? state.tags[0] ?? null;
@@ -574,6 +626,10 @@ export function App() {
             <span className={`save-status ${saveStatus}`} data-testid="save-status" data-state={saveStatus}>
               {saveStatus === 'saved' ? 'Saved' : saveStatus === 'saving' ? 'Saving…' : 'Save failed'}
             </span>
+            <button type="button" className="top-btn" data-testid="sync-button" onClick={() => setSyncOpen(true)}>
+              Sync
+              {syncConfig?.configured ? <span className="sync-on-dot" aria-label="Sync enabled" /> : null}
+            </button>
             <button type="button" className="top-btn" data-testid="export-button" onClick={() => void handleExport()}>
               Export MD + JSON
             </button>
@@ -666,6 +722,16 @@ export function App() {
           onCreate={handleCreateConnection}
           onSetPolicy={handleSetConnectionPolicy}
           onDelete={handleDeleteConnection}
+        />
+      ) : null}
+
+      {syncOpen ? (
+        <SyncDrawer
+          config={syncConfig}
+          onClose={() => setSyncOpen(false)}
+          onConfigure={handleConfigureSync}
+          onDisable={handleDisableSync}
+          onSync={handleSyncNow}
         />
       ) : null}
 

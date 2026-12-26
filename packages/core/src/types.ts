@@ -118,3 +118,68 @@ export interface ExportResult {
   markdownPath: string;
   jsonPath: string;
 }
+
+export interface SyncSnapshotBlock {
+  id: string;
+  parentId: string | null;
+  position: number;
+  kind: string;
+  text: string;
+  tag: string | null;
+}
+
+export interface SyncSnapshotOp {
+  id: number;
+  ts: string;
+  actorKind: string;
+  actorName: string;
+  action: string;
+  targetTable: string;
+  targetId: string;
+  field: string | null;
+  oldValue: unknown;
+  newValue: unknown;
+  status: string;
+  batchId: string | null;
+  revertOf: number | null;
+  revertedBy: number | null;
+}
+
+export interface SyncSnapshotData {
+  format: 'endpaper-sync-snapshot';
+  version: 1;
+  notebookId: string;
+  tags: TagSchema[];
+  pages: Array<{ id: string; title: string; position: number }>;
+  blocks: SyncSnapshotBlock[];
+  entities: Array<{ id: string; tag: string; fields: Record<string, unknown> }>;
+  opLog: SyncSnapshotOp[];
+  connections: ConnectionRecord[];
+}
+
+export interface SyncConfigInput {
+  serverUrl: string;
+  notebookId: string;
+  passphrase: string;
+  token?: string;
+}
+
+export interface SyncConfigView {
+  configured: boolean;
+  serverUrl?: string;
+  notebookId?: string;
+  deviceId?: string;
+  hasToken?: boolean;
+  baseRemoteRevision?: number;
+  lastSyncedAt?: string | null;
+}
+
+export type SyncAction = 'pushed' | 'pulled' | 'up_to_date' | 'conflict';
+
+export interface SyncResult {
+  action: SyncAction;
+  remoteRevision: number;
+  localRevision: number;
+  message: string;
+  conflict?: { localRevision: number; remoteRevision: number };
+}

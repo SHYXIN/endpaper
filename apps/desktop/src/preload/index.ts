@@ -6,6 +6,9 @@ import type {
   NotebookState,
   OpRecord,
   PageInfo,
+  SyncConfigInput,
+  SyncConfigView,
+  SyncResult,
   WriteResult,
 } from '@endpaper/core';
 
@@ -47,6 +50,12 @@ const api = {
     ipcRenderer.invoke('endpaper:deleteConnection', name),
   updateTagSchema: (tagName: string, fields: unknown): Promise<{ state: NotebookState }> =>
     ipcRenderer.invoke('endpaper:updateTagSchema', tagName, fields),
+  getSyncConfig: (): Promise<SyncConfigView> => ipcRenderer.invoke('endpaper:getSyncConfig'),
+  configureSync: (input: SyncConfigInput): Promise<{ config: SyncConfigView; state: NotebookState }> =>
+    ipcRenderer.invoke('endpaper:configureSync', input),
+  disableSync: (): Promise<{ config: SyncConfigView; state: NotebookState }> => ipcRenderer.invoke('endpaper:disableSync'),
+  syncNow: (options?: { force?: 'push' | 'pull' }): Promise<{ result: SyncResult; config: SyncConfigView; state: NotebookState }> =>
+    ipcRenderer.invoke('endpaper:syncNow', options),
   exportNotebook: (): Promise<{ state: NotebookState; files: ExportResult }> =>
     ipcRenderer.invoke('endpaper:exportNotebook'),
   getRevision: (): Promise<number> => ipcRenderer.invoke('endpaper:getRevision'),

@@ -1,19 +1,20 @@
 {
   "name": "endpaper",
-  "version": "0.1.0-alpha.0",
+  "version": "0.2.0-alpha.0",
   "private": true,
   "license": "AGPL-3.0-only",
   "type": "module",
   "packageManager": "pnpm@11.21.0",
   "scripts": {
-    "build": "pnpm --filter @endpaper/core build && pnpm --filter @endpaper/mcp build && pnpm --filter @endpaper/desktop build",
+    "build": "pnpm --filter @endpaper/core build && pnpm --filter @endpaper/mcp build && pnpm --filter @endpaper/sync-server build && pnpm --filter @endpaper/desktop build",
     "start": "pnpm --filter @endpaper/desktop start",
     "smoke": "pnpm --filter @endpaper/desktop smoke",
-    "typecheck": "pnpm --filter @endpaper/core typecheck && pnpm --filter @endpaper/mcp typecheck && pnpm --filter @endpaper/desktop exec tsc --noEmit",
+    "typecheck": "pnpm --filter @endpaper/core typecheck && pnpm --filter @endpaper/mcp typecheck && pnpm --filter @endpaper/sync-server typecheck && pnpm --filter @endpaper/desktop exec tsc --noEmit",
     "test:core": "vitest run packages/core/test",
     "test:mcp": "pnpm --filter @endpaper/core build && pnpm --filter @endpaper/mcp build && vitest run packages/mcp/test",
-    "test": "pnpm --filter @endpaper/core build && pnpm --filter @endpaper/mcp build && vitest run packages/core/test packages/mcp/test",
-    "test:e2e": "pnpm --filter @endpaper/core build && pnpm --filter @endpaper/mcp build && pnpm --filter @endpaper/desktop test:e2e",
+    "test": "pnpm --filter @endpaper/core build && pnpm --filter @endpaper/mcp build && pnpm --filter @endpaper/sync-server build && vitest run packages/core/test packages/mcp/test packages/sync-server/test",
+    "test:sync": "pnpm --filter @endpaper/core build && pnpm --filter @endpaper/sync-server build && vitest run packages/sync-server/test",
+    "test:e2e": "pnpm --filter @endpaper/core build && pnpm --filter @endpaper/mcp build && pnpm --filter @endpaper/sync-server build && pnpm --filter @endpaper/desktop test:e2e",
     "verify": "pnpm test && pnpm test:e2e"
   },
   "devDependencies": {

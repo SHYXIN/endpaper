@@ -11,5 +11,6 @@ export {
   sameJson,
 } from './schema.js';
 export { openDatabase, migrate, README_ROWS } from './db.js';
+export { deriveSyncKey, snapshotHash, encryptSnapshot, decryptSnapshot } from './sync.js';
 export { exportMarkdown, exportJson } from './export.js';
 export type * from './types.js';

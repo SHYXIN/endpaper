@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { app, BrowserWindow, ipcMain, Menu, shell } from 'electron';
-import { Notebook, type BlockInput, type ConnectionPolicy } from '@endpaper/core';
+import { Notebook, type BlockInput, type ConnectionPolicy, type SyncConfigInput } from '@endpaper/core';
 
 let notebook: Notebook | null = null;
 let mainWindow: BrowserWindow | null = null;
@@ -70,6 +70,19 @@ function registerIpc(): void {
   ipcMain.handle('endpaper:updateTagSchema', (_event, tagName: string, fields: unknown) => {
     nb().updateTagSchema(tagName, fields);
     return { state: nb().getState() };
+  });
+  ipcMain.handle('endpaper:getSyncConfig', () => nb().getSyncConfig());
+  ipcMain.handle('endpaper:configureSync', (_event, input: SyncConfigInput) => {
+    const config = nb().configureSync(input);
+    return { config, state: nb().getState() };
+  });
+  ipcMain.handle('endpaper:disableSync', () => {
+    const config = nb().disableSync();
+    return { config, state: nb().getState() };
+  });
+  ipcMain.handle('endpaper:syncNow', async (_event, options?: { force?: 'push' | 'pull' }) => {
+    const result = await nb().syncNow(options);
+    return { result, config: nb().getSyncConfig(), state: nb().getState() };
   });
   ipcMain.handle('endpaper:exportNotebook', () => {
     const files = nb().exportToFiles();

@@ -1,0 +1,21 @@
+{
+  "name": "@endpaper/sync-server",
+  "version": "0.2.0-alpha.0",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "endpaper-sync": "./dist/cli.js"
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@endpaper/core": "workspace:*",
+    "@types/node": "^26.6.12",
+    "typescript": "^5.9.3"
+  }
+}

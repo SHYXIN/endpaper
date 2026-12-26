@@ -7,6 +7,7 @@ export const README_ROWS: Array<[string, string]> = [
   ['entities', 'One row per tagged block. id equals the owning block id. fields_json stores the typed field values.'],
   ['op_log', 'Append-only change log for humans and agents. status = applied | pending | rejected | reverted. Undo writes a new op that points back through revert_of.'],
   ['connections', 'Agent connections allowed to use the MCP server. policy = approval (writes wait for review) or direct (writes apply immediately).'],
+  ['sync_state', 'Local-only sync settings: server URL, notebook id, token, derived key, base remote revision, and last snapshot hash. Never included in sync snapshots.'],
 ];
 
 export function openDatabase(filePath: string): DatabaseSync {
@@ -74,6 +75,11 @@ export function migrate(db: DatabaseSync): void {
       name TEXT PRIMARY KEY,
       policy TEXT NOT NULL DEFAULT 'approval',
       created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sync_state (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
     );
   `);
 

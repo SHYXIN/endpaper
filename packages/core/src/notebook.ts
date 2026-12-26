@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { openDatabase } from './db.js';
 import { exportJson, exportMarkdown, type ExportSnapshot } from './export.js';
+import { configureSync, disableSync, getSyncConfigView, syncNow } from './sync.js';
 import {
   BLOCK_KINDS,
   DEFAULT_TAGS,
@@ -29,6 +30,11 @@ import type {
   OpRecord,
   OpStatus,
   PageInfo,
+  SyncConfigInput,
+  SyncConfigView,
+  SyncResult,
+  SyncSnapshotBlock,
+  SyncSnapshotData,
   TagSchema,
   WriteResult,
 } from './types.js';
@@ -1361,6 +1367,180 @@ export class Notebook {
   /* ------------------------------------------------------------------ */
   /* state + export                                                      */
   /* ------------------------------------------------------------------ */
+
+  getSyncStateValues(): Record<string, string> {
+    const rows = this.db.prepare('SELECT key, value FROM sync_state').all() as unknown as Array<{ key: string; value: string }>;
+    return Object.fromEntries(rows.map((row) => [row.key, row.value]));
+  }
+
+  setSyncStateValues(values: Record<string, string | null>): void {
+    this.tx(() => {
+      const upsert = this.db.prepare('INSERT INTO sync_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+      const remove = this.db.prepare('DELETE FROM sync_state WHERE key = ?');
+      for (const [key, value] of Object.entries(values)) {
+        if (value === null) remove.run(key);
+        else upsert.run(key, value);
+      }
+    });
+  }
+
+  exportSyncSnapshot(notebookId: string): SyncSnapshotData {
+    const tags = this.listTags();
+    const pages = this.listPages().map((page) => ({ id: page.id, title: page.title, position: page.position }));
+    const blockRows = this.db
+      .prepare("SELECT id, parent_id, position, kind, text, tag FROM blocks WHERE kind <> 'page' ORDER BY id")
+      .all() as unknown as BlockRow[];
+    const blocks = blockRows.map((row) => ({
+      id: row.id,
+      parentId: row.parent_id,
+      position: row.position,
+      kind: row.kind,
+      text: row.text,
+      tag: row.tag,
+    }));
+    const entityRows = this.db.prepare('SELECT id, tag, fields_json FROM entities ORDER BY id').all() as unknown as EntityRow[];
+    const entities = entityRows.map((row) => ({
+      id: row.id,
+      tag: row.tag,
+      fields: parseJson<Record<string, unknown>>(row.fields_json) ?? {},
+    }));
+    const opRows = this.db.prepare('SELECT * FROM op_log ORDER BY id').all() as unknown as OpRow[];
+    const opLog = opRows.map((row) => ({
+      id: row.id,
+      ts: row.ts,
+      actorKind: row.actor_kind,
+      actorName: row.actor_name,
+      action: row.action,
+      targetTable: row.target_table,
+      targetId: row.target_id,
+      field: row.field,
+      oldValue: parseJson<unknown>(row.old_value),
+      newValue: parseJson<unknown>(row.new_value),
+      status: row.status,
+      batchId: row.batch_id,
+      revertOf: row.revert_of,
+      revertedBy: row.reverted_by,
+    }));
+    const connections = this.listConnections()
+      .map((connection) => ({ ...connection }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    return {
+      format: 'endpaper-sync-snapshot',
+      version: 1,
+      notebookId,
+      tags: tags.map((tag) => ({ name: tag.name, icon: tag.icon, color: tag.color, fields: tag.fields })),
+      pages,
+      blocks,
+      entities,
+      opLog,
+      connections,
+    };
+  }
+
+  importSyncSnapshot(raw: unknown, expectedNotebookId: string): { revision: number } {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid sync snapshot.');
+    const snapshot = raw as Partial<SyncSnapshotData>;
+    if (snapshot.format !== 'endpaper-sync-snapshot' || snapshot.version !== 1) throw new Error('Unsupported sync snapshot format.');
+    if (snapshot.notebookId !== expectedNotebookId) throw new Error('Sync snapshot belongs to a different notebook id.');
+    const { tags, pages, blocks, entities, opLog, connections } = snapshot;
+    if (
+      !Array.isArray(tags) ||
+      !Array.isArray(pages) ||
+      !Array.isArray(blocks) ||
+      !Array.isArray(entities) ||
+      !Array.isArray(opLog) ||
+      !Array.isArray(connections)
+    ) {
+      throw new Error('Sync snapshot is incomplete.');
+    }
+    return this.tx(() => {
+      this.db.exec('DELETE FROM entities; DELETE FROM blocks; DELETE FROM op_log; DELETE FROM connections; DELETE FROM tags;');
+      const insertTag = this.db.prepare('INSERT INTO tags (name, icon, color, schema_json) VALUES (?, ?, ?, ?)');
+      for (const tag of tags as TagSchema[]) {
+        if (!tag || typeof tag.name !== 'string' || !Array.isArray(tag.fields)) throw new Error('Invalid tag in sync snapshot.');
+        insertTag.run(tag.name, String(tag.icon ?? ''), String(tag.color ?? ''), JSON.stringify(tag.fields));
+      }
+      const insertBlock = this.db.prepare('INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)');
+      const pageIds = new Set<string>();
+      for (const page of pages as Array<{ id: string; title: string; position: number }>) {
+        if (!page || typeof page.id !== 'string') throw new Error('Invalid page in sync snapshot.');
+        pageIds.add(page.id);
+        insertBlock.run(page.id, null, Math.floor(Number(page.position) || 0), 'page', String(page.title ?? ''), null);
+      }
+      const blockList = blocks as SyncSnapshotBlock[];
+      const blockById = new Map(blockList.map((block) => [block.id, block]));
+      const depthCache = new Map<string, number>();
+      const depthOf = (block: SyncSnapshotBlock, seen: Set<string> = new Set()): number => {
+        const cached = depthCache.get(block.id);
+        if (cached !== undefined) return cached;
+        if (seen.has(block.id)) throw new Error('Sync snapshot contains a block cycle.');
+        seen.add(block.id);
+        let depth = 0;
+        if (block.parentId !== null && block.parentId !== undefined) {
+          if (pageIds.has(block.parentId)) depth = 0;
+          else {
+            const parent = blockById.get(block.parentId);
+            if (!parent) throw new Error('Sync snapshot has a block with a missing parent.');
+            depth = depthOf(parent, seen) + 1;
+          }
+        }
+        depthCache.set(block.id, depth);
+        return depth;
+      };
+      const sortedBlocks = [...blockList].sort((a, b) => depthOf(a) - depthOf(b) || a.id.localeCompare(b.id));
+      for (const block of sortedBlocks) {
+        if (!block || typeof block.id !== 'string' || typeof block.kind !== 'string') throw new Error('Invalid block in sync snapshot.');
+        insertBlock.run(block.id, block.parentId ?? null, Math.floor(Number(block.position) || 0), block.kind, String(block.text ?? ''), block.tag ?? null);
+      }
+      const insertEntity = this.db.prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)');
+      for (const entity of entities as Array<{ id: string; tag: string; fields: Record<string, unknown> }>) {
+        if (!entity || typeof entity.id !== 'string' || typeof entity.tag !== 'string') throw new Error('Invalid entity in sync snapshot.');
+        insertEntity.run(entity.id, entity.tag, JSON.stringify(entity.fields ?? {}));
+      }
+      const insertOp = this.db.prepare(
+        'INSERT INTO op_log (id, ts, actor_kind, actor_name, action, target_table, target_id, field, old_value, new_value, status, batch_id, revert_of, reverted_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      );
+      for (const op of opLog as Array<Record<string, any>>) {
+        insertOp.run(
+          Number(op.id),
+          String(op.ts),
+          String(op.actorKind),
+          String(op.actorName),
+          String(op.action),
+          String(op.targetTable),
+          String(op.targetId),
+          op.field ?? null,
+          rowJson(op.oldValue),
+          rowJson(op.newValue),
+          String(op.status),
+          op.batchId ?? null,
+          op.revertOf === null || op.revertOf === undefined ? null : Number(op.revertOf),
+          op.revertedBy === null || op.revertedBy === undefined ? null : Number(op.revertedBy),
+        );
+      }
+      const insertConnection = this.db.prepare('INSERT INTO connections (name, policy, created_at) VALUES (?, ?, ?)');
+      for (const connection of connections as ConnectionRecord[]) {
+        insertConnection.run(String(connection.name), String(connection.policy), String(connection.createdAt));
+      }
+      return { revision: this.getRevision() };
+    });
+  }
+
+  getSyncConfig(): SyncConfigView {
+    return getSyncConfigView(this);
+  }
+
+  configureSync(input: SyncConfigInput): SyncConfigView {
+    return configureSync(this, input);
+  }
+
+  disableSync(): SyncConfigView {
+    return disableSync(this);
+  }
+
+  syncNow(options: { force?: 'push' | 'pull' } = {}): Promise<SyncResult> {
+    return syncNow(this, options);
+  }
 
   getState(): NotebookState {
     return {
