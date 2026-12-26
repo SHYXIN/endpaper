@@ -26,6 +26,7 @@ Run `pnpm typecheck` and the relevant tests after each change. Run `pnpm test:e2
 - Every user and agent write appends to `op_log`. Agent writes use `actor_kind = 'agent'` and the connection name as `actor_name`. Pending writes change no entity rows until `approveOp`. Undo appends a new inverse op and marks the original `reverted`.
 - `entities.id` equals the owning block id. The block tree uses `parent_id` and `position`. The editor sends a flat depth list to `savePage`, and `savePage` computes parents.
 - Tag names are normalized to lowercase without `#`. Unknown tags are created with an empty field list.
+- Sidebar tag buttons and document tag pills open the table for that tag. `TableView` and `BoardView` accept any tag schema. `BoardView` groups by the first choice field in the schema.
 - `README_ROWS` in `packages/core/src/db.ts`, the `readme` table, and the README table list must agree.
 - MCP tool names and the six-tool list are a contract. Update `packages/mcp/src/server.ts`, `README.md`, and tests together.
 - MCP uses stdio only. Write logs to stderr, never stdout.

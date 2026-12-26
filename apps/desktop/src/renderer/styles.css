@@ -97,6 +97,7 @@ button:focus-visible, [tabindex]:focus-visible, select:focus-visible, input:focu
 }
 button.side-tag { cursor: pointer; }
 button.side-tag:hover { background: var(--bg-hover); }
+.side-tag.is-current { background: #ece9e3; color: var(--ink); font-weight: 600; }
 .side-tag-static { color: var(--ink-2); }
 .mini-tag {
   display: inline-flex; align-items: center; height: 22px; padding: 0 7px;

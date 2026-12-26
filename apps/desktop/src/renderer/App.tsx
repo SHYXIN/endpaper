@@ -22,6 +22,7 @@ export function App() {
   const [activePageId, setActivePageId] = useState<string | null>(null);
   const [pageData, setPageData] = useState<PagePayload | null>(null);
   const [view, setView] = useState<View>('doc');
+  const [dataTag, setDataTag] = useState('book');
   const [editorReload, setEditorReload] = useState(0);
   const [dialogEntityId, setDialogEntityId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -277,8 +278,14 @@ export function App() {
     }
   }, [applyState, showToast]);
 
-  const bookSchema: TagSchema | null = useMemo(() => state?.tags.find((tag) => tag.name === 'book') ?? null, [state]);
-  const bookEntities = useMemo(() => state?.entities.filter((entity) => entity.tag === 'book') ?? [], [state]);
+  const activeSchema: TagSchema | null = useMemo(() => {
+    if (!state) return null;
+    return state.tags.find((tag) => tag.name === dataTag) ?? state.tags[0] ?? null;
+  }, [state, dataTag]);
+  const activeEntities = useMemo(
+    () => (activeSchema && state ? state.entities.filter((entity) => entity.tag === activeSchema.name) : []),
+    [state, activeSchema],
+  );
   const entityMap = useMemo(() => new Map((state?.entities ?? []).map((entity) => [entity.id, entity])), [state]);
   const dialogEntity = dialogEntityId ? state?.entities.find((entity) => entity.id === dialogEntityId) ?? null : null;
   const dialogSchema = dialogEntity ? state?.tags.find((tag) => tag.name === dialogEntity.tag) ?? null : null;
@@ -289,7 +296,10 @@ export function App() {
       entities: entityMap,
       tags: state?.tags ?? [],
       onEditEntity: (entityId) => setDialogEntityId(entityId),
-      onOpenTag: (tag) => setView(tag === 'book' ? 'table' : 'doc'),
+      onOpenTag: (tag) => {
+        setDataTag(tag);
+        setView('table');
+      },
       onToggleTask: (entityId) => {
         const entity = entityMap.get(entityId);
         if (!entity) return;
@@ -372,19 +382,21 @@ export function App() {
 
         <div className="side-section">Tags</div>
         <div className="tag-list">
-          {state.tags.map((tag) =>
-            tag.name === 'book' ? (
-              <button key={tag.name} type="button" className="side-tag" data-testid={`side-tag-${tag.name}`} onClick={() => setView('table')}>
-                <span className={`mini-tag tag-${tag.name}`}>#{tag.name}</span>
-                <span className="side-count">{tagCounts.get(tag.name) ?? 0}</span>
-              </button>
-            ) : (
-              <span key={tag.name} className="side-tag side-tag-static">
-                <span className={`mini-tag tag-${tag.name}`}>#{tag.name}</span>
-                <span className="side-count">{tagCounts.get(tag.name) ?? 0}</span>
-              </span>
-            ),
-          )}
+          {state.tags.map((tag) => (
+            <button
+              key={tag.name}
+              type="button"
+              className={`side-tag${view !== 'doc' && activeSchema?.name === tag.name ? ' is-current' : ''}`}
+              data-testid={`side-tag-${tag.name}`}
+              onClick={() => {
+                setDataTag(tag.name);
+                setView('table');
+              }}
+            >
+              <span className={`mini-tag tag-${tag.name}`}>#{tag.name}</span>
+              <span className="side-count">{tagCounts.get(tag.name) ?? 0}</span>
+            </button>
+          ))}
         </div>
 
         <div className="side-spacer" />
@@ -460,11 +472,12 @@ export function App() {
             </div>
           ) : null}
 
-          {view === 'table' && bookSchema ? (
+          {view === 'table' && activeSchema ? (
             <div className="data-wrap">
               <TableView
-                entities={bookEntities}
-                schema={bookSchema}
+                key={activeSchema.name}
+                entities={activeEntities}
+                schema={activeSchema}
                 onPatchField={async (entityId, field, value) => {
                   await patchEntity(entityId, { [field]: value });
                 }}
@@ -473,9 +486,9 @@ export function App() {
             </div>
           ) : null}
 
-          {view === 'board' && bookSchema ? (
+          {view === 'board' && activeSchema ? (
             <div className="data-wrap">
-              <BoardView entities={bookEntities} schema={bookSchema} />
+              <BoardView key={activeSchema.name} entities={activeEntities} schema={activeSchema} />
             </div>
           ) : null}
         </div>

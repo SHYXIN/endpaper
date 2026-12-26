@@ -12,7 +12,7 @@ Status: **v0.1 alpha** under AGPL-3.0. Sync, sharing, and packaging are not in t
 - Paragraphs, headings, bullets, and tasks on one page. Blocks indent, fold, and save as you type.
 - Typing `#tag` at the end of a block turns that block into an entity. The seeded tags `#book`, `#task`, and `#project` carry typed fields.
 - Edit a field from the chip dialog in the document or from the table. Both views read and write the same row.
-- Table view sorts by any column and filters by text. Board view groups `#book` entities by `Status` and filters by text.
+- Every tag in the sidebar opens a table and a board. Table view sorts by any column and filters by text. Board view groups entities by the tag's first choice field, such as `Status`, and filters by text.
 - Append-only change log with per-change undo. History lists changes from you and from agents.
 - Local stdio MCP server with six tools. Agent writes use a named connection, are attributed in History, and wait for approval by default.
 - Export the whole notebook to Markdown and JSON. The SQLite file includes a `readme` table that describes each table.
@@ -51,7 +51,8 @@ The app opens a seeded notebook on first run. Use **New page** in the sidebar to
 - Type `#book`, `#task`, or `#project` at the end of a block, then press **Space**, **Tab**, **Enter**, or click outside the block. The tag moves into a pill and the block gets the tag fields. Any other `#tag` creates a tag with no fields yet.
 - Start a block with `# ` and text to make a heading. Start a block with `- ` and text to make a bullet.
 - Click a field chip under a tagged block to open the field editor. Click a task checkbox to toggle `Status` between `To do` and `Done`.
-- In **Table** view, edit text fields and select fields cells directly. Click a column header to sort. Use the filter box to narrow rows. The table updates the same entity that the document chip shows.
+- Click a tag pill in the document or a tag in the sidebar to open that tag's table. Switch between **Table** and **Board** for the same tag.
+- In **Table** view, edit text fields and choice fields directly in cells. Click a column header to sort. Use the filter box to narrow rows. The table updates the same entity that the document chip shows.
 - In **Board** view, use the filter box to narrow cards.
 
 ## Connect an agent with MCP
@@ -149,7 +150,7 @@ On 2026-12-26, `pnpm test` passed 12 core tests and 6 MCP tests. `pnpm test:e2e`
 1. The app boots offline from one local SQLite file and the `readme` table lists all six tables.
 2. **Enter** adds a block, **Tab** indents it, the saved row stores the new parent, and the fold arrow hides and restores the child.
 3. Typing `Dune #book` creates a `#book` entity with default fields. Editing `Status` in the chip dialog updates the table. Editing `Status` in the table updates the document chip.
-4. The table filters, sorts with `aria-sort`, and restores all rows. The board groups by `Status` and filters cards.
+4. A task tag pill opens the `#task` table and board with the expected counts. The `#book` table filters, sorts with `aria-sort`, and restores all rows. The board groups by `Status` and filters cards.
 5. A connection added through the UI defaults to approval. The MCP server reads entities. A queued agent change waits in History, then applies after **Approve**.
 6. A direct connection applies an agent change at once. History shows the agent name, **Undo this** restores the old value, and an agent-created entity appears in the document.
 7. Export writes Markdown and JSON files under `Exports/` with the expected blocks and entities.
@@ -160,7 +161,7 @@ The E2E run writes screenshots to `apps/desktop/e2e-artifacts/` (ignored by git)
 
 - Sync, sharing, and a web app are not built. The first sync target is self-hosted sync with end-to-end encryption and the same History approval flow.
 - Custom tags start with no fields. The UI cannot edit tag schemas yet.
-- The UI wires Table and Board views to `#book` only. `#task` and `#project` entities appear in the document and in sidebar counts.
+- Custom tags with no fields have only a Name column in Table and a single All column in Board.
 - Page titles are fixed after creation. There is no page rename, delete, or reorder UI.
 - Undoing a delete restores that block alone. Deleting a parent logs one undo entry per descendant. Undoing a block creation that later gained children removes the children too, with no separate undo entry for each child.
 - Changing a block's tag resets its fields to the new tag defaults.

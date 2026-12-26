@@ -205,9 +205,31 @@ try {
     return { statusAfterTableEdit: readEntity('book-hobbit')?.fields.status };
   });
 
-  await step('criterion 4: table sorts and filters; board groups by Status and filters', async () => {
-    await page.locator('[data-testid="view-table"]').click();
+  await step('criterion 4: every tag opens table and board views; sort and filter work', async () => {
+    // Tag pill in the document opens the table for that tag, not just #book.
+    await page.locator('[data-testid="view-doc"]').click();
+    await page.waitForSelector('[data-testid="document-view"]');
+    await page.locator('[data-testid="tag-task-vet"]').click();
     await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#task', 'tag pill should open the #task table');
+    await waitFor(async () => (await page.locator('#bookTable tbody tr').count()) === 3, '#task table should have 3 rows');
+    const taskHeaders = await page.locator('#bookTable thead th').evaluateAll((ths) => ths.map((th) => th.textContent.trim()));
+    expect(taskHeaders.some((text) => text.includes('Due')), `#task table headers=${taskHeaders.join(',')}`);
+    await page.locator('[data-testid="view-board"]').click();
+    await page.waitForSelector('[data-testid="board-view"]');
+    await waitFor(async () => (await page.locator('[data-testid="board-count-To do"]').textContent())?.trim() === '2', 'task board To do count should be 2');
+    expect((await page.locator('[data-testid="board-count-Doing"]').textContent())?.trim() === '0', 'task board Doing count should be 0');
+    expect((await page.locator('[data-testid="board-count-Done"]').textContent())?.trim() === '1', 'task board Done count should be 1');
+    const taskBoardFilter = page.locator('[data-testid="board-filter"]');
+    await taskBoardFilter.fill('vet');
+    await waitFor(async () => (await page.locator('.board-card').count()) === 1, 'task board filter "vet" should show 1 card');
+    await taskBoardFilter.fill('');
+    await waitFor(async () => (await page.locator('.board-card').count()) === 3, 'clearing task board filter should show 3 cards');
+
+    // Sidebar tag opens the #book table for the rest of this check.
+    await page.locator('[data-testid="side-tag-book"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#book', 'sidebar #book should open the #book table');
     const filter = page.locator('[data-testid="table-filter"]');
     await filter.fill('ursula');
     await waitFor(async () => (await page.locator('#bookTable tbody tr').count()) === 2, 'filter "ursula" did not narrow to 2 rows');
@@ -239,7 +261,13 @@ try {
     await boardFilter.fill('');
     await waitFor(async () => (await page.locator('.board-card').count()) === 5, 'clearing board filter should show 5 cards');
     await shot('05-board.png');
-    return { filteredIds, ascendingFirst: 'Finished', descendingFirst: 'Up next', board: { upNext: 2, reading: 0, finished: 3 } };
+    return {
+      filteredIds,
+      ascendingFirst: 'Finished',
+      descendingFirst: 'Up next',
+      bookBoard: { upNext: 2, reading: 0, finished: 3 },
+      taskBoard: { toDo: 2, doing: 0, done: 1 },
+    };
   });
 
   let pendingOpId = null;
