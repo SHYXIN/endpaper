@@ -10,6 +10,7 @@ import {
 import { validateFormulaSyntax } from '@endpaper/core/computed';
 import { useI18n } from '../i18n';
 import { isNumericFieldType } from '../computedDisplay';
+import { localizeFieldError } from '../fieldErrors';
 import {
   TAG_COLOR_LABELS,
   TAG_ICON_LABELS,
@@ -37,6 +38,7 @@ const FIELD_TYPES: FieldDef['type'][] = [
   'choice',
   'rating',
   'checkbox',
+  'date',
   'relation',
   'formula',
   'rollup',
@@ -66,10 +68,6 @@ function uniqueKey(base: string, taken: Set<string>): string {
     n += 1;
   }
   return key;
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 interface Props {
@@ -217,13 +215,14 @@ export function TagSettingsDialog({ schema, tags, onClose, onSave, onRename, onU
           row.defaultValue !== undefined ? { ...def, default: row.defaultValue } : def;
         if (row.type === 'number' || row.type === 'rating') return withDefault({ key, label, type: row.type });
         if (row.type === 'checkbox') return withDefault({ key, label, type: 'checkbox' });
+        if (row.type === 'date') return withDefault({ key, label, type: 'date' });
         return withDefault({ key, label, type: 'text' });
       });
       await onSave(fields);
       dialogRef.current?.close();
       onClose();
     } catch (err) {
-      setError(errorText(err));
+      setError(localizeFieldError(t, err));
     } finally {
       setSaving(false);
     }
@@ -237,7 +236,7 @@ export function TagSettingsDialog({ schema, tags, onClose, onSave, onRename, onU
       const tag = await onRename(nameDraft);
       setNameDraft(tag.name);
     } catch (err) {
-      setError(errorText(err));
+      setError(localizeFieldError(t, err));
     } finally {
       setRenaming(false);
     }
@@ -257,7 +256,7 @@ export function TagSettingsDialog({ schema, tags, onClose, onSave, onRename, onU
     } catch (err) {
       setIconDraft(previous.icon);
       setColorDraft(previous.color);
-      setError(errorText(err));
+      setError(localizeFieldError(t, err));
     } finally {
       setSavingMeta(false);
     }
@@ -278,7 +277,7 @@ export function TagSettingsDialog({ schema, tags, onClose, onSave, onRename, onU
     try {
       await onDelete();
     } catch (err) {
-      setError(errorText(err));
+      setError(localizeFieldError(t, err));
       setDeleting(false);
     }
   }

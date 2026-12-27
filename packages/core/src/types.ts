@@ -4,6 +4,7 @@ export type FieldType =
   | 'choice'
   | 'rating'
   | 'checkbox'
+  | 'date'
   | 'relation'
   | 'formula'
   | 'rollup';

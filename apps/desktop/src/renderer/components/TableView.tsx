@@ -344,6 +344,28 @@ export function TableView({
                       </td>
                     );
                   }
+                  if (def.type === 'date') {
+                    return (
+                      <td key={def.key} data-field={def.key}>
+                        <input
+                          key={`${entity.id}-${def.key}-${formatValue(value)}`}
+                          type="date"
+                          className="cell-input cell-input-date"
+                          data-field={def.key}
+                          data-testid={`table-${entity.id}-${def.key}`}
+                          aria-label={t('{label} for {name}', { label: def.label, name: entity.name })}
+                          defaultValue={formatValue(value)}
+                          onBlur={(event) => {
+                            const next = event.target.value;
+                            if (next !== formatValue(value)) patch(entity.id, def.key, next);
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') event.currentTarget.blur();
+                          }}
+                        />
+                      </td>
+                    );
+                  }
                   return (
                     <td key={def.key} data-field={def.key}>
                       <input

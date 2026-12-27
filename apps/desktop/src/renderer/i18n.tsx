@@ -29,6 +29,12 @@ const zh: Record<string, string> = {
   Today: '今天',
   Library: '资料库',
   Board: '看板',
+  Calendar: '日历',
+  Gallery: '画廊',
+  'Date field': '日期字段',
+  'Previous month': '上个月',
+  'Next month': '下个月',
+  Undated: '无日期',
   Pages: '页面',
   Tags: '标签',
   'Notebook navigation': '笔记本导航',
@@ -100,6 +106,16 @@ const zh: Record<string, string> = {
     '{count} 个{noun}，按 {field} 分组。在句子或表格中更改状态，卡片会随之移动。',
   '{count} {noun}. Change a status in the sentence or table and the card moves.':
     '{count} 个{noun}。在句子或表格中更改状态，卡片会随之移动。',
+  '{count} {noun} by {field}. Select an entity to edit its fields.':
+    '{count} 个{noun}，按 {field} 排列。选择实体可编辑其字段。',
+  '{count} {noun}. Select an entity to edit its fields.':
+    '{count} 个{noun}。选择实体可编辑其字段。',
+  '{count} {noun} shown as cards. Select a card to edit its fields.':
+    '{count} 个{noun}以卡片显示。选择卡片可编辑其字段。',
+  'No #{tag} entities yet.': '还没有 #{tag} 实体。',
+  'No date field in this tag yet. Add a date field in Tag settings to place entities by date.':
+    '此标签还没有日期字段。请在标签设置中添加日期字段，以便按日期排列实体。',
+  'No undated entities.': '没有未标注日期的实体。',
   'Tag settings': '标签设置',
   'Filter #{tag}…': '筛选 #{tag}…',
   'Filter #{tag}': '筛选 #{tag}',
@@ -218,6 +234,8 @@ const zh: Record<string, string> = {
   'Formula field "{label}" has invalid syntax': '公式字段“{label}”的语法无效',
   'Rollup field "{label}" needs a relation field': '汇总字段“{label}”需要一个关联字段',
   'Rollup field "{label}" needs a target field': '汇总字段“{label}”需要一个目标字段',
+  'Field "{key}" expects a real date in YYYY-MM-DD format or empty text':
+    '字段“{key}”必须是 YYYY-MM-DD 格式的真实日期，或留空',
   'Tag schema': '标签结构',
   'Fields for #{tag}': '#{tag} 的字段',
   'Close tag settings': '关闭标签设置',
@@ -282,6 +300,9 @@ const zh: Record<string, string> = {
   relation: '关联',
   formula: '公式',
   rollup: '汇总',
+  date: '日期',
+  Yes: '是',
+  No: '否',
 
   // Editor
   'Page editor': '页面编辑器',

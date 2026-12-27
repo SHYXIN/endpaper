@@ -24,6 +24,15 @@ export {
   deriveComputedFields,
 } from './computed.js';
 export type { FormulaSyntaxResult, ComputedEntityInput } from './computed.js';
+export {
+  shiftCalendarMonth,
+  monthOfIsoDate,
+  earliestIsoDate,
+  getCalendarMonthGrid,
+} from './calendar.js';
+export { isIsoDate } from './date.js';
+export type { CalendarMonthGrid } from './calendar.js';
+export type { IsoDateParts } from './date.js';
 export { openDatabase, migrate, README_ROWS } from './db.js';
 export { deriveSyncKey, snapshotHash, encryptSnapshot, decryptSnapshot } from './sync.js';
 export { mergeSnapshots, type SnapshotMergeResult } from './sync-merge.js';

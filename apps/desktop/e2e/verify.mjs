@@ -95,6 +95,44 @@ async function typeSlow(text) {
   await page.keyboard.type(text, { delay: 25 });
 }
 
+async function assertTopbarContained() {
+  const metrics = await page.evaluate(() => {
+    const topbar = document.querySelector('.topbar');
+    const stage = document.querySelector('.stage');
+    const viewTabs = document.querySelector('.view-tabs');
+    const topbarRight = document.querySelector('.topbar-right');
+    const edges = (element) => {
+      if (!element) return null;
+      const box = element.getBoundingClientRect();
+      return { left: box.left, top: box.top, right: box.right, bottom: box.bottom };
+    };
+    return {
+      innerWidth: window.innerWidth,
+      topbar: edges(topbar),
+      stage: edges(stage),
+      viewTabs: edges(viewTabs),
+      topbarRight: edges(topbarRight),
+    };
+  });
+  expect(Boolean(metrics.topbar && metrics.stage && metrics.viewTabs && metrics.topbarRight), 'topbar layout elements are missing');
+  expect(
+    metrics.topbar.bottom <= metrics.stage.top + 1,
+    `topbar overlaps the view stage: ${JSON.stringify(metrics)}`,
+  );
+  for (const name of ['topbar', 'viewTabs', 'topbarRight']) {
+    expect(
+      metrics[name].left >= -1 && metrics[name].right <= metrics.innerWidth + 1,
+      `topbar ${name} leaves the viewport: ${JSON.stringify(metrics[name])}`,
+    );
+    expect(
+      metrics[name].bottom <= metrics.topbar.bottom + 1,
+      `topbar ${name} is clipped by the topbar height: ${JSON.stringify(metrics)}`,
+    );
+  }
+  expect(await page.locator('[data-testid="view-calendar"]').isVisible(), 'Calendar tab is not visible');
+  expect(await page.locator('[data-testid="view-gallery"]').isVisible(), 'Gallery tab is not visible');
+}
+
 let crcTable = null;
 
 function crc32(buffer) {
@@ -3971,6 +4009,463 @@ try {
       ratings: { originalRating, raisedRating, changedRating },
       layoutWidths: [1024, 1440],
       cleaned: true,
+    };
+  });
+
+  let dateViewBaseline = null;
+
+  await step('criterion 4e: date fields edit in the table and field dialog; calendar months and undated entities survive reload', async () => {
+    expect((await page.locator('[data-testid="document-view"]').count()) === 1, 'date/calendar check should start in document view');
+    expect((await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'date/calendar check should start on page-today');
+    const bookBefore = nb.getTag('book');
+    expect(Boolean(bookBefore), '#book must exist before the date/calendar check');
+    expect(!bookBefore.fields.some((field) => field.key === 'published'), 'Published date field should not exist before the date/calendar check');
+    dateViewBaseline = {
+      schema: JSON.stringify(bookBefore.fields),
+      entities: JSON.stringify(
+        nb.listEntities({ tag: 'book', limit: 100000 }).map((entity) => ({ id: entity.id, fields: { ...entity.fields } })),
+      ),
+    };
+
+    await page.locator('[data-testid="side-tag-book"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(
+      async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#book',
+      'sidebar #book did not open the table for the date check',
+    );
+    await page.locator('[data-testid="tag-settings-button"]').click();
+    await page.waitForSelector('[data-testid="tag-settings-dialog"]');
+    await page.locator('[data-testid="tag-field-add"]').click();
+    await page.locator('[data-testid="field-label-3"]').fill('Published');
+    await page.locator('[data-testid="field-key-3"]').fill('published');
+    const typeSelect = page.locator('[data-testid="field-type-3"]');
+    const typeOptions = await typeSelect.locator('option').evaluateAll((options) => options.map((option) => option.value));
+    expect(typeOptions.includes('date'), `tag settings should offer the date type: ${JSON.stringify(typeOptions)}`);
+    await typeSelect.selectOption('date');
+    await page.locator('[data-testid="tag-settings-save"]').click();
+    await waitFor(
+      () =>
+        nb
+          .getTag('book')
+          ?.fields.some(
+            (field) => field.key === 'published' && field.type === 'date' && field.label === 'Published',
+          ),
+      'the Published date field was not saved',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="tag-settings-dialog"]').count()) === 0,
+      'tag settings stayed open after saving the date field',
+    );
+    const dateDef = nb.getTag('book').fields.find((field) => field.key === 'published');
+    expect(dateDef?.default === '', `date field default=${dateDef?.default}`);
+    expect(nb.getEntity('book-hobbit')?.fields.published === '', 'existing #book entities should get the empty date default');
+
+    const tableDate = page.locator('[data-testid="table-book-hobbit-published"]');
+    await tableDate.waitFor();
+    expect((await tableDate.getAttribute('type')) === 'date', 'the table date cell should use input[type=date]');
+    expect((await tableDate.inputValue()) === '', 'the new date cell should start empty');
+    await tableDate.fill('2026-10-22');
+    await tableDate.press('Enter');
+    await waitFor(
+      () => readEntity('book-hobbit')?.fields.published === '2026-10-22',
+      'the table date edit did not store the date text',
+    );
+    const rawDateFields = JSON.parse(raw.prepare('SELECT fields_json FROM entities WHERE id = ?').get('book-hobbit').fields_json);
+    expect(rawDateFields.published === '2026-10-22', 'the date was not stored as source text in fields_json');
+
+    await page.locator('[data-testid="view-calendar"]').click();
+    await page.waitForSelector('[data-testid="calendar-view"]');
+    expect((await page.locator('[data-testid="view-bar"]').count()) === 0, 'calendar should not render table or board saved-view controls');
+    const calendarTitle = page.locator('[data-testid="calendar-title"]');
+    await waitFor(
+      async () => (await calendarTitle.textContent())?.trim() === 'October 2026',
+      'calendar did not open on the earliest dated entity month',
+    );
+    expect((await page.locator('[data-testid="calendar-date-field"]').count()) === 0, 'a single date field should not render the date field selector');
+    const octoberCell = page.locator('[data-testid="calendar-day-2026-10-22"]');
+    const hobbitChip = octoberCell.locator('[data-testid="calendar-entity-book-hobbit"]');
+    await hobbitChip.waitFor();
+    expect(
+      (await page.locator('[data-testid="calendar-undated"] [data-testid="calendar-entity-book-hobbit"]').count()) === 0,
+      'dated The Hobbit should not be in the undated section',
+    );
+    const undatedButton = page.locator('[data-testid="calendar-undated"] [data-testid="calendar-entity-book-secret-garden"]');
+    await undatedButton.waitFor();
+    await shot('04e-calendar.png');
+
+    await hobbitChip.click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'visible' });
+    expect(
+      (await page.locator('#field-dialog-title').textContent())?.trim() === 'The Hobbit',
+      'calendar entity chip did not open The Hobbit field dialog',
+    );
+    const dialogDate = page.locator('[data-testid="field-dialog"] input[data-field="published"]');
+    await dialogDate.waitFor();
+    expect((await dialogDate.getAttribute('type')) === 'date', 'the field dialog date input should use input[type=date]');
+    expect((await dialogDate.inputValue()) === '2026-10-22', 'the field dialog date input should show the stored date');
+    await page.locator('[data-testid="field-close"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'hidden' });
+
+    await undatedButton.click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'visible' });
+    expect(
+      (await page.locator('#field-dialog-title').textContent())?.trim() === 'The Secret Garden',
+      'calendar undated name did not open The Secret Garden field dialog',
+    );
+    await page.locator('[data-testid="field-close"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'hidden' });
+
+    await page.locator('[data-testid="calendar-next"]').click();
+    await waitFor(
+      async () => (await calendarTitle.textContent())?.trim() === 'November 2026',
+      'calendar Next month did not move to November 2026',
+    );
+    await page.locator('[data-testid="calendar-day-2026-11-22"]').waitFor();
+    expect(
+      (await page.locator('[data-testid="calendar-entity-book-hobbit"]').count()) === 0,
+      'The Hobbit should not appear in the next month',
+    );
+    await page.locator('[data-testid="calendar-prev"]').click();
+    await waitFor(
+      async () => (await calendarTitle.textContent())?.trim() === 'October 2026',
+      'calendar Previous month did not return to October 2026',
+    );
+    await octoberCell.locator('[data-testid="calendar-entity-book-hobbit"]').waitFor();
+
+    const originalViewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+    const checkCalendarFit = async (width, shotName) => {
+      await page.setViewportSize({ width, height: 900 });
+      await waitFor(
+        async () => (await page.evaluate(() => window.innerWidth)) === width,
+        `window did not resize to ${width}px for the calendar`,
+      );
+      await page.waitForTimeout(150);
+      await assertTopbarContained();
+      const metrics = await page.evaluate(() => {
+        const wrap = document.querySelector('.data-wrap');
+        const view = document.querySelector('[data-testid="calendar-view"]');
+        const grid = document.querySelector('.calendar-grid-wrap');
+        const toolbar = document.querySelector('.calendar-toolbar');
+        const edges = (element) => {
+          const box = element.getBoundingClientRect();
+          return { left: box.left, right: box.right };
+        };
+        return {
+          innerWidth: window.innerWidth,
+          docScroll: document.documentElement.scrollWidth,
+          wrapScroll: wrap ? wrap.scrollWidth : 0,
+          wrapClient: wrap ? wrap.clientWidth : 0,
+          view: view ? edges(view) : null,
+          grid: grid ? edges(grid) : null,
+          toolbar: toolbar ? edges(toolbar) : null,
+        };
+      });
+      expect(metrics.docScroll <= width + 1, `calendar page scrolls sideways at ${width}px: ${JSON.stringify(metrics)}`);
+      expect(metrics.wrapScroll <= metrics.wrapClient + 1, `calendar content overflows at ${width}px: ${JSON.stringify(metrics)}`);
+      for (const name of ['view', 'grid', 'toolbar']) {
+        expect(
+          metrics[name] && metrics[name].left >= 0 && metrics[name].right <= width + 1,
+          `calendar ${name} leaves the viewport at ${width}px: ${JSON.stringify(metrics[name])}`,
+        );
+      }
+      await shot(shotName);
+    };
+    await checkCalendarFit(1024, '04e-calendar-1024.png');
+    await checkCalendarFit(1440, '04e-calendar-1440.png');
+    await page.setViewportSize(originalViewport);
+    await waitFor(
+      async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width,
+      'window did not return to its original width after calendar layout checks',
+    );
+
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'calendar reload did not return to page-today',
+    );
+    await page.locator('[data-testid="view-calendar"]').click();
+    await page.waitForSelector('[data-testid="calendar-view"]');
+    await waitFor(
+      async () => (await page.locator('[data-testid="calendar-title"]').textContent())?.trim() === 'October 2026',
+      'calendar month did not match the stored date after reload',
+    );
+    await page
+      .locator('[data-testid="calendar-day-2026-10-22"] [data-testid="calendar-entity-book-hobbit"]')
+      .waitFor();
+    expect(nb.getTag('book')?.fields.find((field) => field.key === 'published')?.type === 'date', 'the date field definition did not survive reload');
+    expect(readEntity('book-hobbit')?.fields.published === '2026-10-22', 'the date value did not survive reload');
+    await shot('04e-calendar-reloaded.png');
+
+    return {
+      dateField: 'Published',
+      dateValue: '2026-10-22',
+      month: 'October 2026',
+      undatedEntity: 'book-secret-garden',
+      reloadKeptDate: true,
+      layoutWidths: [1024, 1440],
+    };
+  });
+
+  await step('criterion 4f: gallery cards filter and open field dialogs; date cleanup restores the #book baseline', async () => {
+    expect(Boolean(dateViewBaseline), 'date/calendar baseline from criterion 4e is missing');
+    expect(
+      nb.getTag('book')?.fields.some((field) => field.key === 'published' && field.type === 'date'),
+      'Published date field from criterion 4e is missing',
+    );
+    expect(readEntity('book-hobbit')?.fields.published === '2026-10-22', 'The Hobbit date from criterion 4e is missing');
+    expect((await page.locator('[data-testid="calendar-view"]').count()) === 1, 'gallery check should start from the calendar view after its reload');
+
+    await page.locator('[data-testid="view-gallery"]').click();
+    await page.waitForSelector('[data-testid="gallery-view"]');
+    await waitFor(
+      async () => (await page.locator('[data-testid="gallery-view"] h1').textContent())?.trim() === '#book',
+      'gallery did not open for #book',
+    );
+    expect((await page.locator('[data-testid="view-bar"]').count()) === 0, 'gallery should not render table or board saved-view controls');
+    expect((await page.locator('[data-testid="save-view-open"]').count()) === 0, 'gallery should not be a saved-view kind');
+
+    const bookIds = nb.listEntities({ tag: 'book', limit: 100000 }).map((entity) => entity.id);
+    for (const id of bookIds) await page.locator(`[data-testid="gallery-card-${id}"]`).waitFor();
+    await waitFor(
+      async () =>
+        (await page.locator('[data-testid="gallery-count"]').textContent())?.trim() ===
+        `${bookIds.length} of ${bookIds.length}`,
+      'gallery did not show all #book cards',
+    );
+    const hobbitCard = page.locator('[data-testid="gallery-card-book-hobbit"]');
+    await hobbitCard.waitFor();
+    const hobbitCardText = (await hobbitCard.textContent()) ?? '';
+    expect(
+      hobbitCardText.includes('The Hobbit') &&
+        hobbitCardText.includes('J. R. R. Tolkien') &&
+        hobbitCardText.includes('Published') &&
+        hobbitCardText.includes('2026-10-22') &&
+        hobbitCardText.includes('Finished'),
+      `gallery card is missing the name, author, date or status: ${hobbitCardText}`,
+    );
+    const galleryTag = hobbitCard.locator('.tag');
+    await galleryTag.waitFor();
+    expect((await galleryTag.textContent())?.trim() === '#book', 'gallery card tag text mismatch');
+    expect(
+      (await galleryTag.getAttribute('data-color')) === 'green' && (await galleryTag.getAttribute('data-icon')) === 'book',
+      'gallery card tag appearance mismatch',
+    );
+    const fieldCount = nb.getTag('book').fields.length;
+    expect((await hobbitCard.locator('.gallery-field').count()) === fieldCount, 'gallery card did not render every schema field');
+    expect(
+      ((await page.locator('[data-testid="gallery-value-book-hobbit-author"]').textContent()) ?? '').trim() ===
+        'J. R. R. Tolkien',
+      'gallery author value mismatch',
+    );
+    expect(
+      ((await page.locator('[data-testid="gallery-value-book-hobbit-published"]').textContent()) ?? '').trim() ===
+        '2026-10-22',
+      'gallery date value mismatch',
+    );
+    await shot('04f-gallery.png');
+
+    const galleryFilter = page.locator('[data-testid="gallery-filter"]');
+    await galleryFilter.fill('tolkien');
+    await waitFor(
+      async () => (await page.locator('[data-testid^="gallery-card-"]').count()) === 1,
+      'gallery filter "tolkien" did not narrow to The Hobbit',
+    );
+    expect((await page.locator('[data-testid="gallery-card-book-hobbit"]').count()) === 1, 'gallery author filter did not keep The Hobbit');
+    await waitFor(
+      async () =>
+        (await page.locator('[data-testid="gallery-count"]').textContent())?.trim() === `1 of ${bookIds.length}`,
+      'gallery count did not follow the author filter',
+    );
+    await galleryFilter.fill('2026-10-22');
+    await waitFor(
+      async () => (await page.locator('[data-testid^="gallery-card-"]').count()) === 1,
+      'gallery filter did not match a date field value',
+    );
+    expect((await page.locator('[data-testid="gallery-card-book-hobbit"]').count()) === 1, 'gallery date filter did not keep The Hobbit');
+    await galleryFilter.fill('zzzz-no-gallery-match');
+    await page.locator('[data-testid="gallery-empty"]').waitFor();
+    expect(
+      ((await page.locator('[data-testid="gallery-empty"]').textContent()) ?? '').includes(
+        'No #book entities match this filter.',
+      ),
+      'gallery empty state is missing its filter message',
+    );
+    await waitFor(
+      async () =>
+        (await page.locator('[data-testid="gallery-count"]').textContent())?.trim() === `0 of ${bookIds.length}`,
+      'gallery count did not show zero matches',
+    );
+    await galleryFilter.fill('');
+    await waitFor(
+      async () => (await page.locator('[data-testid^="gallery-card-"]').count()) === bookIds.length,
+      'clearing the gallery filter did not restore every card',
+    );
+
+    await hobbitCard.click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'visible' });
+    expect(
+      (await page.locator('#field-dialog-title').textContent())?.trim() === 'The Hobbit',
+      'clicking a gallery card did not open The Hobbit field dialog',
+    );
+    const galleryDialogDate = page.locator('[data-testid="field-dialog"] input[data-field="published"]');
+    await galleryDialogDate.waitFor();
+    expect((await galleryDialogDate.getAttribute('type')) === 'date', 'gallery field dialog date input should use input[type=date]');
+    expect((await galleryDialogDate.inputValue()) === '2026-10-22', 'gallery field dialog lost The Hobbit date');
+    await page.locator('[data-testid="field-close"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'hidden' });
+
+    const keyboardCard = page.locator('[data-testid="gallery-card-book-hobbit"]');
+    await keyboardCard.focus();
+    expect(
+      await keyboardCard.evaluate((element) => document.activeElement === element),
+      'gallery card should accept keyboard focus',
+    );
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'visible' });
+    expect(
+      (await page.locator('#field-dialog-title').textContent())?.trim() === 'The Hobbit',
+      'pressing Enter on a focused gallery card did not open its field dialog',
+    );
+    await page.locator('[data-testid="field-close"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'hidden' });
+
+    const originalViewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+    const checkGalleryFit = async (width, shotName) => {
+      await page.setViewportSize({ width, height: 900 });
+      await waitFor(
+        async () => (await page.evaluate(() => window.innerWidth)) === width,
+        `window did not resize to ${width}px for the gallery`,
+      );
+      await page.waitForTimeout(150);
+      await assertTopbarContained();
+      const metrics = await page.evaluate(() => {
+        const wrap = document.querySelector('.data-wrap');
+        const view = document.querySelector('[data-testid="gallery-view"]');
+        const grid = document.querySelector('.gallery-grid');
+        const cards = Array.from(document.querySelectorAll('.gallery-card'));
+        return {
+          innerWidth: window.innerWidth,
+          docScroll: document.documentElement.scrollWidth,
+          wrapScroll: wrap ? wrap.scrollWidth : 0,
+          wrapClient: wrap ? wrap.clientWidth : 0,
+          view: view ? { left: view.getBoundingClientRect().left, right: view.getBoundingClientRect().right } : null,
+          grid: grid ? { left: grid.getBoundingClientRect().left, right: grid.getBoundingClientRect().right } : null,
+          cardRights: cards.map((card) => card.getBoundingClientRect().right),
+        };
+      });
+      expect(metrics.docScroll <= width + 1, `gallery page scrolls sideways at ${width}px: ${JSON.stringify(metrics)}`);
+      expect(metrics.wrapScroll <= metrics.wrapClient + 1, `gallery content overflows at ${width}px: ${JSON.stringify(metrics)}`);
+      expect(
+        metrics.view && metrics.view.left >= 0 && metrics.view.right <= width + 1,
+        `gallery view leaves the viewport at ${width}px: ${JSON.stringify(metrics.view)}`,
+      );
+      expect(
+        metrics.grid && metrics.grid.left >= 0 && metrics.grid.right <= width + 1,
+        `gallery grid leaves the viewport at ${width}px: ${JSON.stringify(metrics.grid)}`,
+      );
+      expect(
+        metrics.cardRights.every((right) => right <= width + 1),
+        `gallery card leaves the viewport at ${width}px: ${JSON.stringify(metrics.cardRights)}`,
+      );
+      await shot(shotName);
+    };
+    await checkGalleryFit(1024, '04f-gallery-1024.png');
+    await checkGalleryFit(1440, '04f-gallery-1440.png');
+    await page.setViewportSize(originalViewport);
+    await waitFor(
+      async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width,
+      'window did not return to its original width after gallery layout checks',
+    );
+
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'gallery reload did not return to page-today',
+    );
+    await page.locator('[data-testid="view-gallery"]').click();
+    await page.waitForSelector('[data-testid="gallery-view"]');
+    await waitFor(
+      async () => (await page.locator('[data-testid="gallery-filter"]').inputValue()) === '',
+      'gallery filter should reset because gallery state is local',
+    );
+    await page.locator('[data-testid="gallery-card-book-hobbit"]').waitFor();
+    expect(
+      ((await page.locator('[data-testid="gallery-value-book-hobbit-published"]').textContent()) ?? '').trim() ===
+        '2026-10-22',
+      'gallery date value did not survive reload',
+    );
+    await shot('04f-gallery-reloaded.png');
+
+    await page.locator('[data-testid="side-tag-book"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(
+      async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#book',
+      'sidebar #book did not open the table after the gallery reload',
+    );
+    const dateInputAfterReload = page.locator('[data-testid="table-book-hobbit-published"]');
+    await dateInputAfterReload.waitFor();
+    expect((await dateInputAfterReload.getAttribute('type')) === 'date', 'the reloaded table date input should keep input[type=date]');
+    await dateInputAfterReload.fill('');
+    await dateInputAfterReload.press('Enter');
+    await waitFor(() => readEntity('book-hobbit')?.fields.published === '', 'clearing The Hobbit date did not persist');
+
+    await page.locator('[data-testid="tag-settings-button"]').click();
+    await page.waitForSelector('[data-testid="tag-settings-dialog"]');
+    const dateRowIndex = nb.getTag('book').fields.findIndex((field) => field.key === 'published');
+    expect(dateRowIndex >= 0, 'the Published field row was not found for cleanup');
+    await page.locator(`[data-testid="field-remove-${dateRowIndex}"]`).click();
+    await waitFor(
+      async () => (await page.locator(`[data-testid="tag-field-row-${dateRowIndex}"]`).count()) === 0,
+      'the Published field row was not removed',
+    );
+    await page.locator('[data-testid="tag-settings-save"]').click();
+    await waitFor(
+      () => !nb.getTag('book')?.fields.some((field) => field.key === 'published'),
+      'the Published date field was not removed',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="tag-settings-dialog"]').count()) === 0,
+      'tag settings stayed open after removing the date field',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="table-book-hobbit-published"]').count()) === 0,
+      'the date column stayed after removing the date field',
+    );
+    expect(
+      JSON.stringify(nb.getTag('book').fields) === dateViewBaseline.schema,
+      '#book schema did not return to its pre-date baseline',
+    );
+    expect(
+      JSON.stringify(
+        nb.listEntities({ tag: 'book', limit: 100000 }).map((entity) => ({ id: entity.id, fields: { ...entity.fields } })),
+      ) === dateViewBaseline.entities,
+      '#book entity fields did not return to their pre-date baseline',
+    );
+
+    await page.locator('[data-testid="page-page-today"]').click();
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'gallery cleanup did not return to page-today',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="document-view"]').count()) === 1,
+      'gallery cleanup did not return to document view',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved',
+      'save status did not settle after gallery cleanup',
+    );
+    await shot('04f-gallery-cleanup.png');
+
+    return {
+      cards: bookIds.length,
+      filter: ['tolkien -> The Hobbit', '2026-10-22 -> The Hobbit', 'no match -> empty state'],
+      openedBy: ['click', 'Enter'],
+      reloadKeptDate: true,
+      cleaned: true,
+      layoutWidths: [1024, 1440],
     };
   });
 

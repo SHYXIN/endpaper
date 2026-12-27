@@ -1,5 +1,6 @@
 import type { FieldDef, TagSchema } from './types.js';
 import { ROLLUP_AGGREGATES, isComputedField, validateFormulaSyntax } from './computed.js';
+import { isIsoDate } from './date.js';
 
 export const TAG_ICONS = ['tag', 'book', 'check', 'project', 'star', 'flag'] as const;
 export const TAG_COLORS = ['gray', 'green', 'blue', 'orange', 'red', 'purple'] as const;
@@ -58,6 +59,7 @@ export const FIELD_TYPES = [
   'choice',
   'rating',
   'checkbox',
+  'date',
   'relation',
   'formula',
   'rollup',
@@ -103,6 +105,12 @@ export function coerceFieldValue(def: FieldDef, value: unknown): unknown {
   if (def.type === 'choice') {
     if (typeof value !== 'string' || !(def.options ?? []).includes(value)) {
       throw new Error(`Field "${def.key}" expects one of: ${(def.options ?? []).join(', ')}`);
+    }
+    return value;
+  }
+  if (def.type === 'date') {
+    if (value !== '' && !isIsoDate(value)) {
+      throw new Error(`Field "${def.key}" expects a real date in YYYY-MM-DD format or empty text`);
     }
     return value;
   }
@@ -274,6 +282,8 @@ export function normalizeTagFields(raw: unknown): FieldDef[] {
       const targetTag = normalizeTagName(source.targetTag);
       def.targetTag = targetTag;
       def.default = '';
+    } else if (type === 'date') {
+      def.default = source.default === undefined ? '' : coerceFieldValue(def, source.default) as string;
     } else if (source.default !== undefined) {
       def.default = coerceFieldValue(def, source.default) as string | number | boolean;
     }

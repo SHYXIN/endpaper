@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { EntityRecord, TagSchema } from '@endpaper/core';
 import { useI18n } from '../i18n';
 import { formatComputedValue, isComputedType } from '../computedDisplay';
+import { localizeFieldError } from '../fieldErrors';
 
 function stars(value: unknown): string {
   const n = Math.max(0, Math.min(5, Number(value) || 0));
@@ -69,7 +70,7 @@ export function FieldDialog({ entity, schema, tags, entities, onClose, onSave, o
       dialogRef.current?.close();
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(localizeFieldError(t, err));
     } finally {
       setSaving(false);
     }
@@ -87,7 +88,7 @@ export function FieldDialog({ entity, schema, tags, entities, onClose, onSave, o
       dialogRef.current?.close();
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(localizeFieldError(t, err));
     } finally {
       setSaving(false);
     }
@@ -227,6 +228,19 @@ export function FieldDialog({ entity, schema, tags, entities, onClose, onSave, o
                 <label className="field" key={def.key}>
                   <span className="field-label">{def.label}</span>
                   <input data-field={def.key} type="number" value={Number(value) || 0} onChange={(event) => setField(def.key, event.target.value === '' ? 0 : Number(event.target.value))} />
+                </label>
+              );
+            }
+            if (def.type === 'date') {
+              return (
+                <label className="field" key={def.key}>
+                  <span className="field-label">{def.label}</span>
+                  <input
+                    data-field={def.key}
+                    type="date"
+                    value={typeof value === 'string' ? value : ''}
+                    onChange={(event) => setField(def.key, event.target.value)}
+                  />
                 </label>
               );
             }

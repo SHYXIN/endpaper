@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Backlink, BlockInput, ConnectionPolicy, EditorBlock, NotebookState, PageInfo, SearchHit, SyncConfigInput, SyncConfigView, SyncResult, TagMeta, TagSchema, TrashEntry } from '@endpaper/core';
 import type { AppInfo, PagePayload } from '../preload/index';
 import { BoardView } from './components/BoardView';
+import { CalendarView } from './components/CalendarView';
 import { ConnectionsDrawer } from './components/ConnectionsDrawer';
 import { FieldDialog } from './components/FieldDialog';
+import { GalleryView } from './components/GalleryView';
 import { GlobalSearch } from './components/GlobalSearch';
 import { HistoryDrawer } from './components/HistoryDrawer';
 import { PageLinksPanel } from './components/PageLinksPanel';
@@ -16,7 +18,7 @@ import { useI18n, type Language } from './i18n';
 import { removeSavedViewsForTag, renameSavedViewsForTag } from './savedViews';
 import { tagAppearance } from './tagAppearance';
 
-type View = 'doc' | 'table' | 'board';
+type View = 'doc' | 'table' | 'board' | 'calendar' | 'gallery';
 type SaveStatus = 'saved' | 'saving' | 'error';
 
 function errorText(error: unknown): string {
@@ -773,6 +775,9 @@ export function App() {
     () => (activeSchema && state ? state.entities.filter((entity) => entity.tag === activeSchema.name) : []),
     [state, activeSchema],
   );
+  useEffect(() => {
+    if (!activeSchema && view !== 'doc') setView('doc');
+  }, [activeSchema, view]);
   const entityMap = useMemo(() => new Map((state?.entities ?? []).map((entity) => [entity.id, entity])), [state]);
   const dialogEntity = dialogEntityId ? state?.entities.find((entity) => entity.id === dialogEntityId) ?? null : null;
   const dialogSchema = dialogEntity ? state?.tags.find((tag) => tag.name === dialogEntity.tag) ?? null : null;
@@ -1206,6 +1211,12 @@ export function App() {
             <button type="button" role="tab" className="view-tab" data-testid="view-board" aria-selected={view === 'board'} onClick={() => setView('board')}>
               {t('Board')}
             </button>
+            <button type="button" role="tab" className="view-tab" data-testid="view-calendar" aria-selected={view === 'calendar'} onClick={() => setView('calendar')}>
+              {t('Calendar')}
+            </button>
+            <button type="button" role="tab" className="view-tab" data-testid="view-gallery" aria-selected={view === 'gallery'} onClick={() => setView('gallery')}>
+              {t('Gallery')}
+            </button>
           </div>
           <div className="topbar-right">
             <span className={`save-status ${saveStatus}`} data-testid="save-status" data-state={saveStatus}>
@@ -1303,6 +1314,31 @@ export function App() {
               <BoardView
                 key={activeSchema.name}
                 notebookPath={state.path}
+                entities={activeEntities}
+                schema={activeSchema}
+                entityLookup={entityMap}
+                onOpenEntity={(entityId) => setDialogEntityId(entityId)}
+                onOpenTagSettings={() => setTagSettingsTag(activeSchema.name)}
+              />
+            </div>
+          ) : null}
+
+          {view === 'calendar' && activeSchema ? (
+            <div className="data-wrap">
+              <CalendarView
+                key={activeSchema.name}
+                entities={activeEntities}
+                schema={activeSchema}
+                onOpenEntity={(entityId) => setDialogEntityId(entityId)}
+                onOpenTagSettings={() => setTagSettingsTag(activeSchema.name)}
+              />
+            </div>
+          ) : null}
+
+          {view === 'gallery' && activeSchema ? (
+            <div className="data-wrap">
+              <GalleryView
+                key={activeSchema.name}
                 entities={activeEntities}
                 schema={activeSchema}
                 entityLookup={entityMap}
