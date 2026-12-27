@@ -4,10 +4,15 @@ import { HttpError } from './http.js';
 
 export type Role = 'owner' | 'editor' | 'viewer';
 export const ROLES: readonly Role[] = ['owner', 'editor', 'viewer'];
+export type ShareRole = 'viewer' | 'editor';
+export type ShareLinkStatus = 'active' | 'expired' | 'revoked';
 
 const USERNAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{1,39}$/;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const INVITATION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SHARE_LINK_DAY_MS = 24 * 60 * 60 * 1000;
+const SHARE_LINK_DEFAULT_TTL_MS = 7 * SHARE_LINK_DAY_MS;
+const SHARE_LINK_MAX_DAYS = 365;
 
 export interface AccountUser {
   id: string;
@@ -50,6 +55,30 @@ export interface CreatedInvitation {
 export interface ClaimResult {
   membership: Membership;
   created: boolean;
+}
+
+export interface ShareLinkSummary {
+  id: string;
+  role: ShareRole;
+  createdAt: string;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  status: ShareLinkStatus;
+}
+
+export interface CreatedShareLink {
+  id: string;
+  role: ShareRole;
+  token: string;
+  url: string;
+  expiresAt: string | null;
+}
+
+export interface ShareLinkAccess {
+  notebookId: string;
+  role: ShareRole;
+  expiresAt: string | null;
+  revokedAt: string | null;
 }
 
 interface UserRow {
@@ -106,6 +135,16 @@ export function ensureAccountsSchema(db: DatabaseSync): void {
       accepted_by TEXT,
       accepted_at TEXT
     );
+    CREATE TABLE IF NOT EXISTS share_links (
+      id TEXT PRIMARY KEY,
+      notebook_id TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('viewer','editor')),
+      token_hash TEXT UNIQUE NOT NULL,
+      created_by TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT,
+      revoked_at TEXT
+    );
   `);
 }
 
@@ -127,6 +166,10 @@ function sessionToken(): string {
 
 function invitationCode(): string {
   return randomBytes(24).toString('base64url');
+}
+
+function shareToken(): string {
+  return randomBytes(32).toString('base64url');
 }
 
 function usernameForRegistration(value: unknown): string {
@@ -166,6 +209,29 @@ function roleForWrite(value: unknown): Role {
     throw new HttpError(400, 'role must be owner, editor, or viewer');
   }
   return value as Role;
+}
+
+function shareRoleForWrite(value: unknown): ShareRole {
+  if (value !== 'viewer' && value !== 'editor') {
+    throw new HttpError(400, 'role must be viewer or editor');
+  }
+  return value;
+}
+
+function shareLinkExpiry(value: unknown): string | null {
+  if (value === undefined) return plusMs(SHARE_LINK_DEFAULT_TTL_MS);
+  if (value === null) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > SHARE_LINK_MAX_DAYS) {
+    throw new HttpError(400, `expiresInDays must be a finite number from 0 to ${SHARE_LINK_MAX_DAYS}, or null`);
+  }
+  if (value === 0) return null;
+  return plusMs(value * SHARE_LINK_DAY_MS);
+}
+
+export function shareLinkStatus(link: Pick<ShareLinkAccess, 'expiresAt' | 'revokedAt'>): ShareLinkStatus {
+  if (link.revokedAt !== null) return 'revoked';
+  if (link.expiresAt !== null && Date.parse(link.expiresAt) <= Date.now()) return 'expired';
+  return 'active';
 }
 
 function isUsernameUniqueError(error: unknown): boolean {
@@ -357,6 +423,67 @@ export class AccountsStore {
     });
   }
 
+  createShareLink(
+    notebookId: string,
+    actorId: string,
+    roleInput: unknown,
+    expiresInDaysInput?: unknown,
+  ): CreatedShareLink {
+    return this.transaction(() => {
+      this.ownerOrThrow(notebookId, actorId, 'manage share links');
+      const role = shareRoleForWrite(roleInput);
+      const expiresAt = shareLinkExpiry(expiresInDaysInput);
+      const id = randomUUID();
+      const token = shareToken();
+      const createdAt = nowIso();
+      this.db
+        .prepare(
+          `INSERT INTO share_links (id, notebook_id, role, token_hash, created_by, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(id, notebookId, role, sha256(token), actorId, createdAt, expiresAt);
+      return { id, role, token, url: `/share/${token}`, expiresAt };
+    });
+  }
+
+  listShareLinks(notebookId: string, actorId: string): { links: ShareLinkSummary[] } {
+    this.ownerOrThrow(notebookId, actorId, 'manage share links');
+    const rows = this.db
+      .prepare(
+        `SELECT id, role, created_at AS createdAt, expires_at AS expiresAt, revoked_at AS revokedAt
+         FROM share_links WHERE notebook_id = ?
+         ORDER BY created_at DESC, rowid DESC`,
+      )
+      .all(notebookId) as unknown as Array<Omit<ShareLinkSummary, 'status'>>;
+    return { links: rows.map((row) => ({ ...row, status: shareLinkStatus(row) })) };
+  }
+
+  revokeShareLink(notebookId: string, actorId: string, linkId: string): void {
+    this.transaction(() => {
+      this.ownerOrThrow(notebookId, actorId, 'manage share links');
+      const row = this.db
+        .prepare('SELECT id, revoked_at AS revokedAt FROM share_links WHERE id = ? AND notebook_id = ?')
+        .get(linkId, notebookId) as unknown as { id: string; revokedAt: string | null } | undefined;
+      if (!row) throw new HttpError(404, 'Share link not found');
+      if (row.revokedAt === null) {
+        this.db
+          .prepare('UPDATE share_links SET revoked_at = ? WHERE id = ? AND notebook_id = ?')
+          .run(nowIso(), linkId, notebookId);
+      }
+    });
+  }
+
+  getShareLinkByToken(token: string): ShareLinkAccess | null {
+    if (!token) return null;
+    const row = this.db
+      .prepare(
+        `SELECT notebook_id AS notebookId, role, expires_at AS expiresAt, revoked_at AS revokedAt
+         FROM share_links WHERE token_hash = ?`,
+      )
+      .get(sha256(token)) as unknown as ShareLinkAccess | undefined;
+    return row ?? null;
+  }
+
   private createSession(userId: string): { token: string; expiresAt: string } {
     const token = sessionToken();
     const createdAt = nowIso();
@@ -373,9 +500,9 @@ export class AccountsStore {
     return membership;
   }
 
-  private ownerOrThrow(notebookId: string, userId: string): Membership {
+  private ownerOrThrow(notebookId: string, userId: string, action = 'manage members'): Membership {
     const membership = this.memberOrThrow(notebookId, userId);
-    if (membership.role !== 'owner') throw new HttpError(403, 'Only a notebook owner can manage members');
+    if (membership.role !== 'owner') throw new HttpError(403, `Only a notebook owner can ${action}`);
     return membership;
   }
 

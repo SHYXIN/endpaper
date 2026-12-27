@@ -3,8 +3,9 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { AccountsStore, ensureAccountsSchema } from './accounts.js';
+import { AccountsStore, ensureAccountsSchema, shareLinkStatus } from './accounts.js';
 import { HttpError } from './http.js';
+import { shareLandingHtml, shareUnavailableHtml } from './share-page.js';
 import { accountsUiHtml } from './ui.js';
 
 export interface SyncServerOptions {
@@ -88,8 +89,8 @@ function sendMethodNotAllowed(res: ServerResponse, allowed: string[]): void {
   sendJson(res, 405, { error: 'method_not_allowed', message: 'Method not allowed' });
 }
 
-function sendHtml(res: ServerResponse, html: string): void {
-  res.writeHead(200, {
+function sendHtml(res: ServerResponse, html: string, status = 200): void {
+  res.writeHead(status, {
     'content-type': 'text/html; charset=utf-8',
     'content-length': Buffer.byteLength(html),
     'cache-control': 'no-store',
@@ -105,6 +106,20 @@ function sendHtml(res: ServerResponse, html: string): void {
 function readBearer(req: IncomingMessage): string {
   const authorization = req.headers.authorization ?? '';
   return authorization.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
+}
+
+function requestOrigin(req: IncomingMessage): string {
+  const host = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+  if (!host) return '';
+  const encrypted = Boolean((req.socket as { encrypted?: boolean }).encrypted);
+  const forwardedHeader = req.headers['x-forwarded-proto'];
+  const forwarded = Array.isArray(forwardedHeader) ? forwardedHeader[0] : forwardedHeader;
+  const protocol = encrypted || forwarded?.split(',')[0]?.trim().toLowerCase() === 'https' ? 'https' : 'http';
+  try {
+    return new URL(`${protocol}://${host}`).origin;
+  } catch {
+    return '';
+  }
 }
 
 function readBody(req: IncomingMessage): Promise<string> {
@@ -245,6 +260,31 @@ async function handleAccountsApi(
     return;
   }
 
+  match = pathname.match(/^\/api\/notebooks\/([^/]+)\/share-links$/);
+  if (match) {
+    if (method !== 'GET' && method !== 'POST') return sendMethodNotAllowed(res, ['GET', 'POST']);
+    const user = requireSession();
+    const notebookId = notebookIdFromSegment(match[1]);
+    if (method === 'GET') {
+      sendJson(res, 200, accounts.listShareLinks(notebookId, user.id));
+      return;
+    }
+    const body = requireObjectBody(await readJson(req));
+    sendJson(res, 201, accounts.createShareLink(notebookId, user.id, body.role, body.expiresInDays));
+    return;
+  }
+
+  match = pathname.match(/^\/api\/notebooks\/([^/]+)\/share-links\/([^/]+)$/);
+  if (match) {
+    if (method !== 'DELETE') return sendMethodNotAllowed(res, ['DELETE']);
+    const user = requireSession();
+    const notebookId = notebookIdFromSegment(match[1]);
+    const linkId = decodeSegment(match[2], 'share link id');
+    accounts.revokeShareLink(notebookId, user.id, linkId);
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
   match = pathname.match(/^\/api\/invitations\/([^/]+)\/accept$/);
   if (match) {
     if (method !== 'POST') return sendMethodNotAllowed(res, ['POST']);
@@ -317,6 +357,43 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
       return;
     }
 
+    if (accountsEnabled && accounts && (pathname === '/share' || pathname.startsWith('/share/'))) {
+      if (method !== 'GET') {
+        sendMethodNotAllowed(res, ['GET']);
+        return;
+      }
+      const shareMatch = pathname.match(/^\/share\/([^/]*)$/);
+      let shareToken = '';
+      if (shareMatch) {
+        try {
+          shareToken = decodeURIComponent(shareMatch[1]);
+        } catch {
+          shareToken = '';
+        }
+      }
+      const share = shareToken ? accounts.getShareLinkByToken(shareToken) : null;
+      if (!share) {
+        sendHtml(res, shareUnavailableHtml('not-found'), 404);
+        return;
+      }
+      const status = shareLinkStatus(share);
+      if (status !== 'active') {
+        sendHtml(res, shareUnavailableHtml(status), 410);
+        return;
+      }
+      sendHtml(
+        res,
+        shareLandingHtml({
+          notebookId: share.notebookId,
+          role: share.role,
+          expiresAt: share.expiresAt,
+          token: shareToken,
+          serverUrl: requestOrigin(req),
+        }),
+      );
+      return;
+    }
+
     const match = pathname.match(/^\/v1\/notebooks\/([^/]+)(?:\/(latest)|\/revisions\/(\d+))?$/);
     if (!match) {
       sendJson(res, 404, { error: 'not_found' });
@@ -339,19 +416,35 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
           sendJson(res, 403, { error: 'forbidden', message: 'Token is not allowed for this notebook' });
           return;
         }
-        const user = bearer && accounts ? accounts.authenticate(bearer) : null;
-        if (!user) {
-          sendJson(res, 401, { error: 'unauthorized', message: 'Missing or invalid bearer token' });
-          return;
-        }
-        const membership = accounts ? accounts.getMembership(notebookId, user.id) : null;
-        if (!membership) {
-          sendJson(res, 403, { error: 'forbidden', message: 'You are not a member of this notebook' });
-          return;
-        }
-        if (method === 'PUT' && membership.role === 'viewer') {
-          sendJson(res, 403, { error: 'forbidden', message: 'Viewers can read this notebook but cannot upload snapshots' });
-          return;
+        const share = bearer && accounts ? accounts.getShareLinkByToken(bearer) : null;
+        if (share) {
+          if (shareLinkStatus(share) !== 'active') {
+            sendJson(res, 401, { error: 'unauthorized', message: 'Missing or invalid bearer token' });
+            return;
+          }
+          if (share.notebookId !== notebookId) {
+            sendJson(res, 403, { error: 'forbidden', message: 'Share link is not valid for this notebook' });
+            return;
+          }
+          if (method === 'PUT' && share.role === 'viewer') {
+            sendJson(res, 403, { error: 'forbidden', message: 'Viewers can read this notebook but cannot upload snapshots' });
+            return;
+          }
+        } else {
+          const user = bearer && accounts ? accounts.authenticate(bearer) : null;
+          if (!user) {
+            sendJson(res, 401, { error: 'unauthorized', message: 'Missing or invalid bearer token' });
+            return;
+          }
+          const membership = accounts ? accounts.getMembership(notebookId, user.id) : null;
+          if (!membership) {
+            sendJson(res, 403, { error: 'forbidden', message: 'You are not a member of this notebook' });
+            return;
+          }
+          if (method === 'PUT' && membership.role === 'viewer') {
+            sendJson(res, 403, { error: 'forbidden', message: 'Viewers can read this notebook but cannot upload snapshots' });
+            return;
+          }
         }
       }
     } else if (token || tokens) {

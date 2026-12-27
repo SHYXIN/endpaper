@@ -249,7 +249,7 @@ describe('sync server accounts and roles', () => {
       dataFile,
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
     ).map((row) => row.name);
-    expect(tables).toEqual(['invitations', 'notebook_members', 'sessions', 'snapshots', 'users']);
+    expect(tables).toEqual(['invitations', 'notebook_members', 'sessions', 'share_links', 'snapshots', 'users']);
 
     const users = all(dataFile, 'SELECT * FROM users');
     expect(users).toHaveLength(1);
@@ -717,6 +717,18 @@ describe('sync server accounts and roles', () => {
       'invite-expires',
       'invite-code',
       'invite-copy',
+      'share-links-panel',
+      'share-link-form',
+      'share-link-role',
+      'share-link-expires',
+      'share-link-create',
+      'share-link-result',
+      'share-link-created-status',
+      'share-link-url',
+      'share-link-copy',
+      'share-link-loading',
+      'share-link-empty',
+      'share-link-list',
     ];
     for (const id of ids) expect(html).toContain(`data-testid="${id}"`);
     for (const prefix of [
@@ -727,6 +739,8 @@ describe('sync server accounts and roles', () => {
       "'member-save-'",
       "'member-remove-'",
       "'member-role-'",
+      "'share-link-row-'",
+      "'share-link-revoke-'",
     ]) {
       expect(html).toContain(prefix);
     }
@@ -742,6 +756,12 @@ describe('sync server accounts and roles', () => {
       'Copy token',
       'Copy invitation code',
       'Sign out',
+      'Share links',
+      'Create share link',
+      'Copy link',
+      'Existing links',
+      'Viewer: read-only',
+      'Editor: can edit',
     ]) {
       expect(html).toContain(label);
     }

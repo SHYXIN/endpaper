@@ -1,5 +1,6 @@
 // End-to-end acceptance for Endpaper v0.1. Drives the real Electron app and a real stdio MCP client.
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -39,6 +40,10 @@ let page = null;
 
 function expect(condition, message) {
   if (!condition) throw new Error(message);
+}
+
+function sha256(value) {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
 async function waitFor(fn, message, timeout = 12000) {
@@ -219,6 +224,23 @@ function startSyncServer(dataFile, token, extraArgs = []) {
       }
     });
   });
+}
+
+async function syncApiCall(baseUrl, pathname, options = {}) {
+  const headers = {};
+  if (options.token) headers.authorization = `Bearer ${options.token}`;
+  if (options.body !== undefined) headers['content-type'] = 'application/json';
+  const response = await fetch(`${baseUrl}${pathname}`, {
+    method: options.method || 'GET',
+    headers,
+    body: options.body === undefined ? undefined : JSON.stringify(options.body),
+  });
+  const text = await response.text();
+  let body = null;
+  try {
+    body = text ? JSON.parse(text) : null;
+  } catch {}
+  return { status: response.status, body, text };
 }
 
 try {
@@ -5588,22 +5610,7 @@ try {
     let childPage = null;
     let syncDb = null;
 
-    const accountsCall = async (pathname, options = {}) => {
-      const headers = {};
-      if (options.token) headers.authorization = `Bearer ${options.token}`;
-      if (options.body !== undefined) headers['content-type'] = 'application/json';
-      const response = await fetch(`${server.url}${pathname}`, {
-        method: options.method || 'GET',
-        headers,
-        body: options.body === undefined ? undefined : JSON.stringify(options.body),
-      });
-      const text = await response.text();
-      let body = null;
-      try {
-        body = text ? JSON.parse(text) : null;
-      } catch {}
-      return { status: response.status, body, text };
-    };
+    const accountsCall = (pathname, options = {}) => syncApiCall(server.url, pathname, options);
 
     const tokenFromUi = async () => {
       const value = await childPage.locator('[data-testid="session-token"]').inputValue();
@@ -5967,6 +5974,489 @@ try {
           }, childWindowId);
         } catch {}
       }
+      try {
+        syncDb?.close();
+      } catch {}
+      try {
+        server.child.kill();
+      } catch {}
+    }
+  });
+
+  await step('sharing: owner share links drive Viewer and Editor sync access, landing pages, copy, revoke, and hashed storage (P2-02)', async () => {
+    const sharingData = path.join(tmp, 'sync-sharing.sqlite');
+    const server = await startSyncServer(sharingData, null, ['--accounts']);
+    const notebookId = 'e2e-sharing-nb';
+    const ownerName = 'e2e-share-owner';
+    const ownerPassword = 'share owner account 123';
+    const passphrase = 'sharing e2e passphrase';
+    let ownerWindowId = null;
+    let landingWindowId = null;
+    let ownerPage = null;
+    let landingPage = null;
+    let syncDb = null;
+
+    const sharingCall = (pathname, options = {}) => syncApiCall(server.url, pathname, options);
+
+    const openChildWindow = async (url, globalName) => {
+      const windowPromise = electronApp.waitForEvent('window');
+      const windowId = await electronApp.evaluate(({ BrowserWindow }, args) => {
+        const win = new BrowserWindow({
+          width: 1440,
+          height: 960,
+          useContentSize: true,
+          show: true,
+          backgroundColor: '#f3ede1',
+          webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true },
+        });
+        globalThis[args.globalName] = win;
+        win.loadURL(args.url).catch((error) => console.error(error));
+        return win.id;
+      }, { url, globalName });
+      const child = await windowPromise;
+      child.setDefaultTimeout(20000);
+      return { windowId, child };
+    };
+
+    const closeChildWindow = async (child, windowId) => {
+      try {
+        if (child && !child.isClosed()) await child.close();
+      } catch {}
+      if (windowId !== null) {
+        try {
+          await electronApp.evaluate(({ BrowserWindow }, id) => {
+            const win = BrowserWindow.fromId(id);
+            if (win && !win.isDestroyed()) win.close();
+          }, windowId);
+        } catch {}
+      }
+    };
+
+    const setChildWidth = async (childPage, windowId, width, label) => {
+      let requestedWidth = width - 1;
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        await electronApp.evaluate(({ BrowserWindow }, args) => {
+          const win = BrowserWindow.fromId(args.id);
+          if (!win || win.isDestroyed()) throw new Error(`${args.label} window is gone`);
+          win.setContentSize(args.width, 900);
+        }, { id: windowId, width: requestedWidth, label });
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        const current = await childPage.evaluate(() => window.innerWidth);
+        if (current === width) return;
+        requestedWidth -= current - width;
+      }
+      const actual = await childPage.evaluate(() => window.innerWidth);
+      expect(actual === width, `${label} window did not resize to ${width}: actual ${actual}`);
+    };
+
+    const assertChildLayout = async (childPage, width, label) => {
+      const metrics = await childPage.evaluate(() => {
+        const visible = (element) => {
+          const style = getComputedStyle(element);
+          const rect = element.getBoundingClientRect();
+          return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+        };
+        const elements = Array.from(document.querySelectorAll('main [data-testid], main button, main input, main select')).filter(visible);
+        const outside = Array.from(new Set(elements.filter((element) => {
+          const rect = element.getBoundingClientRect();
+          return rect.left < -1 || rect.right > window.innerWidth + 1;
+        }).map((element) => element.getAttribute('data-testid') || element.id || element.tagName)));
+        return {
+          width: window.innerWidth,
+          documentWidth: document.documentElement.scrollWidth,
+          bodyWidth: document.body.scrollWidth,
+          outside,
+        };
+      });
+      expect(metrics.width === width, `${label} viewport width is ${metrics.width}, expected ${width}`);
+      expect(metrics.documentWidth <= width + 1 && metrics.bodyWidth <= width + 1, `${label} has horizontal overflow: ${JSON.stringify(metrics)}`);
+      expect(metrics.outside.length === 0, `${label} has controls outside the viewport: ${metrics.outside.join(', ')}`);
+      return metrics;
+    };
+
+    try {
+      const ownerWindow = await openChildWindow(`${server.url}/ui`, '__endpaperSharingOwnerWindow');
+      ownerWindowId = ownerWindow.windowId;
+      ownerPage = ownerWindow.child;
+      ownerPage.on('pageerror', (error) => consoleErrors.push(`sharing owner pageerror: ${error}`));
+      ownerPage.on('console', (message) => {
+        if (message.type() === 'error') consoleErrors.push(`sharing owner console: ${message.text()}`);
+      });
+      await ownerPage.waitForSelector('[data-testid="register-submit"]', { timeout: 20000 });
+      await ownerPage.bringToFront();
+
+      await ownerPage.locator('[data-testid="register-username"]').fill(ownerName);
+      await ownerPage.locator('[data-testid="register-password"]').fill(ownerPassword);
+      await ownerPage.locator('[data-testid="register-submit"]').click();
+      await waitFor(
+        async () => (await ownerPage.locator('[data-testid="signed-in-username"]').textContent())?.trim() === ownerName,
+        'share owner registration did not open the accounts workspace',
+      );
+      const ownerToken = await ownerPage.locator('[data-testid="session-token"]').inputValue();
+      expect(ownerToken.length >= 32, `owner session token is too short: ${ownerToken}`);
+      const ownerMe = await sharingCall('/api/me', { token: ownerToken });
+      expect(ownerMe.status === 200 && ownerMe.body.user.username === ownerName, `share owner /api/me failed: ${ownerMe.text}`);
+      const ownerId = ownerMe.body.user.id;
+
+      await ownerPage.locator('[data-testid="claim-notebook-id"]').fill(notebookId);
+      await ownerPage.locator('[data-testid="claim-submit"]').click();
+      await waitFor(
+        async () => (await ownerPage.locator('[data-testid="selected-notebook-id"]').textContent())?.trim() === notebookId,
+        'share owner claim did not select the new notebook',
+      );
+      await ownerPage.locator(`[data-testid="member-row-${ownerId}"]`).waitFor();
+      await ownerPage.locator('[data-testid="share-links-panel"]').waitFor({ state: 'visible' });
+
+      const ownerEnvelope = encryptSnapshot(
+        nb.exportSyncSnapshot(notebookId),
+        deriveSyncKey(passphrase, notebookId),
+        notebookId,
+      );
+      const ownerPut = await sharingCall(`/v1/notebooks/${notebookId}`, {
+        method: 'PUT',
+        token: ownerToken,
+        body: { baseRevision: 0, deviceId: 'e2e-share-owner-device', envelope: ownerEnvelope },
+      });
+      expect(ownerPut.status === 201 && ownerPut.body.revision === 1, `owner encrypted snapshot upload failed: ${ownerPut.text}`);
+
+      await ownerPage.locator('[data-testid="share-link-role"]').selectOption('viewer');
+      await ownerPage.locator('[data-testid="share-link-expires"]').selectOption('7');
+      await ownerPage.locator('[data-testid="share-link-create"]').click();
+      await ownerPage.locator('[data-testid="share-link-result"]').waitFor({ state: 'visible' });
+      const viewerUrl = await ownerPage.locator('[data-testid="share-link-url"]').inputValue();
+      expect(viewerUrl.startsWith(`${server.url}/share/`), `Viewer share link URL is not absolute or on the server: ${viewerUrl}`);
+      const viewerToken = new URL(viewerUrl).pathname.slice('/share/'.length);
+      expect(viewerToken.length >= 40, `Viewer share token is too short: ${viewerToken}`);
+      const viewerRow = ownerPage.locator('[data-testid^="share-link-row-"][data-role="viewer"][data-status="active"]');
+      await viewerRow.waitFor();
+      const viewerRowId = (await viewerRow.getAttribute('data-testid')).slice('share-link-row-'.length);
+      expect(viewerRowId.length > 8, `Viewer share link id is missing: ${viewerRowId}`);
+      await waitFor(
+        async () => ((await ownerPage.locator('[data-testid="accounts-status"]').textContent()) ?? '').includes('Share link created for role viewer.'),
+        'Viewer share link creation did not report success',
+      );
+      const viewerCreatedStatus = (await ownerPage.locator('[data-testid="share-link-created-status"]').textContent()) ?? '';
+      expect(
+        viewerCreatedStatus.includes('Share link created for role viewer.') && viewerCreatedStatus.includes('shown only once'),
+        `Viewer share link one-time status is wrong: ${viewerCreatedStatus}`,
+      );
+
+      await ownerPage.bringToFront();
+      await ownerPage.locator('[data-testid="share-link-copy"]').click();
+      await waitFor(async () => {
+        const status = (await ownerPage.locator('[data-testid="accounts-status"]').textContent()) ?? '';
+        const error = (await ownerPage.locator('[data-testid="accounts-error"]').textContent()) ?? '';
+        return status.includes('Share link copied.') || error.includes('Copy failed. The value is selected');
+      }, 'share link copy did not report success or select the URL as a fallback');
+      const viewerCopyStatus = (await ownerPage.locator('[data-testid="accounts-status"]').textContent()) ?? '';
+      const viewerCopyError = (await ownerPage.locator('[data-testid="accounts-error"]').textContent()) ?? '';
+      const copySelection = await ownerPage.evaluate(() => {
+        const input = document.getElementById('share-link-url');
+        return { value: input.value, start: input.selectionStart, end: input.selectionEnd };
+      });
+      expect(
+        copySelection.value === viewerUrl && copySelection.start === 0 && copySelection.end === viewerUrl.length,
+        `share link copy did not leave the full URL selected: ${JSON.stringify(copySelection)}`,
+      );
+
+      await setChildWidth(ownerPage, ownerWindowId, 1024, 'share owner');
+      await assertChildLayout(ownerPage, 1024, 'owner share panel with a Viewer link at 1024');
+      await setChildWidth(ownerPage, ownerWindowId, 1440, 'share owner');
+      await assertChildLayout(ownerPage, 1440, 'owner share panel with a Viewer link at 1440');
+
+      const landingWindow = await openChildWindow(viewerUrl, '__endpaperSharingLandingWindow');
+      landingWindowId = landingWindow.windowId;
+      landingPage = landingWindow.child;
+      landingPage.on('pageerror', (error) => consoleErrors.push(`sharing landing pageerror: ${error}`));
+      landingPage.on('console', (message) => {
+        if (message.type() !== 'error') return;
+        const text = message.text();
+        if (/status of 410\b/i.test(text) || /410 \(Gone\)/i.test(text)) {
+          expectedConsoleErrors.push(`sharing expected 410: ${text}`);
+          return;
+        }
+        consoleErrors.push(`sharing landing console: ${text}`);
+      });
+      await landingPage.waitForSelector('[data-testid="share-landing"]', { timeout: 20000 });
+      expect(
+        ((await landingPage.locator('[data-testid="share-role"]').textContent()) ?? '').trim() === 'Viewer: read-only',
+        `Viewer landing role mismatch: ${await landingPage.locator('[data-testid="share-role"]').textContent()}`,
+      );
+      expect(
+        ((await landingPage.locator('[data-testid="share-notebook-id"]').textContent()) ?? '').trim() === notebookId,
+        `Viewer landing notebook id mismatch: ${await landingPage.locator('[data-testid="share-notebook-id"]').textContent()}`,
+      );
+      expect(
+        (await landingPage.locator('[data-testid="share-token-value"]').inputValue()) === viewerToken,
+        'Viewer landing page did not show the share token',
+      );
+      expect(
+        ((await landingPage.locator('[data-testid="share-server-url"]').textContent()) ?? '').trim() === server.url,
+        `Viewer landing server URL mismatch: ${await landingPage.locator('[data-testid="share-server-url"]').textContent()}`,
+      );
+      const viewerExpiresAt = await landingPage.locator('[data-testid="share-expires"]').getAttribute('data-expires');
+      expect(
+        Boolean(viewerExpiresAt) && Date.parse(viewerExpiresAt) - Date.now() > 6 * 24 * 60 * 60 * 1000,
+        `Viewer landing expiry is missing or too soon: ${viewerExpiresAt}`,
+      );
+      expect(
+        ((await landingPage.locator('[data-testid="share-expires"]').textContent()) ?? '').trim().startsWith('Expires '),
+        'Viewer landing page did not format its expiry',
+      );
+      const instructions = await landingPage.locator('[data-testid="share-instructions"]').innerText();
+      expect(
+        instructions.includes('Sync drawer') && instructions.includes('Bearer token') && instructions.includes('shared out of band'),
+        `Viewer landing setup instructions are incomplete: ${instructions}`,
+      );
+      const viewerLandingText = await landingPage.locator('body').innerText();
+      expect(!viewerLandingText.includes(passphrase), 'Viewer landing page leaked the notebook passphrase');
+      expect(!viewerLandingText.includes('The Hobbit'), 'Viewer landing page leaked notebook plaintext');
+
+      await landingPage.bringToFront();
+      await landingPage.locator('[data-testid="share-token-copy"]').click();
+      await waitFor(async () => {
+        const status = (await landingPage.locator('[data-testid="share-copy-status"]').textContent()) ?? '';
+        return status.includes('Share token copied.') || status.includes('Copy failed. The token is selected');
+      }, 'landing share token copy did not report success or select the token as a fallback');
+      const landingCopySelection = await landingPage.evaluate(() => {
+        const input = document.getElementById('share-token-value');
+        return { value: input.value, start: input.selectionStart, end: input.selectionEnd };
+      });
+      expect(
+        landingCopySelection.value === viewerToken &&
+          landingCopySelection.start === 0 &&
+          landingCopySelection.end === viewerToken.length,
+        `landing token copy did not select the full token: ${JSON.stringify(landingCopySelection)}`,
+      );
+
+      const viewerMeta = await sharingCall(`/v1/notebooks/${notebookId}`, { token: viewerToken });
+      expect(viewerMeta.status === 200 && viewerMeta.body.revision === 1, `Viewer share GET metadata failed: ${viewerMeta.text}`);
+      const viewerLatest = await sharingCall(`/v1/notebooks/${notebookId}/latest`, { token: viewerToken });
+      expect(
+        viewerLatest.status === 200 && JSON.stringify(viewerLatest.body.envelope) === JSON.stringify(ownerEnvelope),
+        `Viewer share GET latest did not return the owner's real encrypted envelope: ${viewerLatest.text}`,
+      );
+      const viewerPut = await sharingCall(`/v1/notebooks/${notebookId}`, {
+        method: 'PUT',
+        token: viewerToken,
+        body: { baseRevision: 1, deviceId: 'e2e-share-viewer-device', envelope: ownerEnvelope },
+      });
+      expect(viewerPut.status === 403, `Viewer share token PUT should be forbidden: ${viewerPut.text}`);
+      expect(
+        (await sharingCall(`/v1/notebooks/${notebookId}`, { token: viewerToken })).body.revision === 1,
+        'Viewer share token PUT changed the stored revision',
+      );
+      const viewerApiMe = await sharingCall('/api/me', { token: viewerToken });
+      expect(viewerApiMe.status === 401, `share token must not be accepted by /api/me: ${viewerApiMe.text}`);
+
+      await ownerPage.bringToFront();
+      await ownerPage.locator('[data-testid="share-link-role"]').selectOption('editor');
+      await ownerPage.locator('[data-testid="share-link-expires"]').selectOption('1');
+      await ownerPage.locator('[data-testid="share-link-create"]').click();
+      const editorUrl = await waitFor(async () => {
+        const value = await ownerPage.locator('[data-testid="share-link-url"]').inputValue().catch(() => '');
+        return value && value !== viewerUrl && value.startsWith(`${server.url}/share/`) ? value : null;
+      }, 'Editor share link did not appear after creation');
+      await waitFor(
+        async () => ((await ownerPage.locator('[data-testid="accounts-status"]').textContent()) ?? '').includes('Share link created for role editor.'),
+        'Editor share link creation did not report success',
+      );
+      const editorToken = new URL(editorUrl).pathname.slice('/share/'.length);
+      expect(editorToken.length >= 40 && editorToken !== viewerToken, `Editor share token is missing or repeated: ${editorToken}`);
+      await waitFor(
+        async () => (await ownerPage.locator('[data-testid^="share-link-row-"]').count()) === 2,
+        'share link list did not refresh to two links',
+      );
+      const editorRow = ownerPage.locator('[data-testid^="share-link-row-"][data-role="editor"][data-status="active"]');
+      await editorRow.waitFor();
+      const editorRowId = (await editorRow.getAttribute('data-testid')).slice('share-link-row-'.length);
+      expect(editorRowId !== viewerRowId, 'Viewer and Editor share links reused the same id');
+      const listUiText = await ownerPage.locator('[data-testid="share-link-list"]').innerText();
+      expect(
+        !listUiText.includes(viewerToken) && !listUiText.includes(editorToken),
+        'the UI share link list exposed a plaintext token',
+      );
+      expect(
+        listUiText.includes('Viewer: read-only') && listUiText.includes('Editor: can edit') && listUiText.includes('active'),
+        `the UI share link list is missing roles or statuses: ${listUiText}`,
+      );
+
+      const ownerList = await sharingCall(`/api/notebooks/${notebookId}/share-links`, { token: ownerToken });
+      expect(ownerList.status === 200 && ownerList.body.links.length === 2, `owner share link list failed: ${ownerList.text}`);
+      const listedRoles = ownerList.body.links.map((link) => link.role).sort().join(',');
+      expect(listedRoles === 'editor,viewer', `owner share link list has wrong roles: ${ownerList.text}`);
+      expect(
+        ownerList.body.links.every((link) => !('token' in link) && !('tokenHash' in link) && !('url' in link)),
+        `owner share link list exposed token material: ${ownerList.text}`,
+      );
+      expect(
+        !ownerList.text.includes(viewerToken) && !ownerList.text.includes(editorToken),
+        'owner share link API exposed a plaintext token',
+      );
+
+      await setChildWidth(ownerPage, ownerWindowId, 1024, 'share owner');
+      await assertChildLayout(ownerPage, 1024, 'owner share panel with two links at 1024');
+      await setChildWidth(ownerPage, ownerWindowId, 1440, 'share owner');
+      await assertChildLayout(ownerPage, 1440, 'owner share panel with two links at 1440');
+
+      const editorEnvelope = encryptSnapshot(
+        nb.exportSyncSnapshot(notebookId),
+        deriveSyncKey(passphrase, notebookId),
+        notebookId,
+      );
+      const editorPut = await sharingCall(`/v1/notebooks/${notebookId}`, {
+        method: 'PUT',
+        token: editorToken,
+        body: { baseRevision: 1, deviceId: 'e2e-share-editor-device', envelope: editorEnvelope },
+      });
+      expect(
+        editorPut.status === 200 && editorPut.body.revision === 2,
+        `Editor share token PUT should store revision 2: ${editorPut.text}`,
+      );
+      const editorLatest = await sharingCall(`/v1/notebooks/${notebookId}/latest`, { token: editorToken });
+      expect(
+        editorLatest.status === 200 &&
+          editorLatest.body.revision === 2 &&
+          JSON.stringify(editorLatest.body.envelope) === JSON.stringify(editorEnvelope),
+        `Editor share token did not read back its encrypted envelope: ${editorLatest.text}`,
+      );
+      expect(
+        (await sharingCall(`/v1/notebooks/${notebookId}/latest`, { token: viewerToken })).body.revision === 2,
+        'Viewer share token did not see the later Editor revision',
+      );
+
+      syncDb = new DatabaseSync(sharingData);
+      syncDb.exec('PRAGMA busy_timeout = 5000;');
+      const shareRows = syncDb
+        .prepare(
+          'SELECT id, notebook_id, role, token_hash, created_by, created_at, expires_at, revoked_at FROM share_links WHERE notebook_id = ? ORDER BY created_at, id',
+        )
+        .all(notebookId);
+      expect(shareRows.length === 2, `share_links row count=${shareRows.length}`);
+      const viewerRowDb = shareRows.find((row) => row.id === viewerRowId);
+      const editorRowDb = shareRows.find((row) => row.id === editorRowId);
+      expect(Boolean(viewerRowDb && editorRowDb), `stored share link ids mismatch: ${JSON.stringify(shareRows)}`);
+      expect(
+        viewerRowDb.role === 'viewer' &&
+          editorRowDb.role === 'editor' &&
+          viewerRowDb.notebook_id === notebookId &&
+          editorRowDb.notebook_id === notebookId,
+        `stored share link roles mismatch: ${JSON.stringify(shareRows)}`,
+      );
+      expect(
+        viewerRowDb.token_hash === sha256(viewerToken) && editorRowDb.token_hash === sha256(editorToken),
+        'share_links did not store the SHA-256 hashes of the two tokens',
+      );
+      expect(
+        shareRows.every((row) => /^[0-9a-f]{64}$/.test(row.token_hash)),
+        'share token hashes are not 64-character hex strings',
+      );
+      expect(
+        shareRows.every((row) => row.created_by === ownerId),
+        `share link creator mismatch: ${JSON.stringify(shareRows)}`,
+      );
+      expect(Boolean(viewerRowDb.expires_at && editorRowDb.expires_at), 'created share links should have expiries');
+      expect(shareRows.every((row) => row.revoked_at === null), 'new share links should not be revoked');
+      const shareRowsText = JSON.stringify(shareRows);
+      expect(
+        !shareRowsText.includes(viewerToken) && !shareRowsText.includes(editorToken),
+        'share_links stored a plaintext token',
+      );
+
+      await ownerPage.bringToFront();
+      await ownerPage.locator(`[data-testid="share-link-revoke-${editorRowId}"]`).click();
+      await waitFor(
+        async () => (await ownerPage.locator(`[data-testid="share-link-row-${editorRowId}"]`).getAttribute('data-status')) === 'revoked',
+        'revoking the Editor link did not refresh its list row to revoked',
+      );
+      await waitFor(
+        async () => ((await ownerPage.locator('[data-testid="accounts-status"]').textContent()) ?? '').includes('Revoked the editor share link.'),
+        'Editor share link revocation did not report success',
+      );
+      expect(
+        (await ownerPage.locator(`[data-testid="share-link-revoke-${editorRowId}"]`).count()) === 0,
+        'a revoked share link still shows a Revoke button',
+      );
+      expect(
+        (await ownerPage.locator(`[data-testid="share-link-row-${viewerRowId}"]`).getAttribute('data-status')) === 'active',
+        'revoking the Editor link changed the Viewer link status',
+      );
+
+      const revokedMeta = await sharingCall(`/v1/notebooks/${notebookId}`, { token: editorToken });
+      expect(revokedMeta.status === 401, `revoked Editor share token should get 401: ${revokedMeta.text}`);
+      const revokedLatest = await sharingCall(`/v1/notebooks/${notebookId}/latest`, { token: editorToken });
+      expect(revokedLatest.status === 401, `revoked Editor share token latest should get 401: ${revokedLatest.text}`);
+      const viewerAfterRevoke = await sharingCall(`/v1/notebooks/${notebookId}/latest`, { token: viewerToken });
+      expect(
+        viewerAfterRevoke.status === 200 && viewerAfterRevoke.body.revision === 2,
+        'revoking the Editor link should leave the active Viewer link working',
+      );
+
+      const revokedLanding = await sharingCall(new URL(editorUrl).pathname);
+      expect(
+        revokedLanding.status === 410 &&
+          revokedLanding.text.includes('data-testid="share-unavailable"') &&
+          revokedLanding.text.includes('data-reason="revoked"') &&
+          !revokedLanding.text.includes(editorToken),
+        `revoked share landing response is wrong: status=${revokedLanding.status}`,
+      );
+      await landingPage.bringToFront();
+      const revokedNavigation = await landingPage.goto(editorUrl, { waitUntil: 'load', timeout: 30000 });
+      expect(
+        Boolean(revokedNavigation) && revokedNavigation.status() === 410,
+        `revoked share landing navigation status=${revokedNavigation ? revokedNavigation.status() : 'none'}`,
+      );
+      await landingPage.waitForSelector('[data-testid="share-unavailable"]', { timeout: 20000 });
+      expect(
+        (await landingPage.locator('[data-testid="share-unavailable"]').getAttribute('data-reason')) === 'revoked',
+        'revoked share landing page did not mark the revoked reason',
+      );
+      const revokedLandingText = await landingPage.locator('body').innerText();
+      expect(revokedLandingText.includes('revoked'), `revoked share landing page has unclear copy: ${revokedLandingText}`);
+      expect((await landingPage.locator('[data-testid="share-expired"]').count()) === 1, 'revoked share landing page is missing its unavailable marker');
+      expect(!revokedLandingText.includes(editorToken), 'revoked share landing page exposed its token');
+
+      const finalList = await sharingCall(`/api/notebooks/${notebookId}/share-links`, { token: ownerToken });
+      expect(finalList.status === 200 && finalList.body.links.length === 2, `final share link list failed: ${finalList.text}`);
+      const revokedSummary = finalList.body.links.find((link) => link.id === editorRowId);
+      const activeSummary = finalList.body.links.find((link) => link.id === viewerRowId);
+      expect(revokedSummary?.status === 'revoked' && Boolean(revokedSummary.revokedAt), `revoked summary mismatch: ${finalList.text}`);
+      expect(activeSummary?.status === 'active' && activeSummary.revokedAt === null, `active summary mismatch: ${finalList.text}`);
+      const finalEditorRow = syncDb.prepare('SELECT revoked_at FROM share_links WHERE id = ?').get(editorRowId);
+      expect(Boolean(finalEditorRow?.revoked_at), 'share_links did not persist revoked_at for the revoked Editor link');
+
+      return {
+        serverUrl: server.url,
+        notebookId,
+        owner: { id: ownerId, username: ownerName },
+        links: 2,
+        viewer: {
+          id: viewerRowId,
+          role: 'viewer',
+          getStatus: viewerMeta.status,
+          latestRevision: viewerLatest.body.revision,
+          putStatus: viewerPut.status,
+          apiMeStatus: viewerApiMe.status,
+        },
+        editor: {
+          id: editorRowId,
+          role: 'editor',
+          putStatus: editorPut.status,
+          latestRevision: editorLatest.body.revision,
+          revokedTokenStatus: revokedMeta.status,
+          revokedLandingStatus: revokedNavigation.status(),
+        },
+        landingWindow: true,
+        landingShowedRoleNotebookToken: true,
+        instructionsVerified: true,
+        copyReported: viewerCopyStatus.includes('Share link copied.') || viewerCopyError.includes('Copy failed.'),
+        tokenHashesAtRest: true,
+        revokedThroughUi: true,
+        layoutWidths: [1024, 1440],
+      };
+    } finally {
+      await closeChildWindow(landingPage, landingWindowId);
+      await closeChildWindow(ownerPage, ownerWindowId);
       try {
         syncDb?.close();
       } catch {}

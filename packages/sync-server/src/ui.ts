@@ -658,6 +658,13 @@ export const accountsUiHtml = `<!doctype html>
       font-size: 0.9rem;
     }
 
+    .share-panel h4 {
+      margin: 1.35rem 0 0.35rem;
+      font-family: var(--serif);
+      font-size: 1.1rem;
+      font-weight: 600;
+    }
+
     .site-footer {
       inline-size: min(100%, 78rem);
       margin-inline: auto;
@@ -886,6 +893,46 @@ export const accountsUiHtml = `<!doctype html>
                 </div>
               </div>
             </section>
+
+            <section id="share-links-panel" class="invite-panel share-panel" aria-labelledby="share-links-heading" data-testid="share-links-panel" hidden>
+              <h3 id="share-links-heading">Share links</h3>
+              <p class="section-copy">Create a bearer link for this notebook. Viewer links are read-only. Editor links can read and upload encrypted snapshots. The notebook passphrase is still shared out of band.</p>
+              <form id="share-link-form" class="invite-form" method="post" action="/api/notebooks" aria-labelledby="share-links-heading" data-testid="share-link-form">
+                <div class="field">
+                  <label for="share-link-role">Access for this link</label>
+                  <select id="share-link-role" data-testid="share-link-role" name="role" autocomplete="off">
+                    <option value="viewer">Viewer: read-only</option>
+                    <option value="editor">Editor: can edit</option>
+                  </select>
+                  <p class="field-hint">Viewer links can read ciphertext and metadata. Editor links can also upload encrypted snapshots.</p>
+                </div>
+                <div class="field">
+                  <label for="share-link-expires">Link expiry</label>
+                  <select id="share-link-expires" data-testid="share-link-expires" name="expiresInDays" autocomplete="off">
+                    <option value="7" selected>7 days</option>
+                    <option value="1">1 day</option>
+                    <option value="never">Never expires</option>
+                  </select>
+                  <p class="field-hint">Expired and revoked links stop working. The default is 7 days.</p>
+                </div>
+                <button id="share-link-create" class="btn btn-primary" type="submit" data-testid="share-link-create">Create share link</button>
+              </form>
+              <div id="share-link-result" class="invite-result" data-testid="share-link-result" hidden>
+                <p id="share-link-created-status" class="invite-note" data-testid="share-link-created-status"></p>
+                <div class="field">
+                  <label for="share-link-url">Share link</label>
+                  <div class="token-row">
+                    <input id="share-link-url" class="mono-input" data-testid="share-link-url" type="text" readonly autocomplete="off" spellcheck="false">
+                    <button id="share-link-copy" class="btn btn-small" type="button" data-testid="share-link-copy">Copy link</button>
+                  </div>
+                  <p class="field-hint">Copy this link now. The token is shown only once and cannot be recovered from the list.</p>
+                </div>
+              </div>
+              <h4>Existing links</h4>
+              <p id="share-link-loading" class="empty-state" data-testid="share-link-loading" hidden>Loading share links...</p>
+              <p id="share-link-empty" class="empty-state" data-testid="share-link-empty">No share links yet.</p>
+              <ul id="share-link-list" class="member-list" data-testid="share-link-list" aria-label="Share links"></ul>
+            </section>
           </section>
         </div>
       </section>
@@ -914,7 +961,11 @@ export const accountsUiHtml = `<!doctype html>
         members: [],
         loadingMembers: false,
         invite: null,
-        membersRequest: 0
+        membersRequest: 0,
+        shareLinks: [],
+        shareLinksLoading: false,
+        shareLinkResult: null,
+        shareLinksRequest: 0
       };
 
       function byId(id) {
@@ -960,7 +1011,19 @@ export const accountsUiHtml = `<!doctype html>
         inviteResult: byId('invite-result'),
         inviteCode: byId('invite-code'),
         inviteCopy: byId('invite-copy'),
-        inviteExpires: byId('invite-expires')
+        inviteExpires: byId('invite-expires'),
+        shareLinksPanel: byId('share-links-panel'),
+        shareLinkForm: byId('share-link-form'),
+        shareLinkRole: byId('share-link-role'),
+        shareLinkExpires: byId('share-link-expires'),
+        shareLinkCreate: byId('share-link-create'),
+        shareLinkResult: byId('share-link-result'),
+        shareLinkCreatedStatus: byId('share-link-created-status'),
+        shareLinkUrl: byId('share-link-url'),
+        shareLinkCopy: byId('share-link-copy'),
+        shareLinkLoading: byId('share-link-loading'),
+        shareLinkEmpty: byId('share-link-empty'),
+        shareLinkList: byId('share-link-list')
       };
 
       function readStoredToken() {
@@ -1049,6 +1112,13 @@ export const accountsUiHtml = `<!doctype html>
         return data;
       }
 
+      function resetShareLinks() {
+        state.shareLinks = [];
+        state.shareLinksLoading = false;
+        state.shareLinkResult = null;
+        state.shareLinksRequest += 1;
+      }
+
       function clearSession() {
         state.token = '';
         state.user = null;
@@ -1058,6 +1128,7 @@ export const accountsUiHtml = `<!doctype html>
         state.loadingMembers = false;
         state.invite = null;
         state.membersRequest += 1;
+        resetShareLinks();
         storeToken(null);
       }
 
@@ -1100,6 +1171,12 @@ export const accountsUiHtml = `<!doctype html>
         ui.notebookEmpty.hidden = false;
         ui.sessionToken.value = '';
         ui.signedInUsername.textContent = '';
+        ui.shareLinksPanel.hidden = true;
+        ui.shareLinkUrl.value = '';
+        ui.shareLinkCreatedStatus.textContent = '';
+        ui.shareLinkList.replaceChildren();
+        ui.shareLinkRole.value = 'viewer';
+        ui.shareLinkExpires.value = '7';
       }
 
       function selectedMembership() {
@@ -1129,12 +1206,14 @@ export const accountsUiHtml = `<!doctype html>
             state.members = [];
             state.invite = null;
             state.loadingMembers = true;
+            resetShareLinks();
             renderNotebooks();
             renderNotebookSelection();
             renderInvite();
             setError('');
             setStatus('');
             loadMembers();
+            loadShareLinks();
           });
           item.append(button);
           ui.notebookList.append(item);
@@ -1154,6 +1233,81 @@ export const accountsUiHtml = `<!doctype html>
         ui.inviteResult.hidden = false;
         ui.inviteCode.value = state.invite.code;
         ui.inviteExpires.textContent = 'Expires ' + formatDate(state.invite.expiresAt) + '. Single use.';
+      }
+
+      function shareRoleLabel(role) {
+        if (role === 'viewer') return 'Viewer: read-only';
+        if (role === 'editor') return 'Editor: can edit';
+        return roleName(role);
+      }
+
+      function shareExpiryText(link) {
+        return link.expiresAt ? 'Expires ' + formatDate(link.expiresAt) : 'Never expires';
+      }
+
+      function renderShareLinks() {
+        var selected = selectedMembership();
+        var isOwner = Boolean(selected && selected.role === 'owner');
+        ui.shareLinksPanel.hidden = !isOwner;
+        if (!isOwner) {
+          resetShareLinks();
+          ui.shareLinkList.replaceChildren();
+          ui.shareLinkResult.hidden = true;
+          ui.shareLinkUrl.value = '';
+          ui.shareLinkCreatedStatus.textContent = '';
+          ui.shareLinkLoading.hidden = true;
+          ui.shareLinkEmpty.hidden = true;
+          return;
+        }
+        if (state.shareLinkResult) {
+          ui.shareLinkResult.hidden = false;
+          ui.shareLinkUrl.value = state.shareLinkResult.url;
+          var expiryNote = state.shareLinkResult.expiresAt
+            ? ' Expires ' + formatDate(state.shareLinkResult.expiresAt) + '.'
+            : ' Never expires.';
+          ui.shareLinkCreatedStatus.textContent =
+            'Share link created for role ' + state.shareLinkResult.role + '.' + expiryNote +
+            ' Copy it now: the token is shown only once.';
+        } else {
+          ui.shareLinkResult.hidden = true;
+          ui.shareLinkUrl.value = '';
+          ui.shareLinkCreatedStatus.textContent = '';
+        }
+        ui.shareLinkLoading.hidden = !state.shareLinksLoading;
+        ui.shareLinkEmpty.hidden = state.shareLinksLoading || state.shareLinks.length > 0;
+        ui.shareLinkList.replaceChildren();
+        if (state.shareLinksLoading) return;
+        state.shareLinks.forEach(function (link) {
+          var item = document.createElement('li');
+          item.className = 'member-row';
+          item.setAttribute('data-testid', 'share-link-row-' + link.id);
+          item.setAttribute('data-role', link.role);
+          item.setAttribute('data-status', link.status);
+          var identity = makeNode('div', 'member-identity');
+          identity.append(makeNode('span', 'member-name', shareRoleLabel(link.role)));
+          var meta = makeNode('span', 'member-meta');
+          meta.append(
+            makeNode('span', '', 'Status: ' + link.status),
+            makeNode('span', '', shareExpiryText(link)),
+            makeNode('span', '', 'Created ' + formatDate(link.createdAt))
+          );
+          if (link.revokedAt) meta.append(makeNode('span', '', 'Revoked ' + formatDate(link.revokedAt)));
+          identity.append(meta);
+          item.append(identity);
+          if (link.status === 'active') {
+            var controls = makeNode('div', 'member-controls');
+            var revoke = makeNode('button', 'btn btn-small btn-danger', 'Revoke');
+            revoke.type = 'button';
+            revoke.setAttribute('data-testid', 'share-link-revoke-' + link.id);
+            revoke.setAttribute('aria-label', 'Revoke ' + link.role + ' share link');
+            revoke.addEventListener('click', function () {
+              revokeShareLink(link, revoke);
+            });
+            controls.append(revoke);
+            item.append(controls);
+          }
+          ui.shareLinkList.append(item);
+        });
       }
 
       function renderMembers() {
@@ -1234,10 +1388,13 @@ export const accountsUiHtml = `<!doctype html>
           ui.invitePanel.hidden = true;
           ui.inviteResult.hidden = true;
           ui.inviteCode.value = '';
+          resetShareLinks();
+          renderShareLinks();
           return;
         }
         ui.selectedNotebookId.textContent = selected.notebookId;
         renderMembers();
+        renderShareLinks();
       }
 
       function renderSignedIn() {
@@ -1271,6 +1428,35 @@ export const accountsUiHtml = `<!doctype html>
         }
       }
 
+      async function loadShareLinks() {
+        var notebookId = state.selectedId;
+        var selected = selectedMembership();
+        if (!notebookId || !selected || selected.role !== 'owner') {
+          state.shareLinks = [];
+          state.shareLinksLoading = false;
+          renderShareLinks();
+          return false;
+        }
+        var request = ++state.shareLinksRequest;
+        state.shareLinksLoading = true;
+        renderShareLinks();
+        try {
+          var data = await api('/api/notebooks/' + encodeURIComponent(notebookId) + '/share-links');
+          if (request !== state.shareLinksRequest || state.selectedId !== notebookId) return false;
+          state.shareLinks = Array.isArray(data.links) ? data.links : [];
+          state.shareLinksLoading = false;
+          renderShareLinks();
+          return true;
+        } catch (error) {
+          if (request !== state.shareLinksRequest) return false;
+          state.shareLinksLoading = false;
+          state.shareLinks = [];
+          renderShareLinks();
+          handleRequestError(error);
+          return false;
+        }
+      }
+
       async function refreshMe() {
         var data = await api('/api/me');
         state.user = data.user;
@@ -1284,11 +1470,12 @@ export const accountsUiHtml = `<!doctype html>
             state.members = [];
             state.invite = null;
             state.membersRequest += 1;
+            resetShareLinks();
           }
           state.selectedId = next;
         }
         renderSignedIn();
-        if (state.selectedId) await loadMembers();
+        if (state.selectedId) await Promise.all([loadMembers(), loadShareLinks()]);
       }
 
       async function copyField(input, successMessage) {
@@ -1341,6 +1528,46 @@ export const accountsUiHtml = `<!doctype html>
         });
       }
 
+      async function createShareLink() {
+        await run(ui.shareLinkCreate, async function () {
+          var notebookId = state.selectedId;
+          if (!notebookId) return;
+          var expiresInDays = ui.shareLinkExpires.value === 'never' ? null : Number(ui.shareLinkExpires.value);
+          var created = await api('/api/notebooks/' + encodeURIComponent(notebookId) + '/share-links', {
+            method: 'POST',
+            body: { role: ui.shareLinkRole.value, expiresInDays: expiresInDays }
+          });
+          if (state.selectedId !== notebookId) return;
+          state.shareLinkResult = {
+            id: created.id,
+            role: created.role,
+            expiresAt: created.expiresAt,
+            url: new URL(created.url, window.location.origin).href
+          };
+          renderShareLinks();
+          var refreshed = await loadShareLinks();
+          if (refreshed && state.selectedId === notebookId) {
+            setStatus('Share link created for role ' + created.role + '. Copy it now; the token is shown only once.');
+          }
+        });
+      }
+
+      async function revokeShareLink(link, button) {
+        await run(button, async function () {
+          var notebookId = state.selectedId;
+          if (!notebookId) return;
+          await api('/api/notebooks/' + encodeURIComponent(notebookId) + '/share-links/' + encodeURIComponent(link.id), {
+            method: 'DELETE'
+          });
+          if (state.selectedId !== notebookId) return;
+          if (state.shareLinkResult && state.shareLinkResult.id === link.id) state.shareLinkResult = null;
+          var refreshed = await loadShareLinks();
+          if (refreshed && state.selectedId === notebookId) {
+            setStatus('Revoked the ' + link.role + ' share link.');
+          }
+        });
+      }
+
       ui.registerForm.addEventListener('submit', function (event) {
         event.preventDefault();
         run(ui.registerSubmit, async function () {
@@ -1356,6 +1583,7 @@ export const accountsUiHtml = `<!doctype html>
           state.selectedId = null;
           state.members = [];
           state.invite = null;
+          resetShareLinks();
           ui.registerPassword.value = '';
           ui.loginPassword.value = '';
           await refreshMe();
@@ -1378,6 +1606,7 @@ export const accountsUiHtml = `<!doctype html>
           state.selectedId = null;
           state.members = [];
           state.invite = null;
+          resetShareLinks();
           ui.registerPassword.value = '';
           ui.loginPassword.value = '';
           await refreshMe();
@@ -1406,6 +1635,7 @@ export const accountsUiHtml = `<!doctype html>
           state.selectedId = membership.notebookId;
           state.members = [];
           state.invite = null;
+          resetShareLinks();
           ui.claimNotebookId.value = '';
           await refreshMe();
           setStatus('Notebook ' + membership.notebookId + ' is now owned by you.');
@@ -1420,6 +1650,7 @@ export const accountsUiHtml = `<!doctype html>
           state.selectedId = membership.notebookId;
           state.members = [];
           state.invite = null;
+          resetShareLinks();
           ui.acceptCode.value = '';
           await refreshMe();
           setStatus('Invitation accepted. Your role in ' + membership.notebookId + ' is ' + membership.role + '.');
@@ -1447,6 +1678,13 @@ export const accountsUiHtml = `<!doctype html>
       });
       ui.inviteCopy.addEventListener('click', function () {
         copyField(ui.inviteCode, 'Invitation code copied.');
+      });
+      ui.shareLinkCopy.addEventListener('click', function () {
+        copyField(ui.shareLinkUrl, 'Share link copied.');
+      });
+      ui.shareLinkForm.addEventListener('submit', function (event) {
+        event.preventDefault();
+        createShareLink();
       });
 
       async function boot() {

@@ -10,7 +10,7 @@ function usage(): string {
     '',
     'Environment: ENDPAPER_SYNC_TOKEN sets the optional bearer token.',
     'Tokens file format: {"token": "*"} or {"token": ["notebook-id", ...]}',
-    'Accounts: --accounts enables users, sessions, invitations, per-notebook roles, and the UI at /ui.',
+    'Accounts: --accounts enables users, sessions, invitations, per-notebook roles, share links, and the UI at /ui.',
   ].join('\n');
 }
 
@@ -124,7 +124,7 @@ async function main(): Promise<void> {
   if (serverOptions.tls) console.log('TLS enabled.');
   if (serverOptions.token) console.log('Global bearer token enabled for /v1 endpoints.');
   if (serverOptions.tokens) console.log(`Scoped tokens loaded: ${Object.keys(serverOptions.tokens).length}.`);
-  if (serverOptions.accounts) console.log(`Accounts enabled. Open ${handle.url}/ui to manage users, notebooks, and roles.`);
+  if (serverOptions.accounts) console.log(`Accounts enabled. Open ${handle.url}/ui to manage users, notebooks, roles, and share links.`);
   const shutdown = () => {
     void handle.close().then(() => process.exit(0));
   };
