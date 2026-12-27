@@ -224,6 +224,55 @@ describe('MCP server', () => {
     expect(created.entity.fields.nextTask).toBe('task-library');
   });
 
+  it('returns computed formula and rollup fields from reads and rejects writes to them', async () => {
+    nb.updateTagSchema('book', [
+      ...nb.getTag('book')!.fields,
+      { key: 'doubleRating', label: 'Double rating', type: 'formula', formula: 'rating * 2' },
+    ]);
+    nb.updateTagSchema('task', [
+      ...nb.getTag('task')!.fields,
+      { key: 'book', label: 'Book', type: 'relation', targetTag: 'book' },
+      {
+        key: 'bookRating',
+        label: 'Book rating',
+        type: 'rollup',
+        rollup: { relationKey: 'book', fieldKey: 'rating', aggregate: 'avg' },
+      },
+    ]);
+    nb.updateEntityFields('task-vet', { book: 'book-hobbit' });
+    const client = await connect('codex');
+
+    const tags = await call(client, 'list_tags');
+    expect(tags.tags.find((tag: { name: string }) => tag.name === 'book').fields).toContainEqual({
+      key: 'doubleRating',
+      label: 'Double rating',
+      type: 'formula',
+      formula: 'rating * 2',
+    });
+    const book = await call(client, 'get_entity', { id: 'book-hobbit' });
+    expect(book.entity.fields).toMatchObject({ rating: 4, doubleRating: 8 });
+    const books = await call(client, 'search_entities', { tag: 'book' });
+    expect(
+      books.entities.find((entity: { id: string }) => entity.id === 'book-hobbit').fields.doubleRating,
+    ).toBe(8);
+    const task = await call(client, 'get_entity', { id: 'task-vet' });
+    expect(task.entity.fields).toMatchObject({ book: 'book-hobbit', bookRating: 4 });
+
+    const rejected = await call(client, 'update_entity_fields', {
+      id: 'book-hobbit',
+      fields: { doubleRating: 99 },
+    });
+    expect(rejected.error).toMatch(/computed and read-only/);
+    expect(nb.getEntity('book-hobbit')?.fields.doubleRating).toBe(8);
+
+    const applied = await call(client, 'update_entity_fields', {
+      id: 'book-hobbit',
+      fields: { rating: 5 },
+    });
+    expect(applied.entity.fields.doubleRating).toBe(10);
+    expect((await call(client, 'get_entity', { id: 'task-vet' })).entity.fields.bookRating).toBe(5);
+  });
+
   it('fails fast when the connection is not registered', () => {
     const result = spawnSync(process.execPath, [cliPath, '--notebook', file, '--connection', 'ghost'], {
       encoding: 'utf8',

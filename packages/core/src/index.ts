@@ -13,7 +13,17 @@ export {
   validatePatch,
   normalizeTagFields,
   sameJson,
+  withoutComputedFields,
 } from './schema.js';
+export {
+  ROLLUP_AGGREGATES,
+  isComputedField,
+  isComputedFieldType,
+  validateFormulaSyntax,
+  evaluateFormula,
+  deriveComputedFields,
+} from './computed.js';
+export type { FormulaSyntaxResult, ComputedEntityInput } from './computed.js';
 export { openDatabase, migrate, README_ROWS } from './db.js';
 export { deriveSyncKey, snapshotHash, encryptSnapshot, decryptSnapshot } from './sync.js';
 export { mergeSnapshots, type SnapshotMergeResult } from './sync-merge.js';

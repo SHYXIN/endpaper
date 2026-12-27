@@ -58,7 +58,12 @@ export function runInlineQuery(spec: InlineQuerySpec, entities: EntityRecord[], 
   const schema = tags.find((tag) => tag.name === spec.tag);
   const sortDef = spec.sort === 'name' ? undefined : schema?.fields.find((field) => field.key === spec.sort);
   const byName = spec.sort === 'name' || !sortDef;
-  const numeric = !byName && (sortDef?.type === 'number' || sortDef?.type === 'rating');
+  const numeric =
+    !byName &&
+    (sortDef?.type === 'number' ||
+      sortDef?.type === 'rating' ||
+      sortDef?.type === 'formula' ||
+      sortDef?.type === 'rollup');
   const needle = spec.filter.toLowerCase();
 
   const scoped = entities.filter((entity) => {

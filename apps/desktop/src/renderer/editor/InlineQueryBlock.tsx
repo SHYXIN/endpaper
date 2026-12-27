@@ -6,6 +6,7 @@ import { EditorContext } from './EditorContext';
 import { useI18n } from '../i18n';
 import { removeInlineQuery, updateInlineQuery } from './inlineQuery';
 import { tagAppearance } from '../tagAppearance';
+import { formatComputedValue, isComputedType } from '../computedDisplay';
 import { BlockGutterControls } from './BlockChrome';
 
 function stars(value: unknown): string {
@@ -20,6 +21,7 @@ function displayValue(
   missingLabel: string,
 ): string {
   if (value === null || value === undefined || value === '') return '—';
+  if (isComputedType(type)) return formatComputedValue(value);
   if (type === 'rating') return stars(value);
   if (type === 'checkbox') return value ? '✓' : '—';
   if (type === 'relation') {
@@ -241,8 +243,9 @@ export function InlineQueryBlock({ node, editor, getPos, updateAttributes }: Nod
                           typeof raw === 'string' &&
                           raw !== '' &&
                           !target;
+                        const computed = isComputedType(field.type);
                         return (
-                          <td key={field.key} className="iq-cell">
+                          <td key={field.key} className={`iq-cell${computed ? ' iq-cell-computed' : ''}`}>
                             {target ? (
                               <button
                                 type="button"
@@ -258,6 +261,13 @@ export function InlineQueryBlock({ node, editor, getPos, updateAttributes }: Nod
                               </button>
                             ) : missing ? (
                               <span className="relation-missing">{t('Missing entity')}</span>
+                            ) : computed ? (
+                              <span
+                                className="computed-value"
+                                data-testid={`inline-query-computed-${attrs.id}-${entity.id}-${field.key}`}
+                              >
+                                {displayValue(raw, field.type, ctx.entities, t('Missing entity'))}
+                              </span>
                             ) : (
                               displayValue(raw, field.type, ctx.entities, t('Missing entity'))
                             )}

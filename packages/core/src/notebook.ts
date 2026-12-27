@@ -6,6 +6,7 @@ import { openDatabase } from './db.js';
 import { attachmentText, parseAttachment } from './attachments.js';
 import { exportJson, exportMarkdown, type ExportSnapshot } from './export.js';
 import { parseInlineQuery } from './inline-query.js';
+import { deriveComputedFields, isComputedField } from './computed.js';
 import { parseMentions, renderMentions, type Backlink, type MentionRef, type OutgoingLink, type PageLinks } from './mentions.js';
 import { configureSync, disableSync, getSyncConfigView, setSyncAutoSync, syncNow } from './sync.js';
 import {
@@ -21,6 +22,7 @@ import {
   normalizeTagFields,
   sameJson,
   validatePatch,
+  withoutComputedFields,
 } from './schema.js';
 import type {
   Actor,
@@ -452,9 +454,14 @@ export class Notebook {
       const nextSchema: TagSchema = { ...existing, fields: nextFields };
       const oldEntities: Record<string, Record<string, unknown>> = {};
       const newEntities: Record<string, Record<string, unknown>> = {};
-      for (const entity of this.listEntities({ tag: name, limit: 100000 })) {
-        oldEntities[entity.id] = entity.fields;
-        newEntities[entity.id] = fieldsForTagChange(entity.fields, existing, nextSchema);
+      const storedRows = this.db
+        .prepare('SELECT id, fields_json FROM entities WHERE tag = ? ORDER BY id')
+        .all(name) as unknown as Array<{ id: string; fields_json: string }>;
+      for (const row of storedRows) {
+        const stored = parseJson<Record<string, unknown>>(row.fields_json) ?? {};
+        const oldFields = withoutComputedFields(existing, stored);
+        oldEntities[row.id] = oldFields;
+        newEntities[row.id] = fieldsForTagChange(oldFields, existing, nextSchema);
       }
       const oldValue = { fields: existing.fields, entities: oldEntities };
       const newValue = { fields: nextFields, entities: newEntities };
@@ -871,6 +878,18 @@ export class Notebook {
     for (const row of this.db.prepare('SELECT id, tag, fields_json FROM entities').all() as unknown as EntityRow[]) {
       entityRows.set(row.id, row);
     }
+    const storedFieldsByEntity = new Map<string, Record<string, unknown>>();
+    for (const [id, row] of entityRows) {
+      storedFieldsByEntity.set(id, parseJson<Record<string, unknown>>(row.fields_json) ?? {});
+    }
+    const derivedFieldsByEntity = deriveComputedFields(
+      [...entityRows.values()].map((row) => ({
+        id: row.id,
+        tag: row.tag,
+        fields: storedFieldsByEntity.get(row.id) ?? {},
+      })),
+      [...tagMap.values()],
+    );
     const entityNames = new Map(
       [...entityRows.keys()].flatMap((id) => {
         const block = all.get(id);
@@ -899,7 +918,9 @@ export class Notebook {
       for (const row of children.get(parentId) ?? []) {
         const entity = row.kind === 'attachment' || row.kind === 'divider' ? undefined : entityRows.get(row.id);
         if (entity) {
-          const fields = parseJson<Record<string, unknown>>(entity.fields_json) ?? {};
+          const stored = storedFieldsByEntity.get(row.id) ?? {};
+          const derived = derivedFieldsByEntity.get(row.id);
+          const fields = derived ? { ...stored, ...derived } : stored;
           const nameMatch = row.text.toLowerCase().includes(lower);
           let fieldMatch: { label: string; value: string } | null = null;
           for (const entry of searchFieldEntries(fields, tagMap.get(entity.tag), (id) => entityNames.get(id))) {
@@ -1215,7 +1236,10 @@ export class Notebook {
     };
     if (row.tag) {
       const entity = this.db.prepare('SELECT fields_json FROM entities WHERE id = ?').get(id) as { fields_json: string } | undefined;
-      snapshot.fields = entity ? parseJson<Record<string, unknown>>(entity.fields_json) ?? {} : defaultFieldsFor(this.getTagOrThrow(row.tag));
+      snapshot.fields = withoutComputedFields(
+        this.getTag(row.tag),
+        entity ? parseJson<Record<string, unknown>>(entity.fields_json) ?? {} : defaultFieldsFor(this.getTagOrThrow(row.tag)),
+      );
     }
     return snapshot;
   }
@@ -1350,6 +1374,38 @@ export class Notebook {
     };
   }
 
+  private attachDerivedFields(records: EntityRecord[], tags: TagSchema[]): EntityRecord[] {
+    if (records.length === 0) return records;
+    const derived = deriveComputedFields(
+      records.map((entity) => ({ id: entity.id, tag: entity.tag, fields: entity.fields })),
+      tags,
+    );
+    if (derived.size === 0) return records;
+    return records.map((entity) => {
+      const values = derived.get(entity.id);
+      return values ? { ...entity, fields: { ...entity.fields, ...values } } : entity;
+    });
+  }
+
+  private allDerivedValues(): Map<string, Record<string, number | null>> {
+    const rows = this.db.prepare('SELECT id, tag, fields_json FROM entities').all() as unknown as EntityRow[];
+    return deriveComputedFields(
+      rows.map((row) => ({
+        id: row.id,
+        tag: row.tag,
+        fields: parseJson<Record<string, unknown>>(row.fields_json) ?? {},
+      })),
+      this.listTags(),
+    );
+  }
+
+  private storedFields(entityId: string): Record<string, unknown> | null {
+    const row = this.db.prepare('SELECT fields_json FROM entities WHERE id = ?').get(entityId) as
+      | { fields_json: string }
+      | undefined;
+    return row ? (parseJson<Record<string, unknown>>(row.fields_json) ?? {}) : null;
+  }
+
   listEntities(filter: EntityFilter = {}): EntityRecord[] {
     const rows = this.db
       .prepare(
@@ -1357,7 +1413,10 @@ export class Notebook {
       )
       .all() as unknown as Array<{ id: string; tag: string; fields_json: string; name: string; position: number }>;
     const all = this.loadAllBlocks();
-    let entities = rows.map((row) => this.entityRowToRecord(row, all));
+    let entities = this.attachDerivedFields(
+      rows.map((row) => this.entityRowToRecord(row, all)),
+      this.listTags(),
+    );
     if (filter.tag) {
       const tag = normalizeTagName(filter.tag);
       entities = entities.filter((e) => e.tag === tag);
@@ -1366,7 +1425,9 @@ export class Notebook {
       const needle = filter.query.toLowerCase();
       entities = entities.filter((e) => {
         if (e.name.toLowerCase().includes(needle)) return true;
-        return Object.values(e.fields).some((v) => String(v).toLowerCase().includes(needle));
+        return Object.values(e.fields).some(
+          (v) => v !== null && v !== undefined && String(v).toLowerCase().includes(needle),
+        );
       });
     }
     if (filter.limit !== undefined) entities = entities.slice(0, Math.max(0, filter.limit));
@@ -1377,7 +1438,10 @@ export class Notebook {
     const row = this.db
       .prepare('SELECT e.id, e.tag, e.fields_json, b.text AS name, b.position FROM entities e JOIN blocks b ON b.id = e.id WHERE e.id = ?')
       .get(id) as unknown as { id: string; tag: string; fields_json: string; name: string; position: number } | undefined;
-    return row ? this.entityRowToRecord(row) : null;
+    if (!row) return null;
+    const record = this.entityRowToRecord(row);
+    const values = this.allDerivedValues().get(id);
+    return values ? { ...record, fields: { ...record.fields, ...values } } : record;
   }
 
   private assertRelationTarget(def: FieldDef, value: unknown): void {
@@ -1399,8 +1463,9 @@ export class Notebook {
     oldValue: TagChangeValue;
     newValue: TagChangeValue;
   } {
-    const oldFields = oldTag ? (this.getEntity(blockId)?.fields ?? null) : null;
     const oldSchema = oldTag ? (this.getTag(oldTag) ?? undefined) : undefined;
+    const storedOld = oldTag ? this.storedFields(blockId) : null;
+    const oldFields = storedOld && oldSchema ? withoutComputedFields(oldSchema, storedOld) : storedOld;
     const newSchema = newTag ? this.getTagOrThrow(newTag) : undefined;
     const nextFields = newSchema ? fieldsForTagChange(oldFields, oldSchema, newSchema) : null;
     if (newSchema && nextFields) this.assertRelationTargets(newSchema, nextFields);
@@ -1818,15 +1883,23 @@ export class Notebook {
             .run(op.targetId, snap.parentId, snap.position, snap.kind, snap.text, snap.tag);
           this.db
             .prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
-            .run(op.targetId, snap.tag, JSON.stringify(snap.fields ?? {}));
+            .run(
+              op.targetId,
+              snap.tag,
+              JSON.stringify(withoutComputedFields(this.getTag(snap.tag), snap.fields ?? {})),
+            );
         } else {
           this.db.prepare('DELETE FROM blocks WHERE id = ?').run(op.targetId);
         }
         break;
       }
       case 'update_field': {
-        const row = this.db.prepare('SELECT fields_json FROM entities WHERE id = ?').get(op.targetId) as { fields_json: string } | undefined;
+        const row = this.db
+          .prepare('SELECT tag, fields_json FROM entities WHERE id = ?')
+          .get(op.targetId) as { tag: string; fields_json: string } | undefined;
         if (!row) throw new Error(`Entity not found: ${op.targetId}`);
+        const targetDef = this.getTag(row.tag)?.fields.find((def) => def.key === op.field);
+        if (targetDef && isComputedField(targetDef)) break;
         const fields = parseJson<Record<string, unknown>>(row.fields_json) ?? {};
         fields[op.field ?? ''] = value;
         this.db.prepare('UPDATE entities SET fields_json = ? WHERE id = ?').run(JSON.stringify(fields), op.targetId);
@@ -1847,7 +1920,10 @@ export class Notebook {
             .prepare('INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)')
             .run(op.targetId, snap.parentId, snap.position, snap.kind, snap.text, snap.tag);
           if (snap.tag) {
-            const fields = snap.fields ?? defaultFieldsFor(this.getTagOrThrow(snap.tag));
+            const fields = withoutComputedFields(
+              this.getTag(snap.tag),
+              snap.fields ?? defaultFieldsFor(this.getTagOrThrow(snap.tag)),
+            );
             this.db
               .prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
               .run(op.targetId, snap.tag, JSON.stringify(fields));
@@ -1865,7 +1941,10 @@ export class Notebook {
           this.db.prepare('UPDATE blocks SET tag = ? WHERE id = ?').run(newTag, op.targetId);
           if (newTag) {
             const existing = this.db.prepare('SELECT id FROM entities WHERE id = ?').get(op.targetId) as { id: string } | undefined;
-            const fields = next.fields ?? defaultFieldsFor(this.getTagOrThrow(newTag));
+            const fields = withoutComputedFields(
+              this.getTagOrThrow(newTag),
+              next.fields ?? defaultFieldsFor(this.getTagOrThrow(newTag)),
+            );
             const fieldsJson = JSON.stringify(fields);
             if (existing) {
               this.db.prepare('UPDATE entities SET tag = ?, fields_json = ? WHERE id = ?').run(newTag, fieldsJson, op.targetId);
@@ -1904,7 +1983,11 @@ export class Notebook {
           if (snap.tag) {
             this.db
               .prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
-              .run(op.targetId, snap.tag, JSON.stringify(snap.fields ?? {}));
+              .run(
+                op.targetId,
+                snap.tag,
+                JSON.stringify(withoutComputedFields(this.getTag(snap.tag), snap.fields ?? {})),
+              );
           }
         }
         break;
@@ -1944,7 +2027,10 @@ export class Notebook {
               .prepare('INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)')
               .run(block.id, block.parentId, block.position, block.kind, block.text, block.tag);
             if (block.tag) {
-              const fields = block.fields ?? defaultFieldsFor(this.getTagOrThrow(block.tag));
+              const fields = withoutComputedFields(
+                this.getTag(block.tag),
+                block.fields ?? defaultFieldsFor(this.getTagOrThrow(block.tag)),
+              );
               this.db
                 .prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
                 .run(block.id, block.tag, JSON.stringify(fields));
@@ -1980,7 +2066,10 @@ export class Notebook {
               .prepare('INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)')
               .run(block.id, block.parentId, block.position, block.kind, block.text, block.tag);
             if (block.tag) {
-              const fields = block.fields ?? defaultFieldsFor(this.getTagOrThrow(block.tag));
+              const fields = withoutComputedFields(
+                this.getTag(block.tag),
+                block.fields ?? defaultFieldsFor(this.getTagOrThrow(block.tag)),
+              );
               this.db
                 .prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
                 .run(block.id, block.tag, JSON.stringify(fields));
@@ -2006,6 +2095,7 @@ export class Notebook {
           const base = snapshots[row.id] ?? (parseJson<Record<string, unknown>>(row.fields_json) ?? {});
           const next: Record<string, unknown> = {};
           for (const def of payload.fields) {
+            if (isComputedField(def)) continue;
             const val = base[def.key];
             if (val === undefined) next[def.key] = defaults[def.key];
             else {
@@ -2057,9 +2147,10 @@ export class Notebook {
           for (const entity of snapshot.entities) {
             const existing = this.db.prepare('SELECT id FROM blocks WHERE id = ?').get(entity.id);
             if (!existing) continue;
+            const fields = withoutComputedFields(this.getTag(snapshot.tag.name), entity.fields ?? {});
             this.db
               .prepare('INSERT OR REPLACE INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
-              .run(entity.id, snapshot.tag.name, JSON.stringify(entity.fields ?? {}));
+              .run(entity.id, snapshot.tag.name, JSON.stringify(fields));
           }
         }
         break;
@@ -2280,10 +2371,11 @@ export class Notebook {
       tag: row.tag,
     }));
     const entityRows = this.db.prepare('SELECT id, tag, fields_json FROM entities ORDER BY id').all() as unknown as EntityRow[];
+    const tagByEntity = new Map(tags.map((tag) => [tag.name, tag]));
     const entities = entityRows.map((row) => ({
       id: row.id,
       tag: row.tag,
-      fields: parseJson<Record<string, unknown>>(row.fields_json) ?? {},
+      fields: withoutComputedFields(tagByEntity.get(row.tag), parseJson<Record<string, unknown>>(row.fields_json) ?? {}),
     }));
     const opRows = this.db.prepare('SELECT * FROM op_log ORDER BY id').all() as unknown as OpRow[];
     const opLog = opRows.map((row) => ({
@@ -2336,9 +2428,11 @@ export class Notebook {
     }
     return this.tx(() => {
       this.db.exec('DELETE FROM entities; DELETE FROM blocks; DELETE FROM op_log; DELETE FROM connections; DELETE FROM tags;');
+      const snapshotTags = new Map<string, TagSchema>();
       const insertTag = this.db.prepare('INSERT INTO tags (name, icon, color, schema_json) VALUES (?, ?, ?, ?)');
       for (const tag of tags as TagSchema[]) {
         if (!tag || typeof tag.name !== 'string' || !Array.isArray(tag.fields)) throw new Error('Invalid tag in sync snapshot.');
+        snapshotTags.set(tag.name, tag);
         insertTag.run(tag.name, String(tag.icon ?? ''), String(tag.color ?? ''), JSON.stringify(tag.fields));
       }
       const insertBlock = this.db.prepare('INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)');
@@ -2380,7 +2474,8 @@ export class Notebook {
       const insertEntity = this.db.prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)');
       for (const entity of entities as Array<{ id: string; tag: string; fields: Record<string, unknown> }>) {
         if (!entity || typeof entity.id !== 'string' || typeof entity.tag !== 'string') throw new Error('Invalid entity in sync snapshot.');
-        insertEntity.run(entity.id, entity.tag, JSON.stringify(entity.fields ?? {}));
+        const fields = withoutComputedFields(snapshotTags.get(entity.tag), entity.fields ?? {});
+        insertEntity.run(entity.id, entity.tag, JSON.stringify(fields));
       }
       const insertOp = this.db.prepare(
         'INSERT INTO op_log (id, ts, actor_kind, actor_name, action, target_table, target_id, field, old_value, new_value, status, batch_id, revert_of, reverted_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',

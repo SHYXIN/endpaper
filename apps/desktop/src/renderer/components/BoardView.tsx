@@ -3,6 +3,7 @@ import type { EntityRecord, TagSchema } from '@endpaper/core';
 import { languageLocale, useI18n } from '../i18n';
 import type { SavedViewSnapshot } from '../savedViews';
 import { tagAppearance } from '../tagAppearance';
+import { formatComputedValue, isComputedType, isNumericFieldType } from '../computedDisplay';
 import { SavedViewsBar } from './SavedViewsBar';
 
 interface Props {
@@ -66,6 +67,7 @@ export function BoardView({ notebookPath, entities, schema, entityLookup, onOpen
       rows = entities.filter((entity) => {
         if (entity.name.toLowerCase().includes(needle)) return true;
         return Object.entries(entity.fields).some(([key, value]) => {
+          if (value === null || value === undefined) return false;
           const def = schema.fields.find((field) => field.key === key);
           const text =
             def?.type === 'relation' && typeof value === 'string' && value
@@ -76,7 +78,7 @@ export function BoardView({ notebookPath, entities, schema, entityLookup, onOpen
       });
     }
     const sortDef = effectiveSortField === 'name' ? null : columnFields.find((field) => field.key === effectiveSortField);
-    const numeric = sortDef?.type === 'number' || sortDef?.type === 'rating';
+    const numeric = isNumericFieldType(sortDef?.type);
     const factor = effectiveSortDirection === 'asc' ? 1 : -1;
     const valueOf = (entity: EntityRecord) => {
       if (effectiveSortField === 'name') return entity.name;
@@ -250,9 +252,12 @@ export function BoardView({ notebookPath, entities, schema, entityLookup, onOpen
                       {visibleExtraDefs.map((def, index) => {
                         const raw = entity.fields[def.key];
                         const isRelation = def.type === 'relation';
+                        const isComputed = isComputedType(def.type);
                         const target =
                           isRelation && typeof raw === 'string' && raw ? entityLookup.get(raw) : undefined;
-                        const display = isRelation
+                        const display = isComputed
+                          ? formatComputedValue(raw)
+                          : isRelation
                           ? raw === '' || raw === undefined || raw === null
                             ? '—'
                             : target
@@ -277,7 +282,18 @@ export function BoardView({ notebookPath, entities, schema, entityLookup, onOpen
                                 {target.name}
                               </button>
                             ) : (
-                              <span className={isRelation && raw ? 'relation-missing' : undefined}>{display}</span>
+                              <span
+                                className={
+                                  isComputed
+                                    ? 'computed-value'
+                                    : isRelation && raw
+                                      ? 'relation-missing'
+                                      : undefined
+                                }
+                                data-testid={isComputed ? `board-computed-${entity.id}-${def.key}` : undefined}
+                              >
+                                {display}
+                              </span>
                             )}
                           </span>
                         );

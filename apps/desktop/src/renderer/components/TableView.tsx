@@ -3,6 +3,7 @@ import type { EntityRecord, TagSchema } from '@endpaper/core';
 import { languageLocale, useI18n } from '../i18n';
 import type { SavedViewSnapshot } from '../savedViews';
 import { tagAppearance } from '../tagAppearance';
+import { formatComputedValue, isComputedType, isNumericFieldType } from '../computedDisplay';
 import { SavedViewsBar } from './SavedViewsBar';
 
 interface Props {
@@ -91,6 +92,7 @@ export function TableView({
       rows = rows.filter((entity) => {
         if (entity.name.toLowerCase().includes(needle)) return true;
         return Object.entries(entity.fields).some(([key, value]) => {
+          if (value === null || value === undefined) return false;
           const def = schema.fields.find((field) => field.key === key);
           const text =
             def?.type === 'relation' && typeof value === 'string' && value
@@ -105,7 +107,7 @@ export function TableView({
       if (effectiveSort.key === 'name') return entity.name;
       const def = schema.fields.find((f) => f.key === effectiveSort.key);
       const raw = entity.fields[effectiveSort.key];
-      if (def?.type === 'rating' || def?.type === 'number') return Number(raw) || 0;
+      if (isNumericFieldType(def?.type)) return Number(raw) || 0;
       if (def?.type === 'relation') {
         return typeof raw === 'string' && raw ? (entityLookup.get(raw)?.name ?? '') : '';
       }
@@ -113,7 +115,7 @@ export function TableView({
     };
     const numeric =
       effectiveSort.key !== 'name' &&
-      ['rating', 'number'].includes(schema.fields.find((f) => f.key === effectiveSort.key)?.type ?? '');
+      isNumericFieldType(schema.fields.find((f) => f.key === effectiveSort.key)?.type);
     return [...rows].sort((a, b) => {
       const av = valueOf(a);
       const bv = valueOf(b);
@@ -208,7 +210,7 @@ export function TableView({
               {visibleColumns.map((column) => {
                 const active = effectiveSort.key === column.key;
                 return (
-                  <th key={column.key} scope="col" data-type={column.type === 'number' || column.type === 'rating' ? 'number' : 'text'} aria-sort={active ? effectiveSort.dir : undefined}>
+                  <th key={column.key} scope="col" data-type={isNumericFieldType(column.type) ? 'number' : 'text'} aria-sort={active ? effectiveSort.dir : undefined}>
                     <button type="button" data-testid={`sort-${column.key}`} aria-description={t('Sortable')} onClick={() => toggleSort(column.key)}>
                       {column.label}
                       {active ? <span aria-hidden="true">{effectiveSort.dir === 'ascending' ? ' ↑' : ' ↓'}</span> : null}
@@ -226,6 +228,19 @@ export function TableView({
                 </td>
                 {visibleFields.map((def) => {
                   const value = entity.fields[def.key];
+                  if (isComputedType(def.type)) {
+                    return (
+                      <td key={def.key} className="cell-computed" data-field={def.key} data-computed-type={def.type}>
+                        <span
+                          className="computed-value"
+                          data-testid={`table-${entity.id}-${def.key}`}
+                          title={t('Computed field (read-only)')}
+                        >
+                          {formatComputedValue(value)}
+                        </span>
+                      </td>
+                    );
+                  }
                   if (def.type === 'relation') {
                     const raw = typeof value === 'string' ? value : '';
                     const target = raw ? entityLookup.get(raw) : undefined;

@@ -25,6 +25,10 @@
     "./links": {
       "types": "./dist/links.d.ts",
       "import": "./dist/links.js"
+    },
+    "./computed": {
+      "types": "./dist/computed.d.ts",
+      "import": "./dist/computed.js"
     }
   },
   "files": ["dist"],

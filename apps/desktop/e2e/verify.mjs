@@ -3398,6 +3398,582 @@ try {
     };
   });
 
+  await step('criterion 4d: formula and rollup fields derive values on read and update live', async () => {
+    const bookTagBefore = nb.getTag('book');
+    const taskTagBefore = nb.getTag('task');
+    expect(Boolean(bookTagBefore && taskTagBefore), '#book and #task are required before the computed-field check');
+    const bookSchemaBefore = JSON.stringify(bookTagBefore.fields);
+    const taskSchemaBefore = JSON.stringify(taskTagBefore.fields);
+    const bookEntitiesBefore = nb
+      .listEntities({ tag: 'book', limit: 100000 })
+      .map((entity) => ({ id: entity.id, fields: { ...entity.fields } }));
+    const taskEntitiesBefore = nb
+      .listEntities({ tag: 'task', limit: 100000 })
+      .map((entity) => ({ id: entity.id, fields: { ...entity.fields } }));
+    const hobbitBefore = readEntity('book-hobbit');
+    expect(Boolean(hobbitBefore), 'book-hobbit is required before the computed-field check');
+    const originalRating = Number(hobbitBefore.fields.rating);
+    expect(
+      Number.isInteger(originalRating) && originalRating >= 0 && originalRating <= 5,
+      `original rating=${originalRating}`,
+    );
+    const raisedRating = (originalRating + 1) % 6;
+    const changedRating = (originalRating + 2) % 6;
+    const expectedDouble = (rating) =>
+      typeof rating === 'number' && Number.isFinite(rating) ? String(rating * 2) : '—';
+
+    await page.locator('[data-testid="side-tag-book"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(
+      async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#book',
+      'sidebar #book did not open its table for the computed-field check',
+    );
+    await page.locator('[data-testid="tag-settings-button"]').click();
+    await page.waitForSelector('[data-testid="tag-settings-dialog"]');
+    await page.locator('[data-testid="tag-field-add"]').click();
+    await page.locator('[data-testid="field-label-3"]').fill('Double rating');
+    await page.locator('[data-testid="field-key-3"]').fill('doubleRating');
+    await page.locator('[data-testid="field-type-3"]').selectOption('formula');
+    const formulaInput = page.locator('[data-testid="field-formula-3"]');
+    await formulaInput.waitFor();
+    expect(
+      (await formulaInput.getAttribute('placeholder')) === 'rating * 2',
+      'formula input should show the rating * 2 placeholder',
+    );
+    await page.locator('[data-testid="tag-settings-save"]').click();
+    await waitFor(
+      async () =>
+        ((await page.locator('[data-testid="tag-settings-error"]').textContent()) ?? '').includes(
+          'needs an expression',
+        ),
+      'an empty formula should show a required error',
+    );
+    expect(nb.getTag('book').fields.length === 3, 'an empty formula changed the schema');
+    await formulaInput.fill('rating +');
+    await page.locator('[data-testid="tag-settings-save"]').click();
+    await waitFor(
+      async () =>
+        ((await page.locator('[data-testid="tag-settings-error"]').textContent()) ?? '').includes(
+          'invalid syntax',
+        ),
+      'an invalid formula should show a syntax error',
+    );
+    expect(nb.getTag('book').fields.length === 3, 'an invalid formula changed the schema');
+    await formulaInput.fill('rating * 2');
+    await page.locator('[data-testid="tag-settings-save"]').click();
+    await waitFor(
+      () =>
+        nb
+          .getTag('book')
+          ?.fields.some(
+            (field) => field.key === 'doubleRating' && field.type === 'formula' && field.formula === 'rating * 2',
+          ),
+      'the formula field was not saved',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="tag-settings-dialog"]').count()) === 0,
+      'tag settings stayed open after saving the formula field',
+    );
+    const formulaField = nb.getTag('book').fields.find((field) => field.key === 'doubleRating');
+    expect(formulaField.type === 'formula' && formulaField.formula === 'rating * 2', `formula definition=${JSON.stringify(formulaField)}`);
+    expect(formulaField.default === undefined, 'a formula field must not store a default');
+    await waitFor(async () => {
+      for (const entity of bookEntitiesBefore) {
+        const cell = page.locator(`[data-testid="table-${entity.id}-doubleRating"]`);
+        if ((await cell.count()) !== 1) return false;
+        if (((await cell.textContent()) ?? '').trim() !== expectedDouble(entity.fields.rating)) return false;
+      }
+      return true;
+    }, 'the formula column did not show derived values for existing rows');
+    expect(
+      (await page.locator('[data-testid="table-book-hobbit-doubleRating"]').evaluate((element) => element.tagName)) ===
+        'SPAN',
+      'the formula column should be a read-only text cell, not an input or select',
+    );
+    await page.locator('[data-testid="sort-doubleRating"]').click();
+    await waitFor(async () => {
+      const values = await page.locator('#bookTable tbody tr').evaluateAll((rows) =>
+        rows.map((row) => row.querySelector('[data-testid$="-doubleRating"]')?.textContent?.trim() ?? ''),
+      );
+      const numbers = values.map((value) => (value === '—' ? null : Number(value)));
+      return (
+        numbers.length > 0 &&
+        numbers.every(
+          (value, index) =>
+            index === 0 ||
+            numbers[index - 1] === null ||
+            (value !== null && Number.isFinite(value) && numbers[index - 1] <= value),
+        )
+      );
+    }, 'the formula column did not sort numerically');
+
+    await page.locator('[data-testid="table-book-hobbit-rating"]').selectOption(String(raisedRating));
+    await waitFor(
+      () => nb.getEntity('book-hobbit')?.fields.rating === raisedRating,
+      'the rating did not change through the table',
+    );
+    await waitFor(
+      async () =>
+        ((await page.locator('[data-testid="table-book-hobbit-doubleRating"]').textContent()) ?? '').trim() ===
+        String(raisedRating * 2),
+      'the formula did not recalculate after the rating edit',
+    );
+    expect(readEntity('book-hobbit').fields.doubleRating === undefined, 'a derived value was stored in fields_json');
+
+    await page.locator('[data-testid="view-doc"]').click();
+    await page.waitForSelector('[data-testid="document-view"]');
+    await waitFor(
+      async () =>
+        ((await page.locator('[data-testid="chip-book-hobbit-doubleRating"]').textContent()) ?? '').trim() ===
+        String(raisedRating * 2),
+      'the document chip did not show the recomputed formula value',
+    );
+    await page.locator('[data-testid="chip-book-hobbit-doubleRating"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'visible' });
+    expect(
+      ((await page.locator('#field-dialog-title').textContent()) ?? '').trim() === 'The Hobbit',
+      'the computed chip should open the owning field dialog',
+    );
+    expect(
+      ((await page.locator('[data-testid="field-computed-doubleRating"]').textContent()) ?? '').trim() ===
+        String(raisedRating * 2),
+      'the field dialog did not show the computed value',
+    );
+    expect(
+      (await page.locator('[data-testid="field-dialog"] input[data-field="doubleRating"], [data-testid="field-dialog"] select[data-field="doubleRating"]').count()) === 0,
+      'the computed field should not render an editable input in the field dialog',
+    );
+    await page.locator('[data-testid="field-save"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'hidden' });
+    expect(readEntity('book-hobbit').fields.doubleRating === undefined, 'saving the field dialog stored a computed value');
+
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'the computed-field reload did not return to page-today',
+    );
+    await waitFor(
+      async () =>
+        ((await page.locator('[data-testid="chip-book-hobbit-doubleRating"]').textContent()) ?? '').trim() ===
+        String(raisedRating * 2),
+      'the formula chip did not survive the reload',
+    );
+    expect(
+      nb.getTag('book').fields.find((field) => field.key === 'doubleRating')?.formula === 'rating * 2',
+      'the formula definition did not survive the reload',
+    );
+    expect(readEntity('book-hobbit').fields.rating === raisedRating, 'the rating did not survive the reload');
+
+    await page.locator('[data-testid="side-tag-task"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(
+      async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#task',
+      'sidebar #task did not open its table for the rollup check',
+    );
+    await page.locator('[data-testid="tag-settings-button"]').click();
+    await page.waitForSelector('[data-testid="tag-settings-dialog"]');
+    await page.locator('[data-testid="tag-field-add"]').click();
+    await page.locator('[data-testid="field-label-2"]').fill('Book');
+    await page.locator('[data-testid="field-key-2"]').fill('book');
+    await page.locator('[data-testid="field-type-2"]').selectOption('relation');
+    await page.locator('[data-testid="field-relation-target-2"]').selectOption('book');
+    await page.locator('[data-testid="tag-settings-save"]').click();
+    await waitFor(
+      () =>
+        nb
+          .getTag('task')
+          ?.fields.some(
+            (field) => field.key === 'book' && field.type === 'relation' && field.targetTag === 'book',
+          ),
+      'the temporary task relation field was not saved',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="tag-settings-dialog"]').count()) === 0,
+      'tag settings stayed open after saving the task relation field',
+    );
+    expect(readEntity('task-vet').fields.book === '', 'existing tasks should get the empty relation default');
+
+    await page.locator('[data-testid="tag-settings-button"]').click();
+    await page.waitForSelector('[data-testid="tag-settings-dialog"]');
+    await page.locator('[data-testid="tag-field-add"]').click();
+    await page.locator('[data-testid="field-label-3"]').fill('Book rating');
+    await page.locator('[data-testid="field-key-3"]').fill('bookRating');
+    await page.locator('[data-testid="field-type-3"]').selectOption('rollup');
+    const relationControl = page.locator('[data-testid="field-rollup-relation-3"]');
+    await relationControl.waitFor();
+    const relationOptions = await relationControl
+      .locator('option')
+      .evaluateAll((options) => options.map((option) => option.value));
+    expect(relationOptions.includes('book'), `rollup relation options=${JSON.stringify(relationOptions)}`);
+    await page.locator('[data-testid="tag-settings-save"]').click();
+    await waitFor(
+      async () =>
+        ((await page.locator('[data-testid="tag-settings-error"]').textContent()) ?? '').includes(
+          'needs a relation field',
+        ),
+      'a rollup without a relation field should not save',
+    );
+    expect(nb.getTag('task').fields.length === 3, 'a rollup without a relation field changed the schema');
+    await relationControl.selectOption('book');
+    const targetFieldControl = page.locator('[data-testid="field-rollup-field-3"]');
+    await waitFor(async () => {
+      const values = await targetFieldControl
+        .locator('option')
+        .evaluateAll((options) => options.map((option) => option.value));
+      return values.includes('rating') && values.includes('doubleRating');
+    }, 'the rollup target field selector did not list numeric and computed fields of #book');
+    const targetFieldOptions = await targetFieldControl
+      .locator('option')
+      .evaluateAll((options) => options.map((option) => option.value));
+    expect(
+      !targetFieldOptions.includes('status') && !targetFieldOptions.includes('author'),
+      `rollup target options included non-numeric fields: ${JSON.stringify(targetFieldOptions)}`,
+    );
+    await page.locator('[data-testid="tag-settings-save"]').click();
+    await waitFor(
+      async () =>
+        ((await page.locator('[data-testid="tag-settings-error"]').textContent()) ?? '').includes(
+          'needs a target field',
+        ),
+      'a rollup without a target field should not save',
+    );
+    expect(nb.getTag('task').fields.length === 3, 'a rollup without a target field changed the schema');
+    await targetFieldControl.selectOption('rating');
+    const aggregateOptions = await page
+      .locator('[data-testid="field-rollup-aggregate-3"] option')
+      .evaluateAll((options) => options.map((option) => option.value));
+    expect(
+      JSON.stringify(aggregateOptions) === JSON.stringify(['sum', 'avg', 'min', 'max', 'count']),
+      `rollup aggregate options=${JSON.stringify(aggregateOptions)}`,
+    );
+    expect(
+      (await page.locator('[data-testid="field-rollup-aggregate-3"]').inputValue()) === 'sum',
+      'a new rollup should start on Sum',
+    );
+    await page.locator('[data-testid="field-rollup-aggregate-3"]').selectOption('avg');
+
+    const originalViewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+    for (const width of [1024, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await waitFor(
+        async () => (await page.evaluate(() => window.innerWidth)) === width,
+        `window did not resize to ${width}px for computed field settings`,
+      );
+      const fit = await page.locator('[data-testid="tag-settings-dialog"]').evaluate((element) => {
+        const rect = element.getBoundingClientRect();
+        return {
+          left: rect.left,
+          right: rect.right,
+          top: rect.top,
+          bottom: rect.bottom,
+          scrollWidth: element.scrollWidth,
+          clientWidth: element.clientWidth,
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          documentScrollWidth: document.documentElement.scrollWidth,
+        };
+      });
+      expect(
+        fit.left >= 0 && fit.right <= fit.innerWidth + 1,
+        `computed field settings leave the ${width}px viewport: ${JSON.stringify(fit)}`,
+      );
+      expect(
+        fit.top >= 0 && fit.bottom <= fit.innerHeight + 1,
+        `computed field settings leave the 900px height at ${width}: ${JSON.stringify(fit)}`,
+      );
+      expect(
+        fit.scrollWidth <= fit.clientWidth + 1,
+        `computed field settings scroll sideways at ${width}: ${JSON.stringify(fit)}`,
+      );
+      expect(
+        fit.documentScrollWidth <= fit.innerWidth + 1,
+        `computed field settings page scrolls sideways at ${width}: ${JSON.stringify(fit)}`,
+      );
+    }
+    await page.setViewportSize(originalViewport);
+    await waitFor(
+      async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width,
+      'window did not return to its original width after computed field layout checks',
+    );
+    await page.locator('[data-testid="tag-settings-save"]').click();
+    await waitFor(
+      () => nb.getTag('task')?.fields.some((field) => field.key === 'bookRating' && field.type === 'rollup'),
+      'the rollup field was not saved',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="tag-settings-dialog"]').count()) === 0,
+      'tag settings stayed open after saving the rollup field',
+    );
+    const rollupField = nb.getTag('task').fields.find((field) => field.key === 'bookRating');
+    expect(
+      JSON.stringify(rollupField.rollup) === JSON.stringify({ relationKey: 'book', fieldKey: 'rating', aggregate: 'avg' }),
+      `rollup definition=${JSON.stringify(rollupField)}`,
+    );
+    expect(rollupField.default === undefined, 'a rollup field must not store a default');
+    expect(readEntity('task-vet').fields.bookRating === undefined, 'a rollup value was stored in fields_json');
+    await waitFor(
+      async () => (await page.locator('[data-testid="table-task-vet-bookRating"]').count()) === 1,
+      'the task table did not show the rollup column',
+    );
+    expect(
+      ((await page.locator('[data-testid="table-task-vet-bookRating"]').textContent()) ?? '').trim() === '—',
+      'an unlinked task should show a null rollup as an em dash',
+    );
+
+    await page.locator('[data-testid="tag-settings-button"]').click();
+    await page.waitForSelector('[data-testid="tag-settings-dialog"]');
+    await page.locator('[data-testid="tag-field-add"]').click();
+    await page.locator('[data-testid="field-label-4"]').fill('Book count');
+    await page.locator('[data-testid="field-key-4"]').fill('bookCount');
+    await page.locator('[data-testid="field-type-4"]').selectOption('rollup');
+    await page.locator('[data-testid="field-rollup-relation-4"]').selectOption('book');
+    await waitFor(async () => {
+      const values = await page
+        .locator('[data-testid="field-rollup-field-4"] option')
+        .evaluateAll((options) => options.map((option) => option.value));
+      return values.includes('rating');
+    }, 'the count rollup target field options were not ready');
+    await page.locator('[data-testid="field-rollup-field-4"]').selectOption('rating');
+    await page.locator('[data-testid="field-rollup-aggregate-4"]').selectOption('count');
+    await page.locator('[data-testid="tag-settings-save"]').click();
+    await waitFor(
+      () =>
+        nb
+          .getTag('task')
+          ?.fields.some(
+            (field) => field.key === 'bookCount' && field.type === 'rollup' && field.rollup?.aggregate === 'count',
+          ),
+      'the count rollup field was not saved',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="tag-settings-dialog"]').count()) === 0,
+      'tag settings stayed open after saving the count rollup',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="table-task-vet-bookCount"]').count()) === 1,
+      'the task table did not show the count rollup column',
+    );
+    expect(
+      ((await page.locator('[data-testid="table-task-vet-bookCount"]').textContent()) ?? '').trim() === '0',
+      'an unlinked task should show a count of 0',
+    );
+    expect(
+      ((await page.locator('[data-testid="table-task-pie-bookRating"]').textContent()) ?? '').trim() === '—',
+      'another unlinked task should show a null rollup',
+    );
+    expect(
+      ((await page.locator('[data-testid="table-task-pie-bookCount"]').textContent()) ?? '').trim() === '0',
+      'another unlinked task should show a count of 0',
+    );
+
+    await page.locator('[data-testid="table-task-vet-book"]').selectOption('book-hobbit');
+    await waitFor(
+      () => readEntity('task-vet')?.fields.book === 'book-hobbit',
+      'the task relation did not persist',
+    );
+    await waitFor(
+      async () =>
+        ((await page.locator('[data-testid="table-task-vet-bookRating"]').textContent()) ?? '').trim() ===
+        String(raisedRating),
+      'the task rollup did not show the linked book rating',
+    );
+    expect(
+      ((await page.locator('[data-testid="table-task-vet-bookCount"]').textContent()) ?? '').trim() === '1',
+      'a linked task should show a count of 1',
+    );
+    expect(
+      ((await page.locator('[data-testid="table-task-pie-bookRating"]').textContent()) ?? '').trim() === '—',
+      'a linked task should not change another task rollup',
+    );
+    const storedLinkedTask = readEntity('task-vet').fields;
+    expect(
+      storedLinkedTask.book === 'book-hobbit' &&
+        storedLinkedTask.bookRating === undefined &&
+        storedLinkedTask.bookCount === undefined,
+      `stored task fields after linking=${JSON.stringify(storedLinkedTask)}`,
+    );
+
+    await page.locator('[data-testid="side-tag-book"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await page.locator('[data-testid="view-board"]').click();
+    await page.waitForSelector('[data-testid="board-view"]');
+    await waitFor(
+      async () =>
+        ((await page.locator('[data-testid="board-computed-book-hobbit-doubleRating"]').textContent()) ?? '').trim() ===
+        String(raisedRating * 2),
+      'the board card did not show the computed formula value',
+    );
+    expect(
+      ((await page.locator('[data-testid="board-card-book-hobbit"] .card-meta').textContent()) ?? '').includes(
+        'Double rating:',
+      ),
+      'the board card should label its computed field',
+    );
+    await page.locator('[data-testid="view-table"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(
+      async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#book',
+      'the table did not return to #book after the board check',
+    );
+    await page.locator('[data-testid="table-book-hobbit-rating"]').selectOption(String(changedRating));
+    await waitFor(
+      () => nb.getEntity('book-hobbit')?.fields.rating === changedRating,
+      'the target rating did not change for the rollup check',
+    );
+    await waitFor(
+      async () =>
+        ((await page.locator('[data-testid="table-book-hobbit-doubleRating"]').textContent()) ?? '').trim() ===
+        String(changedRating * 2),
+      'the formula did not follow the second target rating change',
+    );
+    await page.locator('[data-testid="side-tag-task"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(
+      async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#task',
+      'the task table did not open after changing the target rating',
+    );
+    await waitFor(
+      async () =>
+        ((await page.locator('[data-testid="table-task-vet-bookRating"]').textContent()) ?? '').trim() ===
+        String(changedRating),
+      'the task rollup did not follow the changed target rating',
+    );
+    expect(
+      ((await page.locator('[data-testid="table-task-vet-bookCount"]').textContent()) ?? '').trim() === '1',
+      'the count rollup changed when only the target rating changed',
+    );
+
+    await page.locator('[data-testid="view-doc"]').click();
+    await page.waitForSelector('[data-testid="document-view"]');
+    await waitFor(
+      async () =>
+        ((await page.locator('[data-testid="chip-task-vet-bookRating"]').textContent()) ?? '').trim() ===
+        String(changedRating),
+      'the task chip did not show the recomputed rollup',
+    );
+    await page.locator('[data-testid="chip-task-vet-bookRating"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'visible' });
+    expect(
+      ((await page.locator('#field-dialog-title').textContent()) ?? '').trim() === 'Book the vet for the dog',
+      'the computed task chip should open its owning field dialog',
+    );
+    expect(
+      ((await page.locator('[data-testid="field-computed-bookRating"]').textContent()) ?? '').trim() ===
+        String(changedRating),
+      'the task field dialog did not show the rollup value',
+    );
+    await page.locator('[data-testid="field-close"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'hidden' });
+
+    await page.locator('[data-testid="side-tag-task"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(
+      async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#task',
+      'the task table did not open for rollup cleanup',
+    );
+    await page.locator('[data-testid="table-task-vet-book"]').selectOption('');
+    await waitFor(() => readEntity('task-vet')?.fields.book === '', 'clearing the task relation did not persist');
+    await waitFor(
+      async () =>
+        ((await page.locator('[data-testid="table-task-vet-bookRating"]').textContent()) ?? '').trim() === '—',
+      'clearing the task relation did not clear the rollup',
+    );
+    expect(
+      ((await page.locator('[data-testid="table-task-vet-bookCount"]').textContent()) ?? '').trim() === '0',
+      'clearing the task relation did not return the count to 0',
+    );
+
+    await page.locator('[data-testid="tag-settings-button"]').click();
+    await page.waitForSelector('[data-testid="tag-settings-dialog"]');
+    for (const index of [4, 3, 2]) {
+      await page.locator(`[data-testid="field-remove-${index}"]`).click();
+      await waitFor(
+        async () => (await page.locator(`[data-testid="tag-field-row-${index}"]`).count()) === 0,
+        `task field row ${index} was not removed`,
+      );
+    }
+    await page.locator('[data-testid="tag-settings-save"]').click();
+    await waitFor(
+      async () => (await page.locator('[data-testid="tag-settings-dialog"]').count()) === 0,
+      'tag settings stayed open after removing task computed fields',
+    );
+    await waitFor(
+      async () =>
+        (await page.locator('[data-testid="table-task-vet-bookRating"]').count()) === 0 &&
+        (await page.locator('[data-testid="table-task-vet-bookCount"]').count()) === 0 &&
+        (await page.locator('[data-testid="table-task-vet-book"]').count()) === 0,
+      'task computed or relation columns stayed after removal',
+    );
+    expect(
+      JSON.stringify(nb.getTag('task').fields) === taskSchemaBefore,
+      `#task schema did not return to its previous state: ${JSON.stringify(nb.getTag('task').fields)}`,
+    );
+
+    await page.locator('[data-testid="side-tag-book"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(
+      async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#book',
+      'the book table did not open for formula cleanup',
+    );
+    await page.locator('[data-testid="tag-settings-button"]').click();
+    await page.waitForSelector('[data-testid="tag-settings-dialog"]');
+    await page.locator('[data-testid="field-remove-3"]').click();
+    await waitFor(
+      async () => (await page.locator('[data-testid="tag-field-row-3"]').count()) === 0,
+      'the formula field row was not removed',
+    );
+    await page.locator('[data-testid="tag-settings-save"]').click();
+    await waitFor(
+      async () => (await page.locator('[data-testid="tag-settings-dialog"]').count()) === 0,
+      'tag settings stayed open after removing the formula field',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="table-book-hobbit-doubleRating"]').count()) === 0,
+      'the formula column stayed after removal',
+    );
+    expect(
+      JSON.stringify(nb.getTag('book').fields) === bookSchemaBefore,
+      `#book schema did not return to its previous state: ${JSON.stringify(nb.getTag('book').fields)}`,
+    );
+    await page.locator('[data-testid="table-book-hobbit-rating"]').selectOption(String(originalRating));
+    await waitFor(
+      () => readEntity('book-hobbit')?.fields.rating === originalRating,
+      'the original rating was not restored',
+    );
+    await waitFor(
+      () =>
+        JSON.stringify(
+          nb.listEntities({ tag: 'book', limit: 100000 }).map((entity) => ({ id: entity.id, fields: entity.fields })),
+        ) === JSON.stringify(bookEntitiesBefore),
+      '#book entity fields did not return to their previous state',
+    );
+    await waitFor(
+      () =>
+        JSON.stringify(
+          nb.listEntities({ tag: 'task', limit: 100000 }).map((entity) => ({ id: entity.id, fields: entity.fields })),
+        ) === JSON.stringify(taskEntitiesBefore),
+      '#task entity fields did not return to their previous state',
+    );
+
+    await page.locator('[data-testid="page-page-today"]').click();
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'the computed-field check did not return to page-today',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved',
+      'save status did not settle after the computed-field checks',
+    );
+    return {
+      formula: { key: 'doubleRating', type: 'formula', formula: 'rating * 2' },
+      rollup: { relationKey: 'book', fieldKey: 'rating', aggregate: 'avg', countKey: 'bookCount' },
+      ratings: { originalRating, raisedRating, changedRating },
+      layoutWidths: [1024, 1440],
+      cleaned: true,
+    };
+  });
+
   let pendingOpId = null;
 
   await step('criterion 5: MCP reads entities; approval connection queues writes in History; approve applies them', async () => {

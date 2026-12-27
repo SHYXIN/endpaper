@@ -1,4 +1,5 @@
 import type { FieldDef, TagSchema } from './types.js';
+import { ROLLUP_AGGREGATES, isComputedField, validateFormulaSyntax } from './computed.js';
 
 export const TAG_ICONS = ['tag', 'book', 'check', 'project', 'star', 'flag'] as const;
 export const TAG_COLORS = ['gray', 'green', 'blue', 'orange', 'red', 'purple'] as const;
@@ -51,7 +52,16 @@ export const BLOCK_KINDS = [
   'quote',
   'divider',
 ] as const;
-export const FIELD_TYPES = ['text', 'number', 'choice', 'rating', 'checkbox', 'relation'] as const;
+export const FIELD_TYPES = [
+  'text',
+  'number',
+  'choice',
+  'rating',
+  'checkbox',
+  'relation',
+  'formula',
+  'rollup',
+] as const;
 
 export function emptyTagSchema(name: string): TagSchema {
   return { name, icon: 'tag', color: 'gray', fields: [] };
@@ -60,6 +70,7 @@ export function emptyTagSchema(name: string): TagSchema {
 export function defaultFieldsFor(tag: TagSchema): Record<string, unknown> {
   const fields: Record<string, unknown> = {};
   for (const def of tag.fields) {
+    if (isComputedField(def)) continue;
     if (def.type === 'choice') fields[def.key] = def.default ?? def.options?.[0] ?? '';
     else if (def.type === 'rating' || def.type === 'number') fields[def.key] = def.default ?? 0;
     else if (def.type === 'checkbox') fields[def.key] = def.default ?? false;
@@ -70,6 +81,7 @@ export function defaultFieldsFor(tag: TagSchema): Record<string, unknown> {
 }
 
 export function coerceFieldValue(def: FieldDef, value: unknown): unknown {
+  if (isComputedField(def)) throw new Error(`Field "${def.key}" is computed and read-only`);
   if (def.type === 'text') {
     if (typeof value !== 'string') throw new Error(`Field "${def.key}" expects text`);
     return value;
@@ -118,6 +130,7 @@ export function fieldsForTagChange(
   const source = oldFields ?? {};
   const fields: Record<string, unknown> = {};
   for (const def of newSchema.fields) {
+    if (isComputedField(def)) continue;
     if (source[def.key] === undefined) {
       fields[def.key] = defaults[def.key];
       continue;
@@ -143,6 +156,24 @@ export function fieldsForTagChange(
     }
   }
   return fields;
+}
+
+/**
+ * Keep only source values. Computed keys are derived on read and must never be
+ * carried into fields_json by schema merges, retags, imports, or undo payloads.
+ */
+export function withoutComputedFields(
+  tag: TagSchema | null | undefined,
+  fields: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!tag) return { ...fields };
+  const computedKeys = new Set(tag.fields.filter((def) => isComputedField(def)).map((def) => def.key));
+  if (computedKeys.size === 0) return { ...fields };
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(fields)) {
+    if (!computedKeys.has(key)) out[key] = value;
+  }
+  return out;
 }
 
 export function validatePatch(tag: TagSchema, patch: Record<string, unknown>): Record<string, unknown> {
@@ -194,7 +225,42 @@ export function normalizeTagFields(raw: unknown): FieldDef[] {
     const type = String(source.type ?? '') as FieldDef['type'];
     if (!(FIELD_TYPES as readonly string[]).includes(type)) throw new Error(`Field "${key}" has an invalid type`);
     const def: FieldDef = { key, label, type };
-    if (type === 'choice') {
+    if (type === 'formula') {
+      if (source.rollup !== undefined) throw new Error(`Formula field "${key}" cannot also set rollup`);
+      if (source.targetTag !== undefined || source.options !== undefined || source.default !== undefined) {
+        throw new Error(`Field "${key}" cannot set targetTag, options, or default on a formula field`);
+      }
+      if (typeof source.formula !== 'string' || source.formula.trim() === '') {
+        throw new Error(`Formula field "${key}" needs an expression`);
+      }
+      const formula = source.formula.trim();
+      const syntax = validateFormulaSyntax(formula);
+      if (!syntax.ok) throw new Error(`Formula field "${key}" has invalid syntax: ${syntax.error}`);
+      def.formula = formula;
+    } else if (type === 'rollup') {
+      if (source.formula !== undefined) throw new Error(`Rollup field "${key}" cannot also set formula`);
+      if (source.targetTag !== undefined || source.options !== undefined || source.default !== undefined) {
+        throw new Error(`Field "${key}" cannot set targetTag, options, or default on a rollup field`);
+      }
+      const payload = source.rollup;
+      if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+        throw new Error(`Rollup field "${key}" needs a relation field and a target field`);
+      }
+      const raw = payload as Record<string, unknown>;
+      const relationKey = typeof raw.relationKey === 'string' ? raw.relationKey.trim() : '';
+      const fieldKey = typeof raw.fieldKey === 'string' ? raw.fieldKey.trim() : '';
+      const aggregate = typeof raw.aggregate === 'string' ? raw.aggregate : '';
+      if (relationKey === '') throw new Error(`Rollup field "${key}" needs a relation field`);
+      if (fieldKey === '') throw new Error(`Rollup field "${key}" needs a target field`);
+      if (!(ROLLUP_AGGREGATES as readonly string[]).includes(aggregate)) {
+        throw new Error(`Rollup field "${key}" has an invalid aggregate`);
+      }
+      def.rollup = {
+        relationKey,
+        fieldKey,
+        aggregate: aggregate as NonNullable<FieldDef['rollup']>['aggregate'],
+      };
+    } else if (type === 'choice') {
       if (!Array.isArray(source.options)) throw new Error(`Choice field "${key}" needs at least one option`);
       const options = [...new Set(source.options.map((option) => String(option ?? '').trim()).filter(Boolean))];
       if (options.length === 0) throw new Error(`Choice field "${key}" needs at least one option`);
@@ -210,6 +276,12 @@ export function normalizeTagFields(raw: unknown): FieldDef[] {
       def.default = '';
     } else if (source.default !== undefined) {
       def.default = coerceFieldValue(def, source.default) as string | number | boolean;
+    }
+    if (type !== 'formula' && source.formula !== undefined) {
+      throw new Error(`Field "${key}" can only set formula on a formula field`);
+    }
+    if (type !== 'rollup' && source.rollup !== undefined) {
+      throw new Error(`Field "${key}" can only set rollup on a rollup field`);
     }
     if (type !== 'relation' && source.targetTag !== undefined) {
       throw new Error(`Field "${key}" can only set targetTag on a relation field`);

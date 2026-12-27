@@ -5,6 +5,7 @@ import { useI18n } from '../i18n';
 import { InlineQueryBlock } from './InlineQueryBlock';
 import { AttachmentBlock } from './AttachmentBlock';
 import { tagAppearance } from '../tagAppearance';
+import { formatComputedValue, isComputedType } from '../computedDisplay';
 import { BlockGutterControls } from './BlockChrome';
 
 function stars(value: unknown): string {
@@ -187,6 +188,30 @@ function TextBlockView({ node, updateAttributes }: NodeViewProps) {
                           }}
                         >
                           {stars(value)}
+                        </button>
+                      );
+                    }
+                    if (isComputedType(def.type)) {
+                      const display = formatComputedValue(value);
+                      return (
+                        <button
+                          key={def.key}
+                          type="button"
+                          className="chip chip-computed"
+                          contentEditable={false}
+                          data-testid={`chip-${attrs.id}-${def.key}`}
+                          data-computed-type={def.type}
+                          aria-label={t('{label}: {value} (computed)', {
+                            label: def.label,
+                            value: display,
+                          })}
+                          title={t('Computed field (read-only)')}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            ctx.onEditEntity(entity.id);
+                          }}
+                        >
+                          {display}
                         </button>
                       );
                     }

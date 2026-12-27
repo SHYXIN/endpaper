@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { EntityRecord, TagSchema } from '@endpaper/core';
 import { useI18n } from '../i18n';
+import { formatComputedValue, isComputedType } from '../computedDisplay';
 
 function stars(value: unknown): string {
   const n = Math.max(0, Math.min(5, Number(value) || 0));
@@ -20,7 +21,14 @@ interface Props {
 export function FieldDialog({ entity, schema, tags, entities, onClose, onSave, onChangeTag }: Props) {
   const { t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const [draft, setDraft] = useState<Record<string, unknown>>(() => ({ ...entity.fields }));
+  const [draft, setDraft] = useState<Record<string, unknown>>(() => {
+    const computedKeys = new Set(schema.fields.filter((def) => isComputedType(def.type)).map((def) => def.key));
+    const initial: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(entity.fields)) {
+      if (!computedKeys.has(key)) initial[key] = value;
+    }
+    return initial;
+  });
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -71,7 +79,11 @@ export function FieldDialog({ entity, schema, tags, entities, onClose, onSave, o
     setSaving(true);
     setError('');
     try {
-      await onSave(draft);
+      const computedKeys = new Set(schema.fields.filter((def) => isComputedType(def.type)).map((def) => def.key));
+      const sourceDraft = Object.fromEntries(
+        Object.entries(draft).filter(([key]) => !computedKeys.has(key)),
+      );
+      await onSave(sourceDraft);
       dialogRef.current?.close();
       onClose();
     } catch (err) {
@@ -124,6 +136,27 @@ export function FieldDialog({ entity, schema, tags, entities, onClose, onSave, o
         <div className="field-grid">
           {schema.fields.map((def) => {
             const value = draft[def.key];
+            if (isComputedType(def.type)) {
+              const shown = formatComputedValue(entity.fields[def.key]);
+              return (
+                <div className="field field-computed" key={def.key} data-field={def.key}>
+                  <span className="field-label">{def.label}</span>
+                  <output
+                    className="computed-value"
+                    data-testid={`field-computed-${def.key}`}
+                    title={t('Computed field (read-only)')}
+                    aria-label={t('{label}: {value} (computed)', { label: def.label, value: shown })}
+                  >
+                    {shown}
+                  </output>
+                  <span className="field-hint">
+                    {def.type === 'formula'
+                      ? t("Calculated from this entity's fields.")
+                      : t('Calculated from linked entities.')}
+                  </span>
+                </div>
+              );
+            }
             if (def.type === 'relation') {
               const raw = typeof value === 'string' ? value : '';
               const candidates = entities.filter((candidate) => candidate.tag === def.targetTag);

@@ -1,6 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import { TAG_COLORS, TAG_ICONS, type FieldDef, type TagMeta, type TagSchema } from '@endpaper/core';
+import {
+  TAG_COLORS,
+  TAG_ICONS,
+  type FieldDef,
+  type RollupAggregate,
+  type TagMeta,
+  type TagSchema,
+} from '@endpaper/core';
+import { validateFormulaSyntax } from '@endpaper/core/computed';
 import { useI18n } from '../i18n';
+import { isNumericFieldType } from '../computedDisplay';
 import {
   TAG_COLOR_LABELS,
   TAG_ICON_LABELS,
@@ -15,10 +24,32 @@ interface DraftField {
   type: FieldDef['type'];
   optionsText: string;
   targetTag: string;
+  formula: string;
+  rollupRelation: string;
+  rollupField: string;
+  rollupAggregate: RollupAggregate;
   defaultValue?: FieldDef['default'];
 }
 
-const FIELD_TYPES: FieldDef['type'][] = ['text', 'number', 'choice', 'rating', 'checkbox', 'relation'];
+const FIELD_TYPES: FieldDef['type'][] = [
+  'text',
+  'number',
+  'choice',
+  'rating',
+  'checkbox',
+  'relation',
+  'formula',
+  'rollup',
+];
+
+const ROLLUP_AGGREGATES: RollupAggregate[] = ['sum', 'avg', 'min', 'max', 'count'];
+const ROLLUP_AGGREGATE_LABELS: Record<RollupAggregate, string> = {
+  sum: 'Sum',
+  avg: 'Average',
+  min: 'Minimum',
+  max: 'Maximum',
+  count: 'Count',
+};
 
 function slugify(text: string): string {
   let slug = text.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
@@ -61,6 +92,10 @@ export function TagSettingsDialog({ schema, tags, onClose, onSave, onRename, onU
       type: def.type,
       optionsText: (def.options ?? []).join(', '),
       targetTag: def.targetTag ?? '',
+      formula: def.formula ?? '',
+      rollupRelation: def.rollup?.relationKey ?? '',
+      rollupField: def.rollup?.fieldKey ?? '',
+      rollupAggregate: def.rollup?.aggregate ?? 'sum',
       defaultValue: def.default,
     })),
   );
@@ -115,12 +150,17 @@ export function TagSettingsDialog({ schema, tags, onClose, onSave, onRename, onU
     setRows((prev) =>
       prev.map((row, i) => {
         if (i !== index) return row;
-        if (type === 'choice') return { ...row, type, optionsText: row.optionsText || 'Option 1, Option 2' };
+        const sameType = row.type === type;
         return {
           ...row,
           type,
-          optionsText: '',
-          defaultValue: type === row.type ? row.defaultValue : undefined,
+          optionsText: type === 'choice' ? (sameType ? row.optionsText : row.optionsText || 'Option 1, Option 2') : '',
+          targetTag: type === 'relation' ? (sameType ? row.targetTag : row.targetTag) : '',
+          formula: type === 'formula' ? (sameType ? row.formula : '') : '',
+          rollupRelation: type === 'rollup' ? (sameType ? row.rollupRelation : '') : '',
+          rollupField: type === 'rollup' ? (sameType ? row.rollupField : '') : '',
+          rollupAggregate: type === 'rollup' ? (sameType ? row.rollupAggregate : 'sum') : 'sum',
+          defaultValue: sameType ? row.defaultValue : undefined,
         };
       }),
     );
@@ -146,6 +186,32 @@ export function TagSettingsDialog({ schema, tags, onClose, onSave, onRename, onU
             throw new Error(t('Relation field "{label}" needs a target tag', { label }));
           }
           return { key, label, type: 'relation', targetTag: row.targetTag, default: '' };
+        }
+        if (row.type === 'formula') {
+          const formula = row.formula.trim();
+          if (!formula) {
+            throw new Error(t('Formula field "{label}" needs an expression', { label }));
+          }
+          if (!validateFormulaSyntax(formula).ok) {
+            throw new Error(t('Formula field "{label}" has invalid syntax', { label }));
+          }
+          return { key, label, type: 'formula', formula };
+        }
+        if (row.type === 'rollup') {
+          const relationKey = row.rollupRelation.trim();
+          const fieldKey = row.rollupField.trim();
+          if (!relationKey) {
+            throw new Error(t('Rollup field "{label}" needs a relation field', { label }));
+          }
+          if (!fieldKey) {
+            throw new Error(t('Rollup field "{label}" needs a target field', { label }));
+          }
+          return {
+            key,
+            label,
+            type: 'rollup',
+            rollup: { relationKey, fieldKey, aggregate: row.rollupAggregate },
+          };
         }
         const withDefault = (def: FieldDef): FieldDef =>
           row.defaultValue !== undefined ? { ...def, default: row.defaultValue } : def;
@@ -218,6 +284,24 @@ export function TagSettingsDialog({ schema, tags, onClose, onSave, onRename, onU
   }
 
   const busy = saving || renaming || savingMeta || deleting;
+  const relationOptions = new Map<string, { label: string; targetTag: string }>();
+  for (const def of schema.fields) {
+    if (def.type === 'relation' && def.targetTag) {
+      relationOptions.set(def.key, { label: def.label, targetTag: def.targetTag });
+    }
+  }
+  for (const row of rows) {
+    if (row.type === 'relation' && row.targetTag) {
+      const key = row.key.trim();
+      if (key) relationOptions.set(key, { label: row.label.trim() || key, targetTag: row.targetTag });
+    }
+  }
+  const targetFieldOptionsByRow = rows.map((row) => {
+    if (row.type !== 'rollup') return [];
+    const relationInfo = relationOptions.get(row.rollupRelation);
+    const targetSchema = relationInfo ? tags.find((tag) => tag.name === relationInfo.targetTag) : undefined;
+    return (targetSchema?.fields ?? []).filter((field) => isNumericFieldType(field.type));
+  });
 
   return (
     <dialog
@@ -386,6 +470,89 @@ export function TagSettingsDialog({ schema, tags, onClose, onSave, onRename, onU
                   </select>
                 </label>
               ) : null}
+              {row.type === 'formula' ? (
+                <label className="field tag-field-formula">
+                  <span className="field-label">{t('Expression')}</span>
+                  <input
+                    data-testid={`field-formula-${index}`}
+                    type="text"
+                    aria-label={t('Expression')}
+                    autoComplete="off"
+                    placeholder={t('rating * 2')}
+                    value={row.formula}
+                    onChange={(event) => updateRow(index, { formula: event.target.value })}
+                  />
+                  <span className="field-hint">{t('Use field keys, numbers, parentheses, and + - * /')}</span>
+                </label>
+              ) : null}
+              {row.type === 'rollup' ? (
+                <div className="field tag-field-rollup">
+                  <div className="tag-field-rollup-grid">
+                    <label className="field">
+                      <span className="field-label">{t('Relation field')}</span>
+                      <select
+                        data-testid={`field-rollup-relation-${index}`}
+                        aria-label={t('Relation field')}
+                        value={row.rollupRelation}
+                        onChange={(event) =>
+                          updateRow(index, { rollupRelation: event.target.value, rollupField: '' })
+                        }
+                      >
+                        <option value="">{t('Choose a relation field')}</option>
+                        {[...relationOptions.entries()].map(([key, info]) => (
+                          <option key={key} value={key}>
+                            {info.label} (#{key})
+                          </option>
+                        ))}
+                        {row.rollupRelation && !relationOptions.has(row.rollupRelation) ? (
+                          <option value={row.rollupRelation}>
+                            {t('{value} (current)', { value: row.rollupRelation })}
+                          </option>
+                        ) : null}
+                      </select>
+                    </label>
+                    <label className="field">
+                      <span className="field-label">{t('Target field')}</span>
+                      <select
+                        data-testid={`field-rollup-field-${index}`}
+                        aria-label={t('Target field')}
+                        value={row.rollupField}
+                        onChange={(event) => updateRow(index, { rollupField: event.target.value })}
+                      >
+                        <option value="">{t('Choose a target field')}</option>
+                        {targetFieldOptionsByRow[index].map((field) => (
+                          <option key={field.key} value={field.key}>
+                            {field.label} (#{field.key})
+                          </option>
+                        ))}
+                        {row.rollupField &&
+                        !targetFieldOptionsByRow[index].some((field) => field.key === row.rollupField) ? (
+                          <option value={row.rollupField}>
+                            {t('{value} (current)', { value: row.rollupField })}
+                          </option>
+                        ) : null}
+                      </select>
+                    </label>
+                    <label className="field">
+                      <span className="field-label">{t('Aggregate')}</span>
+                      <select
+                        data-testid={`field-rollup-aggregate-${index}`}
+                        aria-label={t('Aggregate')}
+                        value={row.rollupAggregate}
+                        onChange={(event) =>
+                          updateRow(index, { rollupAggregate: event.target.value as RollupAggregate })
+                        }
+                      >
+                        {ROLLUP_AGGREGATES.map((aggregate) => (
+                          <option key={aggregate} value={aggregate}>
+                            {t(ROLLUP_AGGREGATE_LABELS[aggregate])}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                </div>
+              ) : null}
               <button
                 type="button"
                 className="btn-small tag-field-remove"
@@ -402,7 +569,20 @@ export function TagSettingsDialog({ schema, tags, onClose, onSave, onRename, onU
           className="btn-secondary tag-field-add"
           data-testid="tag-field-add"
           onClick={() =>
-            setRows((prev) => [...prev, { label: '', key: '', type: 'text', optionsText: '', targetTag: '' }])
+            setRows((prev) => [
+              ...prev,
+              {
+                label: '',
+                key: '',
+                type: 'text',
+                optionsText: '',
+                targetTag: '',
+                formula: '',
+                rollupRelation: '',
+                rollupField: '',
+                rollupAggregate: 'sum',
+              },
+            ])
           }
         >
           {t('＋ Add field')}

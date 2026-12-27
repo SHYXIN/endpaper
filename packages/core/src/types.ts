@@ -1,4 +1,20 @@
-export type FieldType = 'text' | 'number' | 'choice' | 'rating' | 'checkbox' | 'relation';
+export type FieldType =
+  | 'text'
+  | 'number'
+  | 'choice'
+  | 'rating'
+  | 'checkbox'
+  | 'relation'
+  | 'formula'
+  | 'rollup';
+
+export type RollupAggregate = 'sum' | 'avg' | 'min' | 'max' | 'count';
+
+export interface RollupDef {
+  relationKey: string;
+  fieldKey: string;
+  aggregate: RollupAggregate;
+}
 
 export interface FieldDef {
   key: string;
@@ -8,6 +24,10 @@ export interface FieldDef {
   default?: string | number | boolean;
   /** Normalized name of the tag whose entities a relation field may point to. */
   targetTag?: string;
+  /** Safe arithmetic expression for a formula field. */
+  formula?: string;
+  /** Source relation and target field for a rollup field. */
+  rollup?: RollupDef;
 }
 
 export interface TagSchema {

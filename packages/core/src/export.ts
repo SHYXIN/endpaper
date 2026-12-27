@@ -19,7 +19,12 @@ function fieldSummary(
   if (!entity) return '';
   const defs = tag?.fields ?? [];
   const parts = defs
-    .filter((def) => entity.fields[def.key] !== undefined && entity.fields[def.key] !== '')
+    .filter(
+      (def) =>
+        entity.fields[def.key] !== undefined &&
+        entity.fields[def.key] !== null &&
+        entity.fields[def.key] !== '',
+    )
     .map((def) => {
       const value = entity.fields[def.key];
       const shown =
