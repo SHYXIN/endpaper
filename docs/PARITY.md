@@ -60,7 +60,7 @@ Captured on 2026-12-27 at commit `a995ba0` before starting the parity work:
 
 ### P3: maturity
 
-- [ ] **P3-01 History depth.** Redo, named version snapshots, and restore points exist. Undo edge cases in the README are closed.
+- [x] **P3-01 History depth.** Redo, named version snapshots, and restore points exist. Undo edge cases in the README are closed. Evidence: 18 new core history tests, 2 sync-merge tests, real Electron E2E check 33, README History, redo and versions. Verified 2026-12-27 with `pnpm typecheck`, 230 unit tests, 33 E2E checks, 0 unexpected console errors. Redo applies only a current undo row, named local versions restore full content with an automatic restore point and one undoable restore op, and the README undo limits were fixed (subtree delete undo and guarded undo of creations with later children).
 - [ ] **P3-02 Sync depth.** Old server snapshots can be pruned. Same-field, delete-versus-edit, and older op-log conflicts have guided resolution.
 - [ ] **P3-03 MCP breadth and isolation.** Agents can read pages and change schemas through scoped tools. Each connection can have its own token.
 - [ ] **P3-04 Platform release.** Builds exist for macOS and Linux. Windows signing, a custom icon, auto-update, and installer-wizard automation are in place.

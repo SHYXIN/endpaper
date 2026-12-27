@@ -441,7 +441,7 @@ describe('savePage diffing', () => {
     expect(nb.getPage('page-today').blocks.find((b) => b.id === 'book-secret-garden')?.depth).toBe(0);
   });
 
-  it('deletes entities with their blocks, logs a snapshot, and undo restores fields', () => {
+  it('deletes a parent and its children as one op and undo restores the whole subtree with fields', () => {
     const blocks = nb
       .getPage('page-today')
       .blocks.filter((b) => b.id !== 'book-hobbit' && b.id !== 'b-hobbit-note')
@@ -450,11 +450,18 @@ describe('savePage diffing', () => {
     expect(nb.getEntity('book-hobbit')).toBeNull();
     expect(nb.getEntity('b-hobbit-note')).toBeNull(); // child gone too
     const deleteOps = nb.listOps().filter((op) => op.action === 'delete_block');
-    expect(deleteOps.length).toBe(2);
+    expect(deleteOps.length).toBe(1);
     const deleteHobbit = deleteOps.find((op) => op.targetId === 'book-hobbit')!;
+    expect((deleteHobbit.oldValue as { blocks?: Array<{ id: string }> }).blocks?.map((block) => block.id)).toEqual([
+      'b-hobbit-note',
+    ]);
+    expect(deleteHobbit.summary).toContain('You deleted #book "The Hobbit" and 1 descendant block');
     nb.undoOp(deleteHobbit.id);
     expect(nb.getEntity('book-hobbit')?.fields).toMatchObject({ author: 'J. R. R. Tolkien', status: 'Up next', rating: 4 });
     expect(nb.getPage('page-today').blocks.find((b) => b.id === 'book-hobbit')?.tag).toBe('book');
+    const restoredNote = nb.getPage('page-today').blocks.find((b) => b.id === 'b-hobbit-note');
+    expect(restoredNote?.text).toContain('Chapter 3');
+    expect(restoredNote?.depth).toBe(1);
   });
 });
 

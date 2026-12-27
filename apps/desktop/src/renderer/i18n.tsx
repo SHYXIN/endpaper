@@ -188,8 +188,8 @@ const zh: Record<string, string> = {
   // History
   Never: '从未',
   'Audit trail': '审计记录',
-  'Every change by you and your agents. Undo one change, or approve agent writes.':
-    '记录你和代理的每一次更改。可以撤销单次更改，或批准代理的写入。',
+  'Every change by you and your agents. Undo or redo a change, restore a saved version, or approve agent writes.':
+    '记录你和代理的每一次更改。可以撤销或重做更改、恢复已保存的版本，或批准代理的写入。',
   'Close history': '关闭历史',
   '{count} pending change needs review': '{count} 项待处理更改需要审核',
   '{count} pending changes need review': '{count} 项待处理更改需要审核',
@@ -202,6 +202,22 @@ const zh: Record<string, string> = {
   Approve: '批准',
   Reject: '拒绝',
   'Undo this': '撤销此次更改',
+  Redo: '重做',
+  'Redo failed: {error}': '重做失败：{error}',
+  'Could not load versions: {error}': '无法加载版本：{error}',
+  'Local snapshots': '本地快照',
+  Versions: '版本',
+  'Named versions and restore points are saved only in this notebook file. They are not synced or exported.':
+    '命名版本和还原点只保存在此笔记本文件中，不会同步或导出。',
+  'Restoring replaces the current notebook content with the version and saves a restore point first. History is not rolled back.':
+    '恢复会用该版本替换当前笔记本内容，并先保存一个还原点。历史记录不会回滚。',
+  'Version name': '版本名称',
+  'Name this version': '为此版本命名',
+  'Save version': '保存版本',
+  'No saved versions yet.': '还没有保存的版本。',
+  'Restore point': '还原点',
+  'Named version': '命名版本',
+  'Saved automatically before restoring {name}': '在恢复 {name} 之前自动保存',
   pending: '待处理',
   applied: '已生效',
   rejected: '已拒绝',

@@ -20,6 +20,7 @@ import type {
   TagMeta,
   TagSchema,
   TrashEntry,
+  VersionInfo,
   WriteResult,
 } from '@endpaper/core';
 
@@ -100,6 +101,17 @@ const api = {
     ipcRenderer.invoke('endpaper:rejectOp', id),
   undoOp: (id: number): Promise<{ state: NotebookState; op: OpRecord }> =>
     ipcRenderer.invoke('endpaper:undoOp', id),
+  redoOp: (id: number): Promise<{ state: NotebookState; op: OpRecord }> =>
+    ipcRenderer.invoke('endpaper:redoOp', id),
+  listVersions: (): Promise<VersionInfo[]> => ipcRenderer.invoke('endpaper:listVersions'),
+  saveVersion: (name: string): Promise<{ state: NotebookState; version: VersionInfo }> =>
+    ipcRenderer.invoke('endpaper:saveVersion', name),
+  restoreVersion: (
+    id: string,
+  ): Promise<{ state: NotebookState; version: VersionInfo; restorePoint: VersionInfo; op: OpRecord }> =>
+    ipcRenderer.invoke('endpaper:restoreVersion', id),
+  deleteVersion: (id: string): Promise<{ state: NotebookState; version: VersionInfo }> =>
+    ipcRenderer.invoke('endpaper:deleteVersion', id),
   createConnection: (name: string, policy: ConnectionPolicy): Promise<{ state: NotebookState }> =>
     ipcRenderer.invoke('endpaper:createConnection', name, policy),
   setConnectionPolicy: (name: string, policy: ConnectionPolicy): Promise<{ state: NotebookState }> =>

@@ -84,10 +84,16 @@ function mergeRecord<T>(base: T, local: T, remote: T, label: string, conflicts: 
 }
 
 function mergeOpLog(
-  base: SyncSnapshotOp[],
-  local: SyncSnapshotOp[],
-  remote: SyncSnapshotOp[],
+  baseIn: SyncSnapshotOp[],
+  localIn: SyncSnapshotOp[],
+  remoteIn: SyncSnapshotOp[],
 ): { ops: SyncSnapshotOp[] } | { conflict: string } {
+  // Older snapshots predate redoOf. Treat a missing field as null so the same
+  // older rows compare equal and merge output has one canonical shape.
+  const normalize = (op: SyncSnapshotOp): SyncSnapshotOp => ({ ...op, redoOf: op.redoOf ?? null });
+  const base = baseIn.map(normalize);
+  const local = localIn.map(normalize);
+  const remote = remoteIn.map(normalize);
   const baseMap = new Map(base.map((op) => [op.id, op]));
   const sameBase = (list: SyncSnapshotOp[]): boolean => {
     const seen = new Map<number, SyncSnapshotOp>();
@@ -119,6 +125,7 @@ function mergeOpLog(
       id: remap.get(op.id)!,
       revertOf: op.revertOf !== null && remap.has(op.revertOf) ? remap.get(op.revertOf)! : op.revertOf,
       revertedBy: op.revertedBy !== null && remap.has(op.revertedBy) ? remap.get(op.revertedBy)! : op.revertedBy,
+      redoOf: op.redoOf === null || op.redoOf === undefined ? null : remap.has(op.redoOf) ? remap.get(op.redoOf)! : op.redoOf,
     })),
   ].sort((a, b) => a.id - b.id);
   return { ops: merged };

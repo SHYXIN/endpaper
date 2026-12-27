@@ -139,6 +139,85 @@ describe('three-way snapshot merge', () => {
     expect(withOp.notebookId).toBe('merge-nb');
   });
 
+  it('remaps redoOf when remote undo and redo ops receive fresh ids', () => {
+    const local = clone(base);
+    const remote = clone(base);
+    const nextId = Math.max(0, ...base.opLog.map((op) => op.id)) + 1;
+    local.blocks.push({ id: 'local-block', parentId: 'page-today', position: 90, kind: 'paragraph', text: 'Local block', tag: null });
+    local.opLog.push(fakeOp(nextId, 'local-block'));
+    remote.blocks.push({ id: 'remote-block', parentId: 'page-today', position: 91, kind: 'paragraph', text: 'Remote block', tag: null });
+    remote.opLog.push(
+      {
+        ...fakeOp(nextId, 'remote-block'),
+        action: 'update_field',
+        targetTable: 'entities',
+        field: 'status',
+        oldValue: 'Up next',
+        newValue: 'Finished',
+        status: 'reverted',
+        revertedBy: nextId + 1,
+        redoOf: null,
+      },
+      {
+        ...fakeOp(nextId + 1, 'remote-block'),
+        action: 'update_field',
+        targetTable: 'entities',
+        field: 'status',
+        oldValue: 'Finished',
+        newValue: 'Up next',
+        status: 'reverted',
+        revertOf: nextId,
+        revertedBy: nextId + 2,
+        redoOf: null,
+      },
+      {
+        ...fakeOp(nextId + 2, 'remote-block'),
+        action: 'update_field',
+        targetTable: 'entities',
+        field: 'status',
+        oldValue: 'Up next',
+        newValue: 'Finished',
+        revertOf: null,
+        redoOf: nextId + 1,
+      },
+    );
+
+    const result = mergeSnapshots(base, local, remote);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const mergedRedo = result.snapshot.opLog.find(
+      (op) => op.action === 'update_field' && op.status === 'applied' && typeof op.redoOf === 'number',
+    )!;
+    expect(mergedRedo).toBeTruthy();
+    const mergedUndo = result.snapshot.opLog.find((op) => op.id === mergedRedo.redoOf)!;
+    const mergedOriginal = result.snapshot.opLog.find((op) => op.id === mergedUndo.revertOf)!;
+    expect(mergedRedo.id).toBeGreaterThan(nextId);
+    expect(mergedRedo.redoOf).toBe(mergedUndo.id);
+    expect(mergedUndo.revertedBy).toBe(mergedRedo.id);
+    expect(mergedOriginal.revertedBy).toBe(mergedUndo.id);
+  });
+
+  it('treats a missing redoOf in older snapshots as null so pre-redo rows still merge', () => {
+    nb.updateEntityFields('book-hobbit', { status: 'Finished' });
+    const legacyBase = clone(nb.exportSyncSnapshot('merge-nb'));
+    for (const op of legacyBase.opLog) delete (op as Partial<SyncSnapshotOp>).redoOf;
+    const local = clone(nb.exportSyncSnapshot('merge-nb'));
+    local.entities.find((entity) => entity.id === 'book-hobbit')!.fields.rating = 5;
+    const remote = clone(legacyBase);
+    remote.entities.find((entity) => entity.id === 'book-hobbit')!.fields.author = 'Merged Author';
+    expect(local.opLog.every((op) => op.redoOf === null)).toBe(true);
+    expect(remote.opLog.every((op) => op.redoOf === undefined)).toBe(true);
+    const result = mergeSnapshots(legacyBase, local, remote);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.snapshot.opLog.every((op) => op.redoOf === null)).toBe(true);
+    expect(result.snapshot.entities.find((entity) => entity.id === 'book-hobbit')?.fields).toMatchObject({
+      status: 'Finished',
+      rating: 5,
+      author: 'Merged Author',
+    });
+  });
+
   it('merges a query block text change as a plain string and keeps its kind and null tag', () => {
     const querySpec = (filter: string): string =>
       JSON.stringify({ version: 1, tag: 'book', filter, sort: 'name', direction: 'asc', limit: 10 });

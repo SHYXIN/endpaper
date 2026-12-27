@@ -206,6 +206,26 @@ function registerIpc(): void {
     const op = nb().undoOp(id);
     return { state: nb().getState(), op };
   });
+  ipcMain.handle('endpaper:redoOp', (_event, id: number) => {
+    const op = nb().redoOp(id);
+    return { state: nb().getState(), op };
+  });
+  ipcMain.handle('endpaper:listVersions', () => nb().listVersions());
+  ipcMain.handle('endpaper:saveVersion', (_event, name: string) => {
+    if (typeof name !== 'string') throw new Error('Invalid version name.');
+    const version = nb().saveVersion(name);
+    return { state: nb().getState(), version };
+  });
+  ipcMain.handle('endpaper:restoreVersion', (_event, id: string) => {
+    if (typeof id !== 'string') throw new Error('Invalid version id.');
+    const result = nb().restoreVersion(id);
+    return { ...result, state: nb().getState() };
+  });
+  ipcMain.handle('endpaper:deleteVersion', (_event, id: string) => {
+    if (typeof id !== 'string') throw new Error('Invalid version id.');
+    const version = nb().deleteVersion(id);
+    return { state: nb().getState(), version };
+  });
   ipcMain.handle('endpaper:createConnection', (_event, name: string, policy: ConnectionPolicy) => {
     nb().createConnection(name, policy);
     return { state: nb().getState() };

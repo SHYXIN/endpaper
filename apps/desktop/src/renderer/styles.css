@@ -783,6 +783,39 @@ button.chip-computed:hover { background: #ece7f8; border-color: #c7bae6; }
 .op-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .op-time { font-size: 11.5px; color: #9a9ea5; }
 .op-actions { display: flex; gap: 6px; }
+.versions-panel {
+  display: flex; flex-direction: column; gap: 8px; min-width: 0;
+  border: 1px solid var(--line); border-radius: 12px; padding: 12px; background: #faf9f6;
+}
+.versions-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.versions-head h3 { margin: 0; font-size: 15px; letter-spacing: -0.01em; display: flex; align-items: center; gap: 6px; }
+.version-count {
+  display: inline-block; min-width: 18px; padding: 0 5px; border-radius: 999px;
+  background: #eef0f3; color: var(--ink-2); font-size: 11px; font-weight: 600; text-align: center;
+}
+.versions-sub, .versions-note { margin: 0; font-size: 11.5px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
+.version-save-form { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.version-save-form input {
+  flex: 1; min-width: 0; font: inherit; font-size: 13px; color: var(--ink);
+  background: #fff; border: 1px solid #dcd8d0; border-radius: 7px; padding: 5px 8px;
+}
+.version-error { margin: 0; font-size: 12px; line-height: 1.45; color: #b91c1c; overflow-wrap: anywhere; }
+.version-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.version-row {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  border: 1px solid var(--line); border-radius: 9px; padding: 8px 9px; background: #fff; min-width: 0;
+}
+.version-info { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
+.version-name { font-size: 13px; color: var(--ink); overflow-wrap: anywhere; }
+.version-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+.version-kind {
+  border-radius: 5px; padding: 1px 5px; font-size: 10px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: .04em; background: #eef0f3; color: #4b5563;
+}
+.version-kind.kind-restore-point { background: #fef3c7; color: #92400e; }
+.version-reason { margin: 0; font-size: 11.5px; line-height: 1.45; color: var(--muted); overflow-wrap: anywhere; }
+.version-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.version-empty { padding: 2px 0; }
 .connection-add { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; align-items: end; }
 .connection-add .field { gap: 4px; }
 .connection-list { display: flex; flex-direction: column; gap: 10px; }

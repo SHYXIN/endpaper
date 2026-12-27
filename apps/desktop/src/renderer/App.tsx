@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Backlink, BlockInput, ConnectionPolicy, EditorBlock, ImportResult, NotebookState, PageInfo, SearchHit, SyncConfigInput, SyncConfigView, SyncResult, SyncWatchStatus, TagMeta, TagSchema, TrashEntry } from '@endpaper/core';
+import type { Backlink, BlockInput, ConnectionPolicy, EditorBlock, ImportResult, NotebookState, PageInfo, SearchHit, SyncConfigInput, SyncConfigView, SyncResult, SyncWatchStatus, TagMeta, TagSchema, TrashEntry, VersionInfo } from '@endpaper/core';
 import type { AppInfo, PagePayload } from '../preload/index';
 import { BoardView } from './components/BoardView';
 import { CalendarView } from './components/CalendarView';
@@ -162,6 +162,7 @@ export function App() {
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
   const [toast, setToast] = useState<string | null>(null);
   const [bootError, setBootError] = useState('');
+  const [versions, setVersions] = useState<VersionInfo[]>([]);
   const [ready, setReady] = useState(false);
 
   const activePageIdRef = useRef<string | null>(null);
@@ -197,6 +198,14 @@ export function App() {
       setTrashLoading(false);
     }
   }, []);
+
+  const refreshVersions = useCallback(async () => {
+    try {
+      setVersions(await window.endpaper.listVersions());
+    } catch (error) {
+      showToast(t('Could not load versions: {error}', { error: errorText(error) }));
+    }
+  }, [showToast, t]);
 
   const applyState = useCallback((next: NotebookState) => {
     setState(next);
@@ -252,6 +261,10 @@ export function App() {
   useEffect(() => {
     activePageIdRef.current = activePageId;
   }, [activePageId]);
+
+  useEffect(() => {
+    if (historyOpen) void refreshVersions();
+  }, [historyOpen, refreshVersions]);
 
   const patchEntity = useCallback(
     async (entityId: string, patch: Record<string, unknown>) => {
@@ -576,8 +589,22 @@ export function App() {
     async (res: { state: NotebookState }) => {
       applyState(res.state);
       reconcileTagSelection(res.state);
-      const pageId = activePageIdRef.current;
-      if (pageId) await reloadPage(pageId, true);
+      const currentPageId = activePageIdRef.current;
+      const pageId =
+        currentPageId && res.state.pages.some((page) => page.id === currentPageId)
+          ? currentPageId
+          : firstPageToOpen(res.state.pages)?.id ?? null;
+      if (pageId) {
+        if (pageId !== currentPageId) {
+          activePageIdRef.current = pageId;
+          setActivePageId(pageId);
+        }
+        await reloadPage(pageId, true);
+      } else {
+        activePageIdRef.current = null;
+        setActivePageId(null);
+        setPageData(null);
+      }
       await refreshTrash();
     },
     [applyState, reconcileTagSelection, reloadPage, refreshTrash],
@@ -676,6 +703,44 @@ export function App() {
       }
     },
     [afterOpChange, showToast, t],
+  );
+
+  const handleRedo = useCallback(
+    async (id: number) => {
+      try {
+        await afterOpChange(await window.endpaper.redoOp(id));
+      } catch (error) {
+        showToast(t('Redo failed: {error}', { error: errorText(error) }));
+      }
+    },
+    [afterOpChange, showToast, t],
+  );
+
+  const handleSaveVersion = useCallback(
+    async (name: string) => {
+      const res = await window.endpaper.saveVersion(name);
+      applyState(res.state);
+      setVersions(await window.endpaper.listVersions());
+    },
+    [applyState],
+  );
+
+  const handleRestoreVersion = useCallback(
+    async (id: string) => {
+      const res = await window.endpaper.restoreVersion(id);
+      await afterOpChange(res);
+      setVersions(await window.endpaper.listVersions());
+    },
+    [afterOpChange],
+  );
+
+  const handleDeleteVersion = useCallback(
+    async (id: string) => {
+      const res = await window.endpaper.deleteVersion(id);
+      applyState(res.state);
+      setVersions(await window.endpaper.listVersions());
+    },
+    [applyState],
   );
 
   const handleApproveAll = useCallback(
@@ -1517,12 +1582,17 @@ export function App() {
       {historyOpen ? (
         <HistoryDrawer
           ops={state.ops}
+          versions={versions}
           onClose={() => setHistoryOpen(false)}
           onApprove={(id) => void handleApprove(id)}
           onReject={(id) => void handleReject(id)}
           onUndo={(id) => void handleUndo(id)}
+          onRedo={(id) => void handleRedo(id)}
           onApproveAll={(ids) => void handleApproveAll(ids)}
           onRejectAll={(ids) => void handleRejectAll(ids)}
+          onSaveVersion={handleSaveVersion}
+          onRestoreVersion={handleRestoreVersion}
+          onDeleteVersion={handleDeleteVersion}
         />
       ) : null}
 

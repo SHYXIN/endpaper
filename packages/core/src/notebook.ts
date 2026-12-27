@@ -60,6 +60,8 @@ import type {
   PageInfo,
   PageSnapshot,
   PageSnapshotBlock,
+  RestoreVersionResult,
+  RestoreVersionValue,
   SearchHit,
   StoredTrashEntry,
   SyncConfigInput,
@@ -71,11 +73,16 @@ import type {
   TagMeta,
   TagSchema,
   TrashEntry,
+  VersionContentSnapshot,
+  VersionInfo,
+  VersionRecord,
   WriteResult,
 } from './types.js';
 
 const HUMAN: Actor = { kind: 'human', name: 'you' };
 const TRASH_KEY = 'trash.pages';
+const VERSIONS_KEY = 'versions';
+const MAX_VERSION_NAME_LENGTH = 120;
 const MAX_COMMENT_LENGTH = 2000;
 const MAX_COMMENT_AUTHOR_LENGTH = 80;
 
@@ -164,6 +171,7 @@ interface OpRow {
   batch_id: string | null;
   revert_of: number | null;
   reverted_by: number | null;
+  redo_of: number | null;
 }
 
 interface OpInsert {
@@ -177,6 +185,12 @@ interface OpInsert {
   status: OpStatus;
   batchId?: string | null;
   revertOf?: number | null;
+  redoOf?: number | null;
+}
+
+interface DeletedBlockValue extends BulkDeleteBlockSnapshot {
+  /** Descendants of the deleted root, parent before child, without the root itself. */
+  blocks?: BulkDeleteBlockSnapshot[];
 }
 
 interface OpLike {
@@ -1368,14 +1382,30 @@ export class Notebook {
         }
       }
 
-      // 3. delete blocks that disappeared from the page, deepest first
-      const toDelete = [...existingWithDepth.entries()]
-        .filter(([id]) => !inputIds.has(id))
-        .sort((a, b) => b[1] - a[1]);
-      for (const [id] of toDelete) {
+      // 3. delete only top-most removed blocks. Each removed subtree is one
+      // undoable op whose snapshot carries the root and all of its descendants.
+      const deletedIds = new Set([...existingWithDepth.keys()].filter((id) => !inputIds.has(id)));
+      const deletedRoots = [...deletedIds]
+        .filter((id) => {
+          const parentId = all.get(id)?.parent_id ?? null;
+          return !parentId || !deletedIds.has(parentId);
+        })
+        .sort((a, b) => (existingWithDepth.get(b) ?? 0) - (existingWithDepth.get(a) ?? 0) || a.localeCompare(b));
+      const children = this.childrenMap(all);
+      const subtreeSnapshot = (rootId: string): DeletedBlockValue => {
+        const snapshots: DeletedBlockValue[] = [];
+        const walk = (id: string) => {
+          snapshots.push(this.blockSnapshot(id) as DeletedBlockValue);
+          for (const child of children.get(id) ?? []) walk(child.id);
+        };
+        walk(rootId);
+        const [root, ...descendants] = snapshots;
+        return { ...root, ...(descendants.length > 0 ? { blocks: descendants } : {}) };
+      };
+      for (const id of deletedRoots) {
         const current = this.db.prepare('SELECT id FROM blocks WHERE id = ?').get(id);
         if (!current) continue;
-        const snapshot = this.blockSnapshot(id);
+        const snapshot = subtreeSnapshot(id);
         recordApplied(
           { action: 'delete_block', targetTable: 'blocks', targetId: id, field: null, oldValue: snapshot, newValue: null },
           { oldValue: snapshot, newValue: null },
@@ -1996,8 +2026,8 @@ export class Notebook {
   private insertOp(op: OpInsert): number {
     const result = this.db
       .prepare(
-        `INSERT INTO op_log (ts, actor_kind, actor_name, action, target_table, target_id, field, old_value, new_value, status, batch_id, revert_of)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO op_log (ts, actor_kind, actor_name, action, target_table, target_id, field, old_value, new_value, status, batch_id, revert_of, redo_of)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         new Date().toISOString(),
@@ -2012,6 +2042,7 @@ export class Notebook {
         op.status,
         op.batchId ?? null,
         op.revertOf ?? null,
+        op.redoOf ?? null,
       );
     return Number(result.lastInsertRowid);
   }
@@ -2044,6 +2075,7 @@ export class Notebook {
       batchId: row.batch_id,
       revertOf: row.revert_of,
       revertedBy: row.reverted_by,
+      redoOf: row.redo_of ?? null,
       summary: this.describeOpRow(row, tagMap),
     };
   }
@@ -2055,6 +2087,9 @@ export class Notebook {
         return `Undo of #${row.revert_of}: ${this.describeBasicOp(original, tagMap)}`;
       }
       return `Undo of #${row.revert_of}`;
+    }
+    if (row.redo_of !== null) {
+      return `Redo of #${row.redo_of}: ${this.describeBasicOp(row, tagMap)}`;
     }
     return this.describeBasicOp(row, tagMap);
   }
@@ -2100,8 +2135,11 @@ export class Notebook {
         return `${actor} updated block ${row.target_id}`;
       }
       case 'delete_block': {
-        const snap = oldValue as { text?: string; tag?: string | null } | null;
-        return `${actor} deleted ${snap?.tag ? `#${snap.tag} ` : 'block '}"${truncate(String(snap?.text ?? row.target_id), 40)}"`;
+        const snap = oldValue as DeletedBlockValue | null;
+        const descendants = snap?.blocks?.length ?? 0;
+        const tail =
+          descendants > 0 ? ` and ${descendants} ${descendants === 1 ? 'descendant block' : 'descendant blocks'}` : '';
+        return `${actor} deleted ${snap?.tag ? `#${snap.tag} ` : 'block '}"${truncate(String(snap?.text ?? row.target_id), 40)}"${tail}`;
       }
       case 'move_block': {
         const block = this.db.prepare('SELECT text FROM blocks WHERE id = ?').get(row.target_id) as { text: string } | undefined;
@@ -2190,6 +2228,10 @@ export class Notebook {
           40,
         )}"`;
       }
+      case 'restore_version': {
+        const restored = newValue as RestoreVersionValue | null;
+        return `${actor} restored version "${truncate(String(restored?.versionName ?? row.target_id), 60)}"`;
+      }
       default:
         return `${actor} changed ${row.target_id}`;
     }
@@ -2231,6 +2273,7 @@ export class Notebook {
               JSON.stringify(withoutComputedFields(this.getTag(snap.tag), snap.fields ?? {})),
             );
         } else {
+          this.assertNoChildBlocksForCreationUndo(op.targetId);
           this.db.prepare('DELETE FROM blocks WHERE id = ?').run(op.targetId);
         }
         break;
@@ -2271,6 +2314,7 @@ export class Notebook {
               .run(op.targetId, snap.tag, JSON.stringify(fields));
           }
         } else {
+          this.assertNoChildBlocksForCreationUndo(op.targetId);
           this.db.prepare('DELETE FROM blocks WHERE id = ?').run(op.targetId);
         }
         break;
@@ -2310,14 +2354,7 @@ export class Notebook {
         if (direction === 'forward') {
           this.db.prepare('DELETE FROM blocks WHERE id = ?').run(op.targetId);
         } else {
-          const snap = op.oldValue as {
-            parentId: string | null;
-            position: number;
-            kind: ContentBlockKind;
-            text: string;
-            tag: string | null;
-            fields?: Record<string, unknown>;
-          };
+          const snap = op.oldValue as DeletedBlockValue;
           if (snap.tag) this.ensureTag(snap.tag);
           this.db
             .prepare('INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)')
@@ -2330,6 +2367,20 @@ export class Notebook {
                 snap.tag,
                 JSON.stringify(withoutComputedFields(this.getTag(snap.tag), snap.fields ?? {})),
               );
+          }
+          // Newer delete ops carry the rest of the deleted subtree. Restore it
+          // parent before child, with each tagged block's exact stored fields.
+          for (const block of snap.blocks ?? []) {
+            if (block.tag) this.ensureTag(block.tag);
+            this.db
+              .prepare('INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)')
+              .run(block.id, block.parentId, block.position, block.kind, block.text, block.tag);
+            if (block.tag) {
+              const fields = withoutComputedFields(this.getTag(block.tag), block.fields ?? {});
+              this.db
+                .prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
+                .run(block.id, block.tag, JSON.stringify(fields));
+            }
           }
         }
         break;
@@ -2380,6 +2431,16 @@ export class Notebook {
           }
         } else {
           this.rejectPageWithChildren(op.targetId);
+          const snap = op.newValue as PageSnapshot | null;
+          const createdIds = new Set((snap?.blocks ?? []).map((block) => block.id));
+          const laterBlocks = [...this.collectDescendants(op.targetId, this.loadAllBlocks()).keys()].filter(
+            (id) => !createdIds.has(id),
+          );
+          if (laterBlocks.length > 0) {
+            throw new Error(
+              'Cannot undo creating this page while it has blocks added later. Undo the changes that added them first.',
+            );
+          }
           this.db.prepare('DELETE FROM blocks WHERE id = ?').run(op.targetId);
         }
         break;
@@ -2599,8 +2660,26 @@ export class Notebook {
         }
         break;
       }
+      case 'restore_version': {
+        const restore = value as RestoreVersionValue | null;
+        if (!restore?.snapshot) throw new Error('Invalid version restore');
+        this.applyContentSnapshot(restore.snapshot);
+        break;
+      }
       default:
         throw new Error(`Unsupported op action: ${op.action}`);
+    }
+  }
+
+  /** Undoing a creation must not cascade away blocks that later changes added. */
+  private assertNoChildBlocksForCreationUndo(blockId: string): void {
+    const child = this.db.prepare('SELECT id FROM blocks WHERE parent_id = ? LIMIT 1').get(blockId) as
+      | { id: string }
+      | undefined;
+    if (child) {
+      throw new Error(
+        'Cannot undo creating this block while it has child blocks. Undo the changes that added its children first.',
+      );
     }
   }
 
@@ -2667,6 +2746,59 @@ export class Notebook {
       if (op.action === 'delete_page') this.removeTrashEntry(op.targetId);
       this.db.prepare("UPDATE op_log SET status = 'reverted', reverted_by = ? WHERE id = ?").run(inverseId, opId);
       return this.getOp(inverseId)!;
+    });
+  }
+
+  /**
+   * Re-apply an applied undo row by appending a fresh applied op that points at
+   * it through redoOf. The redo row has the original before/after payload, so
+   * undoOp can undo it again. An undo row is redoable only while it is still
+   * applied, its original op is still reverted by it, and no newer normal edit
+   * has been applied after it. Undo/redo rows themselves do not clear redo.
+   */
+  redoOp(undoOpId: number, actor: Actor = HUMAN): OpRecord {
+    return this.tx(() => {
+      const row = this.getOpRow(undoOpId);
+      if (!row) throw new Error(`Change not found: #${undoOpId}`);
+      if (row.revert_of === null) {
+        throw new Error(`Change #${undoOpId} is not an undo change; only an applied undo change can be redone`);
+      }
+      if (row.status !== 'applied') {
+        throw new Error(`Undo change #${undoOpId} is ${row.status}; only an applied undo change can be redone`);
+      }
+      const newer = this.db
+        .prepare(
+          "SELECT id FROM op_log WHERE id > ? AND status = 'applied' AND revert_of IS NULL AND redo_of IS NULL ORDER BY id DESC LIMIT 1",
+        )
+        .get(undoOpId) as { id: number } | undefined;
+      if (newer) {
+        throw new Error(`Undo change #${undoOpId} is stale: change #${newer.id} was applied after it. Undo or redo in order.`);
+      }
+      const original = this.getOpRow(row.revert_of);
+      if (!original || original.status !== 'reverted' || original.reverted_by !== undoOpId) {
+        throw new Error(`Undo change #${undoOpId} is stale: its original change is no longer reverted by it`);
+      }
+      const already = this.db.prepare('SELECT id FROM op_log WHERE redo_of = ? LIMIT 1').get(undoOpId) as
+        | { id: number }
+        | undefined;
+      if (already) throw new Error(`Undo change #${undoOpId} has already been redone as #${already.id}`);
+      const op = this.mapOpWithoutSummary(original);
+      const redoId = this.insertOp({
+        actor,
+        action: op.action,
+        targetTable: op.targetTable,
+        targetId: op.targetId,
+        field: op.field,
+        oldValue: op.oldValue,
+        newValue: op.newValue,
+        status: 'applied',
+        batchId: randomUUID(),
+        redoOf: undoOpId,
+      });
+      this.applyDirection(op, 'forward');
+      if (op.action === 'delete_page') this.restoreTrashEntryFromSnapshot(op.targetId, op.oldValue as PageSnapshot);
+      this.db.prepare("UPDATE op_log SET status = 'reverted', reverted_by = ? WHERE id = ?").run(redoId, undoOpId);
+      return this.getOp(redoId)!;
     });
   }
 
@@ -2770,6 +2902,17 @@ export class Notebook {
     });
   }
 
+  /** A redone page delete should be recoverable from Trash again. */
+  private restoreTrashEntryFromSnapshot(pageId: string, snapshot: PageSnapshot): void {
+    const entry: StoredTrashEntry = {
+      pageId,
+      title: snapshot.page.text,
+      deletedAt: new Date().toISOString(),
+      snapshot,
+    };
+    this.writeTrashRecords([entry, ...this.readTrashRecords().filter((candidate) => candidate.pageId !== pageId)]);
+  }
+
   getSyncStateValues(): Record<string, string> {
     const rows = this.db.prepare('SELECT key, value FROM sync_state').all() as unknown as Array<{ key: string; value: string }>;
     return Object.fromEntries(rows.map((row) => [row.key, row.value]));
@@ -2784,6 +2927,272 @@ export class Notebook {
         else upsert.run(key, value);
       }
     });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* local-only named versions and restore points                        */
+  /* ------------------------------------------------------------------ */
+
+  private isVersionRecord(value: unknown): value is VersionRecord {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+    const record = value as Partial<VersionRecord>;
+    if (
+      typeof record.id !== 'string' ||
+      typeof record.name !== 'string' ||
+      typeof record.createdAt !== 'string' ||
+      (record.kind !== 'named' && record.kind !== 'restore-point')
+    ) {
+      return false;
+    }
+    const snapshot = record.snapshot as Partial<VersionContentSnapshot> | undefined;
+    return Boolean(
+      snapshot &&
+        typeof snapshot === 'object' &&
+        Array.isArray(snapshot.tags) &&
+        Array.isArray(snapshot.pages) &&
+        Array.isArray(snapshot.blocks) &&
+        Array.isArray(snapshot.entities) &&
+        Array.isArray(snapshot.comments) &&
+        Array.isArray(snapshot.connections),
+    );
+  }
+
+  private readVersionRecords(): VersionRecord[] {
+    const row = this.db.prepare('SELECT value FROM sync_state WHERE key = ?').get(VERSIONS_KEY) as
+      | { value: string }
+      | undefined;
+    if (!row) return [];
+    const parsed = parseJson<unknown>(row.value);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((entry): entry is VersionRecord => this.isVersionRecord(entry));
+  }
+
+  private writeVersionRecords(records: VersionRecord[]): void {
+    if (records.length === 0) {
+      this.db.prepare('DELETE FROM sync_state WHERE key = ?').run(VERSIONS_KEY);
+      return;
+    }
+    this.db
+      .prepare('INSERT INTO sync_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(VERSIONS_KEY, JSON.stringify(records));
+  }
+
+  private versionInfo(record: VersionRecord): VersionInfo {
+    return {
+      id: record.id,
+      name: record.name,
+      kind: record.kind,
+      createdAt: record.createdAt,
+      ...(record.restoreOf ? { restoreOf: { ...record.restoreOf } } : {}),
+    };
+  }
+
+  private currentContentSnapshot(): VersionContentSnapshot {
+    const full = this.exportSyncSnapshot('local-version');
+    return {
+      tags: full.tags,
+      pages: full.pages,
+      blocks: full.blocks,
+      entities: full.entities,
+      comments: full.comments,
+      connections: full.connections,
+    };
+  }
+
+  private uniqueVersionName(base: string, records: VersionRecord[]): string {
+    const taken = new Set(records.map((record) => record.name.toLowerCase()));
+    if (!taken.has(base.toLowerCase())) return base;
+    for (let index = 2; ; index += 1) {
+      const candidate = `${base} (${index})`;
+      if (!taken.has(candidate.toLowerCase())) return candidate;
+    }
+  }
+
+  /** List saved version metadata, newest first. Snapshots stay in local SQLite. */
+  listVersions(): VersionInfo[] {
+    return this.readVersionRecords().map((record) => this.versionInfo(record));
+  }
+
+  /**
+   * Save a named snapshot of all notebook content in local sync_state key
+   * `versions`. Names are trimmed to 1..120 characters and unique,
+   * case-insensitively. Saving a version writes no op.
+   */
+  saveVersion(name: string): VersionInfo {
+    const clean = String(name ?? '').trim();
+    if (!clean) throw new Error('Version name is required');
+    if (clean.length > MAX_VERSION_NAME_LENGTH) {
+      throw new Error(`Version name is too long (max ${MAX_VERSION_NAME_LENGTH} characters)`);
+    }
+    return this.tx(() => {
+      const records = this.readVersionRecords();
+      if (records.some((record) => record.name.toLowerCase() === clean.toLowerCase())) {
+        throw new Error(`A version named "${clean}" already exists`);
+      }
+      const record: VersionRecord = {
+        id: randomUUID(),
+        name: clean,
+        kind: 'named',
+        createdAt: new Date().toISOString(),
+        snapshot: this.currentContentSnapshot(),
+      };
+      this.writeVersionRecords([record, ...records]);
+      return this.versionInfo(record);
+    });
+  }
+
+  deleteVersion(versionId: string): VersionInfo {
+    return this.tx(() => {
+      const records = this.readVersionRecords();
+      const target = records.find((record) => record.id === versionId);
+      if (!target) throw new Error(`Version not found: ${versionId}`);
+      this.writeVersionRecords(records.filter((record) => record.id !== versionId));
+      return this.versionInfo(target);
+    });
+  }
+
+  /**
+   * Replace notebook content with a saved version. This first stores an
+   * automatic restore point of the current content, then appends one
+   * restore_version op whose old/new values are the before/after content, so
+   * undoOp returns to the pre-restore content. op_log is append-only.
+   */
+  restoreVersion(versionId: string, actor: Actor = HUMAN): RestoreVersionResult {
+    return this.tx(() => {
+      const records = this.readVersionRecords();
+      const target = records.find((record) => record.id === versionId);
+      if (!target) throw new Error(`Version not found: ${versionId}`);
+      const before = this.currentContentSnapshot();
+      const restorePoint: VersionRecord = {
+        id: randomUUID(),
+        name: this.uniqueVersionName(`Before restoring ${target.name}`, records),
+        kind: 'restore-point',
+        createdAt: new Date().toISOString(),
+        restoreOf: { id: target.id, name: target.name },
+        snapshot: before,
+      };
+      const oldValue: RestoreVersionValue = {
+        versionId: restorePoint.id,
+        versionName: restorePoint.name,
+        snapshot: before,
+      };
+      const newValue: RestoreVersionValue = {
+        versionId: target.id,
+        versionName: target.name,
+        snapshot: target.snapshot,
+      };
+      this.writeVersionRecords([restorePoint, ...records]);
+      const opId = this.insertOp({
+        actor,
+        action: 'restore_version',
+        targetTable: 'notebook',
+        targetId: target.id,
+        field: null,
+        oldValue,
+        newValue,
+        status: 'applied',
+        batchId: randomUUID(),
+      });
+      this.applyDirection(
+        { action: 'restore_version', targetTable: 'notebook', targetId: target.id, field: null, oldValue, newValue },
+        'forward',
+      );
+      return { version: this.versionInfo(target), restorePoint: this.versionInfo(restorePoint), op: this.getOp(opId)! };
+    });
+  }
+
+  /**
+   * Replace every synced content row from one version snapshot. Local-only
+   * state (sync config, trash, versions) and the append-only op_log stay put.
+   */
+  private applyContentSnapshot(snapshot: VersionContentSnapshot): void {
+    if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) throw new Error('Invalid version snapshot');
+    const { tags, pages, blocks, entities, comments, connections } = snapshot;
+    if (![tags, pages, blocks, entities, comments, connections].every((list) => Array.isArray(list))) {
+      throw new Error('Invalid version snapshot');
+    }
+    this.db.exec('DELETE FROM entities; DELETE FROM comments; DELETE FROM blocks; DELETE FROM tags; DELETE FROM connections;');
+    const snapshotTags = new Map<string, TagSchema>();
+    const insertTag = this.db.prepare('INSERT INTO tags (name, icon, color, schema_json) VALUES (?, ?, ?, ?)');
+    for (const tag of tags as TagSchema[]) {
+      if (!tag || typeof tag.name !== 'string' || !Array.isArray(tag.fields)) {
+        throw new Error('Invalid tag in version snapshot');
+      }
+      snapshotTags.set(tag.name, tag);
+      insertTag.run(tag.name, String(tag.icon ?? ''), String(tag.color ?? ''), JSON.stringify(tag.fields));
+    }
+    const insertPage = this.db.prepare(
+      "INSERT INTO blocks (id, parent_id, page_parent_id, position, kind, text, tag) VALUES (?, NULL, ?, ?, 'page', ?, NULL)",
+    );
+    const pageIds = new Set<string>();
+    for (const page of pages as SyncSnapshotPage[]) {
+      if (!page || typeof page.id !== 'string') throw new Error('Invalid page in version snapshot');
+      pageIds.add(page.id);
+      insertPage.run(page.id, page.parentId ?? null, Math.floor(Number(page.position) || 0), String(page.title ?? ''));
+    }
+    const blockList = blocks as SyncSnapshotBlock[];
+    const blockById = new Map(blockList.map((block) => [block.id, block]));
+    const depthCache = new Map<string, number>();
+    const depthOf = (block: SyncSnapshotBlock, seen: Set<string> = new Set()): number => {
+      const cached = depthCache.get(block.id);
+      if (cached !== undefined) return cached;
+      if (seen.has(block.id)) throw new Error('Version snapshot contains a block cycle.');
+      seen.add(block.id);
+      let depth = 0;
+      if (block.parentId !== null && block.parentId !== undefined) {
+        if (pageIds.has(block.parentId)) depth = 0;
+        else {
+          const parent = blockById.get(block.parentId);
+          if (!parent) throw new Error('Version snapshot has a block with a missing parent.');
+          depth = depthOf(parent, seen) + 1;
+        }
+      }
+      depthCache.set(block.id, depth);
+      return depth;
+    };
+    const sortedBlocks = [...blockList].sort((a, b) => depthOf(a) - depthOf(b) || a.id.localeCompare(b.id));
+    const insertBlock = this.db.prepare('INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)');
+    for (const block of sortedBlocks) {
+      if (!block || typeof block.id !== 'string' || typeof block.kind !== 'string') {
+        throw new Error('Invalid block in version snapshot');
+      }
+      insertBlock.run(
+        block.id,
+        block.parentId ?? null,
+        Math.floor(Number(block.position) || 0),
+        block.kind,
+        String(block.text ?? ''),
+        block.tag ?? null,
+      );
+    }
+    const insertEntity = this.db.prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)');
+    for (const entity of entities) {
+      if (!entity || typeof entity.id !== 'string' || typeof entity.tag !== 'string') {
+        throw new Error('Invalid entity in version snapshot');
+      }
+      const fields = withoutComputedFields(snapshotTags.get(entity.tag), entity.fields ?? {});
+      insertEntity.run(entity.id, entity.tag, JSON.stringify(fields));
+    }
+    const insertComment = this.db.prepare(
+      'INSERT INTO comments (id, page_id, author, body, created_at) VALUES (?, ?, ?, ?, ?)',
+    );
+    for (const comment of comments as Comment[]) {
+      if (
+        !comment ||
+        typeof comment.id !== 'string' ||
+        typeof comment.pageId !== 'string' ||
+        typeof comment.author !== 'string' ||
+        typeof comment.body !== 'string' ||
+        typeof comment.createdAt !== 'string'
+      ) {
+        throw new Error('Invalid comment in version snapshot');
+      }
+      insertComment.run(comment.id, comment.pageId, comment.author, comment.body, comment.createdAt);
+    }
+    const insertConnection = this.db.prepare('INSERT INTO connections (name, policy, created_at) VALUES (?, ?, ?)');
+    for (const connection of connections as ConnectionRecord[]) {
+      insertConnection.run(String(connection.name), String(connection.policy), String(connection.createdAt));
+    }
   }
 
   exportSyncSnapshot(notebookId: string): SyncSnapshotData {
@@ -2828,6 +3237,7 @@ export class Notebook {
       batchId: row.batch_id,
       revertOf: row.revert_of,
       revertedBy: row.reverted_by,
+      redoOf: row.redo_of ?? null,
     }));
     const connections = this.listConnections()
       .map((connection) => ({ ...connection }))
@@ -2921,7 +3331,7 @@ export class Notebook {
         insertEntity.run(entity.id, entity.tag, JSON.stringify(fields));
       }
       const insertOp = this.db.prepare(
-        'INSERT INTO op_log (id, ts, actor_kind, actor_name, action, target_table, target_id, field, old_value, new_value, status, batch_id, revert_of, reverted_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO op_log (id, ts, actor_kind, actor_name, action, target_table, target_id, field, old_value, new_value, status, batch_id, revert_of, reverted_by, redo_of) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       );
       for (const op of opLog as Array<Record<string, any>>) {
         insertOp.run(
@@ -2939,6 +3349,7 @@ export class Notebook {
           op.batchId ?? null,
           op.revertOf === null || op.revertOf === undefined ? null : Number(op.revertOf),
           op.revertedBy === null || op.revertedBy === undefined ? null : Number(op.revertedBy),
+          op.redoOf === null || op.redoOf === undefined ? null : Number(op.redoOf),
         );
       }
       const insertConnection = this.db.prepare('INSERT INTO connections (name, policy, created_at) VALUES (?, ?, ?)');

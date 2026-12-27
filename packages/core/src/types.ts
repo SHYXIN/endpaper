@@ -193,7 +193,8 @@ export type OpAction =
   | 'bulk_update_field'
   | 'bulk_set_tag'
   | 'bulk_delete_entities'
-  | 'add_comment';
+  | 'add_comment'
+  | 'restore_version';
 
 /** Old and new values of one bulk field op, keyed by entity id. */
 export interface BulkUpdateFieldValue {
@@ -258,6 +259,8 @@ export interface OpRecord {
   batchId: string | null;
   revertOf: number | null;
   revertedBy: number | null;
+  /** For a redo row, the applied undo row it reapplies. Null for every other op. */
+  redoOf: number | null;
   summary: string;
 }
 
@@ -329,6 +332,8 @@ export interface SyncSnapshotOp {
   batchId: string | null;
   revertOf: number | null;
   revertedBy: number | null;
+  /** Optional so snapshots made before redo existed still import. */
+  redoOf?: number | null;
 }
 
 export interface SyncSnapshotPage {
@@ -368,6 +373,55 @@ export interface SyncConfigView {
   autoSync?: boolean;
   baseRemoteRevision?: number;
   lastSyncedAt?: string | null;
+}
+
+/**
+ * Version snapshots are local-only. They hold the same notebook content that
+ * sync snapshots carry, but never sync_state, op history, or sync secrets.
+ */
+export type VersionKind = 'named' | 'restore-point';
+
+export interface VersionRestoreOf {
+  id: string;
+  name: string;
+}
+
+/** Metadata returned by Notebook.listVersions, newest first. */
+export interface VersionInfo {
+  id: string;
+  name: string;
+  kind: VersionKind;
+  createdAt: string;
+  /** Set only on a restore point: the version whose restore created it. */
+  restoreOf?: VersionRestoreOf;
+}
+
+/** Complete notebook content stored with one version (op_log and sync_state stay out). */
+export interface VersionContentSnapshot {
+  tags: TagSchema[];
+  pages: SyncSnapshotPage[];
+  blocks: SyncSnapshotBlock[];
+  entities: Array<{ id: string; tag: string; fields: Record<string, unknown> }>;
+  comments: Comment[];
+  connections: ConnectionRecord[];
+}
+
+/** Stored locally in sync_state key `versions`. */
+export interface VersionRecord extends VersionInfo {
+  snapshot: VersionContentSnapshot;
+}
+
+/** oldValue/newValue payload of one restore_version op. */
+export interface RestoreVersionValue {
+  versionId: string;
+  versionName: string;
+  snapshot: VersionContentSnapshot;
+}
+
+export interface RestoreVersionResult {
+  version: VersionInfo;
+  restorePoint: VersionInfo;
+  op: OpRecord;
 }
 
 export type SyncAction = 'pushed' | 'pulled' | 'up_to_date' | 'conflict';

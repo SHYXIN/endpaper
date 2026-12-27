@@ -7109,6 +7109,260 @@ try {
     return evidence;
   });
 
+  await step('history depth: named versions, restore points, undo and redo work through the History panel (P3-01)', async () => {
+    const suffix = Date.now().toString(36);
+    const versionName = `E2E checkpoint ${suffix}`;
+    const contentFields = (snapshot) => {
+      const { tags, pages, blocks, entities, comments, connections } = snapshot;
+      return JSON.stringify({ tags, pages, blocks, entities, comments, connections });
+    };
+    const baselineSnapshot = nb.exportSyncSnapshot('e2e-history');
+    const baselineContent = contentFields(baselineSnapshot);
+    const baselinePages = nb.listPages().map((entry) => entry.id);
+    const baselineRevision = nb.getRevision();
+    const originalViewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+
+    await page.locator('[data-testid="view-doc"]').click();
+    await page.locator('[data-testid="page-page-today"]').click();
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'could not open page-today for the history check',
+    );
+
+    // History opens on an empty version list and rejects an empty name in place.
+    await page.locator('[data-testid="history-button"]').click();
+    await page.waitForSelector('[data-testid="history-drawer"]');
+    await page.waitForSelector('[data-testid="version-empty"]');
+    expect((await page.locator('[data-testid="version-count"]').textContent())?.trim() === '0', 'version count should start at 0');
+    await page.locator('[data-testid="save-version"]').click();
+    await waitFor(
+      async () => ((await page.locator('[data-testid="version-error"]').textContent()) ?? '').includes('Version name is required'),
+      'empty version name did not show the core validation error',
+    );
+    expect(nb.listVersions().length === 0, 'an empty version name created a version');
+
+    await page.locator('[data-testid="version-name-input"]').fill(versionName);
+    await page.locator('[data-testid="save-version"]').click();
+    await waitFor(() => nb.listVersions().some((entry) => entry.name === versionName), 'named version was not saved');
+    const version = nb.listVersions().find((entry) => entry.name === versionName);
+    await page.waitForSelector(`[data-testid="version-${version.id}"]`);
+    expect(
+      (await page.locator(`[data-testid="version-${version.id}"]`).getAttribute('data-kind')) === 'named',
+      'named version row kind is wrong',
+    );
+    const versionRowText = (await page.locator(`[data-testid="version-${version.id}"]`).textContent()) ?? '';
+    expect(
+      versionRowText.includes(versionName) && versionRowText.includes('Named version'),
+      `version row is missing its name or kind: ${versionRowText}`,
+    );
+    expect(/[A-Z][a-z]{2} \d{1,2}, \d{2}:\d{2}:\d{2}/.test(versionRowText), `version row is missing a readable time: ${versionRowText}`);
+    expect((await page.locator('[data-testid="version-count"]').textContent())?.trim() === '1', 'version count did not become 1');
+
+    // Duplicate names are rejected, case-insensitively, and write nothing.
+    await page.locator('[data-testid="version-name-input"]').fill(versionName.toLowerCase());
+    await page.locator('[data-testid="save-version"]').click();
+    await waitFor(
+      async () => ((await page.locator('[data-testid="version-error"]').textContent()) ?? '').includes('already exists'),
+      'duplicate version name did not show the core validation error',
+    );
+    expect(nb.listVersions().length === 1, 'duplicate version name wrote another version');
+    await page.locator('[data-testid="version-name-input"]').fill('');
+
+    // Make a visible change: a temporary page. It becomes the active page.
+    await page.locator('[data-testid="history-close"]').click();
+    await page.waitForSelector('[data-testid="history-drawer"]', { state: 'hidden' });
+    await page.locator('[data-testid="new-page"]').click();
+    await waitFor(() => nb.listPages().length === baselinePages.length + 1, 'new temporary page was not created');
+    const tempPage = nb.listPages().find((entry) => !baselinePages.includes(entry.id));
+    expect(Boolean(tempPage), 'could not identify the temporary page');
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Untitled page',
+      'new temporary page did not open',
+    );
+    await page.waitForSelector(`[data-testid="page-${tempPage.id}"]`);
+    const changedContent = contentFields(nb.exportSyncSnapshot('e2e-history'));
+    expect(changedContent !== baselineContent, 'creating the temporary page did not change content');
+
+    // Restore the named version through History. The missing active page falls back.
+    await page.locator('[data-testid="history-button"]').click();
+    await page.waitForSelector('[data-testid="history-drawer"]');
+    await page.locator(`[data-testid="restore-version-${version.id}"]`).click();
+    await waitFor(() => !nb.listPages().some((entry) => entry.id === tempPage.id), 'restoring the version did not remove the temporary page');
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'restore did not fall back from the removed active page',
+    );
+    await waitFor(
+      () => nb.listVersions().some((entry) => entry.kind === 'restore-point' && entry.restoreOf?.id === version.id),
+      'restore did not create an automatic restore point',
+    );
+    const restorePoint = nb.listVersions().find((entry) => entry.kind === 'restore-point' && entry.restoreOf?.id === version.id);
+    await page.waitForSelector(`[data-testid="version-${restorePoint.id}"]`);
+    expect(
+      (await page.locator(`[data-testid="version-${restorePoint.id}"]`).getAttribute('data-kind')) === 'restore-point',
+      'restore point row kind is wrong',
+    );
+    const restorePointText = (await page.locator(`[data-testid="version-${restorePoint.id}"]`).textContent()) ?? '';
+    expect(
+      restorePointText.includes('Restore point') && restorePointText.includes(`Saved automatically before restoring ${versionName}`),
+      `restore point row is missing its reason: ${restorePointText}`,
+    );
+    expect(contentFields(nb.exportSyncSnapshot('e2e-history')) === baselineContent, 'restored content differs from the saved version');
+    const restoreOp = nb.listOps(20).find((op) => op.action === 'restore_version' && op.status === 'applied');
+    expect(Boolean(restoreOp && restoreOp.targetId === version.id), 'restore_version op was not appended');
+    expect(
+      (restoreOp.summary ?? '').includes(`You restored version "${versionName}"`),
+      `restore summary is not readable: ${restoreOp.summary}`,
+    );
+    await page.waitForSelector(`[data-testid="op-row-${restoreOp.id}"]`);
+    expect(
+      ((await page.locator(`[data-testid="op-summary-${restoreOp.id}"]`).textContent()) ?? '').includes(versionName),
+      'History did not show the restore summary',
+    );
+
+    // The History panel with the versions area fits both supported widths.
+    for (const width of [1024, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === width, `window did not resize to ${width}px for History`);
+      await page.waitForTimeout(80);
+      const metrics = await page.evaluate(() => {
+        const box = (id) => {
+          const rect = document.querySelector(`[data-testid="${id}"]`)?.getBoundingClientRect();
+          return rect ? { left: rect.left, right: rect.right, width: rect.width } : null;
+        };
+        return { width: window.innerWidth, documentWidth: document.documentElement.scrollWidth, drawer: box('history-drawer'), panel: box('versions-panel'), list: box('version-list') };
+      });
+      expect(metrics.width === width, `History viewport width ${metrics.width}, expected ${width}`);
+      expect(metrics.documentWidth <= width + 1, `History scrolls the page sideways at ${width}px: ${JSON.stringify(metrics)}`);
+      expect(
+        metrics.drawer && metrics.drawer.left >= -1 && metrics.drawer.right <= width + 1,
+        `History drawer leaves the viewport at ${width}px: ${JSON.stringify(metrics.drawer)}`,
+      );
+      expect(
+        metrics.panel && metrics.panel.left >= -1 && metrics.panel.right <= width + 1 && metrics.panel.width > 200,
+        `versions panel leaves the viewport at ${width}px: ${JSON.stringify(metrics.panel)}`,
+      );
+      expect(
+        metrics.list && metrics.list.left >= -1 && metrics.list.right <= width + 1,
+        `version list leaves the viewport at ${width}px: ${JSON.stringify(metrics.list)}`,
+      );
+      for (const id of ['version-name-input', 'save-version', 'version-count']) {
+        expect(await page.locator(`[data-testid="${id}"]`).isVisible(), `version control ${id} is not visible at ${width}px`);
+      }
+      expect(await page.locator(`[data-testid="restore-version-${version.id}"]`).isVisible(), `restore button is not visible at ${width}px`);
+      expect(await page.locator(`[data-testid="delete-version-${version.id}"]`).isVisible(), `delete button is not visible at ${width}px`);
+      await shot(`33-history-versions-${width}.png`);
+    }
+    await page.setViewportSize(originalViewport);
+    await waitFor(
+      async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width,
+      'window did not return to its original width after History layout checks',
+    );
+
+    // Undo the restore through History: the pre-restore page set returns and redo becomes available.
+    await page.locator(`[data-testid="undo-op-${restoreOp.id}"]`).click();
+    await waitFor(() => nb.listPages().some((entry) => entry.id === tempPage.id), 'undoing the restore did not bring the temporary page back');
+    await waitFor(
+      async () => (await page.locator(`[data-testid="op-row-${restoreOp.id}"]`).getAttribute('data-status')) === 'reverted',
+      'restore op was not marked reverted',
+    );
+    const restoreUndo = nb.listOps(20).find((op) => op.revertOf === restoreOp.id && op.status === 'applied');
+    expect(Boolean(restoreUndo), 'undo of restore did not append an undo row');
+    await page.waitForSelector(`[data-testid="redo-op-${restoreUndo.id}"]`);
+    expect(
+      (await page.locator(`[data-testid="op-row-${restoreUndo.id}"]`).getAttribute('data-revert-of')) === String(restoreOp.id),
+      'undo row does not point back to the restore',
+    );
+    expect(
+      contentFields(nb.exportSyncSnapshot('e2e-history')) === changedContent,
+      'undoing the restore did not restore the pre-restore content',
+    );
+
+    // Redo through History reapplies the restore and appends a linked redo row.
+    await page.locator(`[data-testid="redo-op-${restoreUndo.id}"]`).click();
+    await waitFor(() => !nb.listPages().some((entry) => entry.id === tempPage.id), 'redo did not reapply the restore');
+    const redoOp = nb.listOps(20).find((op) => op.redoOf === restoreUndo.id && op.status === 'applied');
+    expect(Boolean(redoOp && redoOp.action === 'restore_version' && redoOp.revertOf === null), 'redo did not append a linked applied row');
+    await page.waitForSelector(`[data-testid="op-row-${redoOp.id}"]`);
+    expect(
+      (await page.locator(`[data-testid="op-row-${redoOp.id}"]`).getAttribute('data-redo-of')) === String(restoreUndo.id),
+      'redo row does not point back to its undo row',
+    );
+    const redoSummary = (await page.locator(`[data-testid="op-summary-${redoOp.id}"]`).textContent()) ?? '';
+    expect(
+      redoSummary.startsWith(`Redo of #${restoreUndo.id}:`) && redoSummary.includes(`restored version "${versionName}"`),
+      `redo summary is not readable: ${redoSummary}`,
+    );
+    expect(contentFields(nb.exportSyncSnapshot('e2e-history')) === baselineContent, 'redo did not restore the saved version state');
+
+    // Undo the redo. Then undo the original temporary page creation to finish at the safe baseline.
+    await page.locator(`[data-testid="undo-op-${redoOp.id}"]`).click();
+    await waitFor(() => nb.listPages().some((entry) => entry.id === tempPage.id), 'undoing the redo did not return to the pre-restore page set');
+    await waitFor(
+      async () => (await page.locator(`[data-testid="op-row-${redoOp.id}"]`).getAttribute('data-status')) === 'reverted',
+      'redo op was not marked reverted after undo',
+    );
+    const secondUndo = nb.listOps(20).find((op) => op.revertOf === redoOp.id && op.status === 'applied');
+    expect(Boolean(secondUndo), 'undo of the redo did not append an undo row');
+    expect(
+      contentFields(nb.exportSyncSnapshot('e2e-history')) === changedContent,
+      'undoing the redo did not restore the changed state',
+    );
+    const createPageOp = nb
+      .listOps(5000)
+      .find((op) => op.action === 'create_page' && op.targetId === tempPage.id && op.revertOf === null && op.redoOf === null && op.status === 'applied');
+    expect(Boolean(createPageOp), 'temporary create_page op was not found');
+    await page.locator(`[data-testid="undo-op-${createPageOp.id}"]`).click();
+    await waitFor(() => !nb.listPages().some((entry) => entry.id === tempPage.id), 'undoing the temporary page creation did not remove it');
+    expect(contentFields(nb.exportSyncSnapshot('e2e-history')) === baselineContent, 'cleanup did not restore the content baseline');
+
+    // Delete the named version and its restore point through History.
+    for (const target of nb.listVersions()) {
+      await page.locator(`[data-testid="delete-version-${target.id}"]`).click();
+      await waitFor(() => !nb.listVersions().some((entry) => entry.id === target.id), `version ${target.name} was not deleted`);
+      await waitFor(async () => (await page.locator(`[data-testid="version-${target.id}"]`).count()) === 0, 'a deleted version row is still visible');
+    }
+    await page.waitForSelector('[data-testid="version-empty"]');
+    expect(nb.listVersions().length === 0, 'versions were not cleaned up');
+    expect((await page.locator('[data-testid="version-count"]').textContent())?.trim() === '0', 'version count did not return to 0');
+    expect(JSON.stringify(nb.listPages().map((entry) => entry.id)) === JSON.stringify(baselinePages), 'page list did not return to baseline');
+    expect(contentFields(nb.exportSyncSnapshot('e2e-history')) === baselineContent, 'final content did not return to baseline');
+    expect(nb.getRevision() > baselineRevision, 'the version and redo flow should append to the op log');
+
+    // New History copy is localized through the shared English source + zh dictionary.
+    await page.locator('[data-testid="history-close"]').click();
+    await page.waitForSelector('[data-testid="history-drawer"]', { state: 'hidden' });
+    await page.locator('[data-testid="language-select"]').selectOption('zh');
+    await page.locator('[data-testid="history-button"]').click();
+    await page.waitForSelector('[data-testid="versions-panel"]');
+    await waitFor(
+      async () => ((await page.locator('[data-testid="versions-panel"]').textContent()) ?? '').includes('版本'),
+      'versions panel copy did not switch to Chinese',
+    );
+    expect(
+      ((await page.locator('[data-testid="save-version"]').textContent()) ?? '').trim() === '保存版本',
+      'save version copy did not switch to Chinese',
+    );
+    await page.locator('[data-testid="history-close"]').click();
+    await page.locator('[data-testid="language-select"]').selectOption('en');
+    await waitFor(async () => (await page.evaluate(() => document.documentElement.lang)) === 'en', 'language did not switch back to English');
+
+    return {
+      version: { id: version.id, name: version.name, kind: version.kind },
+      restorePoint: { id: restorePoint.id, name: restorePoint.name, kind: restorePoint.kind, restoreOf: restorePoint.restoreOf },
+      restoreOpId: restoreOp.id,
+      restoreUndoId: restoreUndo.id,
+      redoOpId: redoOp.id,
+      secondUndoId: secondUndo.id,
+      createPageUndoId: createPageOp.id,
+      layoutWidths: [1024, 1440],
+      contentReturnedToBaseline: true,
+      pagesReturnedToBaseline: true,
+      versionsReturnedToEmpty: true,
+      opLogAppendOnlyRevisionGrowth: nb.getRevision() - baselineRevision,
+    };
+  });
+
   const failed = results.filter((r) => !r.ok);
   const meaningfulConsoleErrors = consoleErrors.filter((e) => !/favicon/i.test(e));
   const summary = {
