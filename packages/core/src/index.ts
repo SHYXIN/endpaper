@@ -1,8 +1,11 @@
 export { Notebook } from './notebook.js';
 export {
   DEFAULT_TAGS,
+  TAG_ICONS,
+  TAG_COLORS,
   BLOCK_KINDS,
   FIELD_TYPES,
+  normalizeTagName,
   emptyTagSchema,
   defaultFieldsFor,
   coerceFieldValue,

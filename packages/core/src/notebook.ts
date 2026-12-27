@@ -11,9 +11,12 @@ import { configureSync, disableSync, getSyncConfigView, setSyncAutoSync, syncNow
 import {
   BLOCK_KINDS,
   DEFAULT_TAGS,
+  TAG_COLORS,
+  TAG_ICONS,
   coerceFieldValue,
   defaultFieldsFor,
   emptyTagSchema,
+  normalizeTagName,
   normalizeTagFields,
   sameJson,
   validatePatch,
@@ -43,6 +46,7 @@ import type {
   SyncSnapshotBlock,
   SyncSnapshotData,
   SyncSnapshotPage,
+  TagMeta,
   TagSchema,
   TrashEntry,
   WriteResult,
@@ -86,6 +90,24 @@ interface TagRow {
   icon: string;
   color: string;
   schema_json: string;
+}
+
+interface RenameTagValue {
+  name: string;
+  blocks: string[];
+  entities: string[];
+  queryBlocks: string[];
+}
+
+interface DeletedTagValue {
+  tag: TagSchema;
+  blocks: Array<Record<string, unknown> & { id: string }>;
+  entities: Array<{ id: string; tag: string; fields: Record<string, unknown> }>;
+}
+
+interface TagMetaValue {
+  icon: string;
+  color: string;
 }
 
 interface OpRow {
@@ -137,13 +159,6 @@ interface AgentEntityInput {
   tag: string;
   text: string;
   fields?: Record<string, unknown>;
-}
-
-function normalizeTagName(raw: string): string {
-  const name = String(raw ?? '').trim().replace(/^#/, '').toLowerCase();
-  if (!name) throw new Error('Tag name is required');
-  if (!/^[\p{L}\p{N}_-]+$/u.test(name)) throw new Error(`Invalid tag name: ${raw}`);
-  return name;
 }
 
 function rowJson(value: unknown): string | null {
@@ -437,6 +452,146 @@ export class Notebook {
         'forward',
       );
       return nextSchema;
+    });
+  }
+
+  private tagReferenceValue(name: string): RenameTagValue {
+    const blockIds = this.db
+      .prepare('SELECT id FROM blocks WHERE tag = ? ORDER BY id')
+      .all(name) as unknown as Array<{ id: string }>;
+    const entityIds = this.db
+      .prepare('SELECT id FROM entities WHERE tag = ? ORDER BY id')
+      .all(name) as unknown as Array<{ id: string }>;
+    const queryRows = this.db
+      .prepare("SELECT id, text FROM blocks WHERE kind = 'query' ORDER BY id")
+      .all() as unknown as Array<{ id: string; text: string }>;
+    return {
+      name,
+      blocks: blockIds.map((row) => row.id),
+      entities: entityIds.map((row) => row.id),
+      queryBlocks: queryRows.filter((row) => parseInlineQuery(row.text)?.tag === name).map((row) => row.id),
+    };
+  }
+
+  private renameTagReferences(source: string, destination: string): void {
+    if (source === destination) return;
+    const sourceRow = this.db
+      .prepare('SELECT name, icon, color, schema_json FROM tags WHERE name = ?')
+      .get(source) as unknown as TagRow | undefined;
+    if (!sourceRow) throw new Error(`Tag not found: #${source}`);
+    const destinationRow = this.db.prepare('SELECT name FROM tags WHERE name = ?').get(destination);
+    if (destinationRow) throw new Error(`A tag named #${destination} already exists`);
+    this.db
+      .prepare('INSERT INTO tags (name, icon, color, schema_json) VALUES (?, ?, ?, ?)')
+      .run(destination, sourceRow.icon, sourceRow.color, sourceRow.schema_json);
+    this.db.prepare('UPDATE blocks SET tag = ? WHERE tag = ?').run(destination, source);
+    this.db.prepare('UPDATE entities SET tag = ? WHERE tag = ?').run(destination, source);
+    const queryRows = this.db
+      .prepare("SELECT id, text FROM blocks WHERE kind = 'query' ORDER BY id")
+      .all() as unknown as Array<{ id: string; text: string }>;
+    const updateQuery = this.db.prepare('UPDATE blocks SET text = ? WHERE id = ?');
+    for (const row of queryRows) {
+      const spec = parseInlineQuery(row.text);
+      if (spec?.tag === source) updateQuery.run(JSON.stringify({ ...spec, tag: destination }), row.id);
+    }
+    this.db.prepare('DELETE FROM tags WHERE name = ?').run(source);
+  }
+
+  renameTag(oldName: string, newName: string, actor: Actor = HUMAN): TagSchema {
+    return this.tx(() => {
+      const from = normalizeTagName(oldName);
+      const existing = this.getTagOrThrow(from);
+      const to = normalizeTagName(newName);
+      if (to === from) return existing;
+      if (this.getTag(to)) throw new Error(`A tag named #${to} already exists`);
+      const oldValue = this.tagReferenceValue(from);
+      const newValue: RenameTagValue = { ...oldValue, name: to };
+      this.insertOp({
+        actor,
+        action: 'rename_tag',
+        targetTable: 'tags',
+        targetId: from,
+        field: null,
+        oldValue,
+        newValue,
+        status: 'applied',
+        batchId: randomUUID(),
+      });
+      this.applyDirection(
+        { action: 'rename_tag', targetTable: 'tags', targetId: from, field: null, oldValue, newValue },
+        'forward',
+      );
+      return this.getTagOrThrow(to);
+    });
+  }
+
+  updateTagMeta(name: string, meta: TagMeta, actor: Actor = HUMAN): TagSchema {
+    return this.tx(() => {
+      const normalized = normalizeTagName(name);
+      const existing = this.getTagOrThrow(normalized);
+      const input = (meta && typeof meta === 'object' ? meta : {}) as Partial<TagMeta>;
+      if (typeof input.icon !== 'string' || !(TAG_ICONS as readonly string[]).includes(input.icon)) {
+        throw new Error(`Invalid tag icon: ${String(input.icon)}`);
+      }
+      if (typeof input.color !== 'string' || !(TAG_COLORS as readonly string[]).includes(input.color)) {
+        throw new Error(`Invalid tag color: ${String(input.color)}`);
+      }
+      const oldValue: TagMetaValue = { icon: existing.icon, color: existing.color };
+      const newValue: TagMetaValue = { icon: input.icon, color: input.color };
+      if (sameJson(oldValue, newValue)) return existing;
+      this.insertOp({
+        actor,
+        action: 'update_tag_meta',
+        targetTable: 'tags',
+        targetId: normalized,
+        field: null,
+        oldValue,
+        newValue,
+        status: 'applied',
+        batchId: randomUUID(),
+      });
+      this.applyDirection(
+        { action: 'update_tag_meta', targetTable: 'tags', targetId: normalized, field: null, oldValue, newValue },
+        'forward',
+      );
+      return { ...existing, ...newValue };
+    });
+  }
+
+  deleteTag(name: string, actor: Actor = HUMAN): void {
+    this.tx(() => {
+      const normalized = normalizeTagName(name);
+      const existing = this.getTagOrThrow(normalized);
+      const blockRows = this.db
+        .prepare('SELECT id FROM blocks WHERE tag = ? ORDER BY id')
+        .all(normalized) as unknown as Array<{ id: string }>;
+      const entityRows = this.db
+        .prepare('SELECT id, tag, fields_json FROM entities WHERE tag = ? ORDER BY id')
+        .all(normalized) as unknown as EntityRow[];
+      const oldValue: DeletedTagValue = {
+        tag: existing,
+        blocks: blockRows.map((row) => this.blockSnapshot(row.id)),
+        entities: entityRows.map((row) => ({
+          id: row.id,
+          tag: row.tag,
+          fields: parseJson<Record<string, unknown>>(row.fields_json) ?? {},
+        })),
+      };
+      this.insertOp({
+        actor,
+        action: 'delete_tag',
+        targetTable: 'tags',
+        targetId: normalized,
+        field: null,
+        oldValue,
+        newValue: null,
+        status: 'applied',
+        batchId: randomUUID(),
+      });
+      this.applyDirection(
+        { action: 'delete_tag', targetTable: 'tags', targetId: normalized, field: null, oldValue, newValue: null },
+        'forward',
+      );
     });
   }
 
@@ -1457,6 +1612,27 @@ export class Notebook {
         const after = newValue as { fields?: unknown[] } | null;
         return `${actor} updated the fields of #${row.target_id} (${before?.fields?.length ?? 0} to ${after?.fields?.length ?? 0} fields)`;
       }
+      case 'rename_tag': {
+        const before = oldValue as RenameTagValue | null;
+        const after = newValue as RenameTagValue | null;
+        return `${actor} renamed tag #${before?.name ?? row.target_id} to #${after?.name ?? row.target_id}`;
+      }
+      case 'delete_tag': {
+        const snapshot = oldValue as DeletedTagValue | null;
+        const blockCount = snapshot?.blocks?.length ?? 0;
+        const entityCount = snapshot?.entities?.length ?? 0;
+        return `${actor} deleted tag #${snapshot?.tag?.name ?? row.target_id} with ${blockCount} ${
+          blockCount === 1 ? 'block' : 'blocks'
+        } and ${entityCount} ${entityCount === 1 ? 'entity' : 'entities'}`;
+      }
+      case 'update_tag_meta': {
+        const before = oldValue as TagMetaValue | null;
+        const after = newValue as TagMetaValue | null;
+        const changes: string[] = [];
+        if (before?.icon !== after?.icon) changes.push(`icon from ${before?.icon ?? '?'} to ${after?.icon ?? '?'}`);
+        if (before?.color !== after?.color) changes.push(`color from ${before?.color ?? '?'} to ${after?.color ?? '?'}`);
+        return `${actor} changed #${row.target_id} ${changes.join(' and ') || 'appearance'}`;
+      }
       default:
         return `${actor} changed ${row.target_id}`;
     }
@@ -1690,6 +1866,52 @@ export class Notebook {
           }
           this.db.prepare('UPDATE entities SET fields_json = ? WHERE id = ?').run(JSON.stringify(next), row.id);
         }
+        break;
+      }
+      case 'rename_tag': {
+        const target = value as RenameTagValue | null;
+        const source = (direction === 'forward' ? op.oldValue : op.newValue) as RenameTagValue | null;
+        if (!target?.name || !source?.name) throw new Error('Invalid tag rename');
+        this.renameTagReferences(source.name, target.name);
+        break;
+      }
+      case 'delete_tag': {
+        const snapshot = op.oldValue as DeletedTagValue | null;
+        if (!snapshot?.tag || !Array.isArray(snapshot.blocks) || !Array.isArray(snapshot.entities)) {
+          throw new Error('Invalid deleted tag snapshot');
+        }
+        if (direction === 'forward') {
+          const name = snapshot.tag.name;
+          this.db.prepare('UPDATE blocks SET tag = NULL WHERE tag = ?').run(name);
+          this.db.prepare('DELETE FROM entities WHERE tag = ?').run(name);
+          this.db.prepare('DELETE FROM tags WHERE name = ?').run(name);
+        } else {
+          if (this.getTag(snapshot.tag.name)) throw new Error(`A tag named #${snapshot.tag.name} already exists`);
+          this.db
+            .prepare('INSERT INTO tags (name, icon, color, schema_json) VALUES (?, ?, ?, ?)')
+            .run(snapshot.tag.name, snapshot.tag.icon, snapshot.tag.color, JSON.stringify(snapshot.tag.fields));
+          for (const block of snapshot.blocks) {
+            const existing = this.db.prepare('SELECT id FROM blocks WHERE id = ?').get(block.id);
+            if (!existing) continue;
+            this.db.prepare('UPDATE blocks SET tag = ? WHERE id = ?').run(snapshot.tag.name, block.id);
+          }
+          for (const entity of snapshot.entities) {
+            const existing = this.db.prepare('SELECT id FROM blocks WHERE id = ?').get(entity.id);
+            if (!existing) continue;
+            this.db
+              .prepare('INSERT OR REPLACE INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
+              .run(entity.id, snapshot.tag.name, JSON.stringify(entity.fields ?? {}));
+          }
+        }
+        break;
+      }
+      case 'update_tag_meta': {
+        const meta = value as TagMetaValue | null;
+        if (!meta || typeof meta.icon !== 'string' || typeof meta.color !== 'string') {
+          throw new Error('Invalid tag appearance');
+        }
+        const result = this.db.prepare('UPDATE tags SET icon = ?, color = ? WHERE name = ?').run(meta.icon, meta.color, op.targetId);
+        if (Number(result.changes) === 0) throw new Error(`Tag not found: #${op.targetId}`);
         break;
       }
       default:

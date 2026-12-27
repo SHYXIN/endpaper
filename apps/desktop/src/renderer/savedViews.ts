@@ -108,6 +108,33 @@ export function loadSavedViews(notebookPath: string): SavedView[] {
   }
 }
 
+function mutateSavedViews(notebookPath: string, mutate: (views: SavedView[]) => SavedView[]): boolean {
+  const storage = getStorage();
+  if (!storage) return false;
+  try {
+    const store = parseStore(storage.getItem(SAVED_VIEWS_STORAGE_KEY));
+    const views = store[notebookPath] ?? [];
+    const next = mutate(views);
+    if (next.length === views.length && next.every((view, index) => view === views[index])) return true;
+    if (next.length > 0) store[notebookPath] = next;
+    else delete store[notebookPath];
+    storage.setItem(SAVED_VIEWS_STORAGE_KEY, JSON.stringify(store));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function renameSavedViewsForTag(notebookPath: string, oldName: string, newName: string): boolean {
+  return mutateSavedViews(notebookPath, (views) =>
+    views.map((view) => (view.tag === oldName ? { ...view, tag: newName } : view)),
+  );
+}
+
+export function removeSavedViewsForTag(notebookPath: string, tag: string): boolean {
+  return mutateSavedViews(notebookPath, (views) => views.filter((view) => view.tag !== tag));
+}
+
 function writeSavedViews(notebookPath: string, views: SavedView[]): boolean {
   const storage = getStorage();
   if (!storage) return false;

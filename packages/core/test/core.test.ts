@@ -3,7 +3,14 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { Notebook, attachmentText } from '../src/index.js';
+import {
+  Notebook,
+  TAG_COLORS,
+  TAG_ICONS,
+  attachmentText,
+  parseInlineQuery,
+  runInlineQuery,
+} from '../src/index.js';
 
 let dir: string;
 let file: string;
@@ -788,6 +795,305 @@ describe('schema migration: page_parent_id on an existing database', () => {
       expect(columns).toContain('page_parent_id');
     } finally {
       rmSync(legacyDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('tag management: rename, appearance, delete and undo', () => {
+  it('exports palettes that cover seeded tags, empty tags and legacy custom tags', () => {
+    expect(TAG_ICONS).toEqual(['tag', 'book', 'check', 'project', 'star', 'flag']);
+    expect(TAG_COLORS).toEqual(['gray', 'green', 'blue', 'orange', 'red', 'purple']);
+    for (const tag of nb.listTags()) {
+      expect(TAG_ICONS).toContain(tag.icon);
+      expect(TAG_COLORS).toContain(tag.color);
+    }
+    const custom = nb.ensureTag('spark');
+    expect(custom).toEqual({ name: 'spark', icon: 'tag', color: 'gray', fields: [] });
+    expect(TAG_ICONS).toContain(custom.icon);
+    expect(TAG_COLORS).toContain(custom.color);
+  });
+
+  it('renames a tag across tags, blocks, entities and inline query specs and undoes all references', () => {
+    nb.ensureTag('idea');
+    nb.updateTagSchema('idea', [
+      { key: 'status', label: 'Status', type: 'choice', options: ['Open', 'Done'] },
+      { key: 'effort', label: 'Effort', type: 'number' },
+    ]);
+    const page = nb.createPage('Tag rename page');
+    const queryText = JSON.stringify({
+      version: 1,
+      tag: 'idea',
+      filter: 'alpha',
+      sort: 'effort',
+      direction: 'desc',
+      limit: 3,
+    });
+    nb.savePage(page.id, [
+      { id: 'rename-idea-1', kind: 'paragraph', text: 'Alpha idea', tag: 'idea', depth: 0 },
+      { id: 'rename-idea-2', kind: 'bullet', text: 'Beta idea', tag: 'idea', depth: 0 },
+      { id: 'rename-query', kind: 'query', text: queryText, tag: null, depth: 0 },
+    ]);
+    nb.updateEntityFields('rename-idea-1', { status: 'Done', effort: 7 });
+    const fieldsBefore = nb.getTag('idea')!.fields;
+    const fieldsBeforeValue = nb.getEntity('rename-idea-1')!.fields;
+
+    const renamed = nb.renameTag('idea', ' #Spark-Plan ');
+    expect(renamed.name).toBe('spark-plan');
+    expect(renamed.fields).toEqual(fieldsBefore);
+    expect(renamed.icon).toBe('tag');
+    expect(renamed.color).toBe('gray');
+    expect(nb.getTag('idea')).toBeNull();
+    expect(nb.listTags().map((tag) => tag.name)).toEqual(['book', 'project', 'spark-plan', 'task']);
+    expect(nb.listEntities({ tag: 'idea' })).toEqual([]);
+    expect(nb.listEntities({ tag: 'spark-plan' })).toHaveLength(2);
+
+    const blocks = nb.getPage(page.id).blocks;
+    expect(blocks.find((block) => block.id === 'rename-idea-1')).toMatchObject({
+      text: 'Alpha idea',
+      tag: 'spark-plan',
+    });
+    expect(blocks.find((block) => block.id === 'rename-idea-2')).toMatchObject({
+      text: 'Beta idea',
+      tag: 'spark-plan',
+    });
+    const query = blocks.find((block) => block.id === 'rename-query')!;
+    expect(JSON.parse(query.text)).toEqual({
+      version: 1,
+      tag: 'spark-plan',
+      filter: 'alpha',
+      sort: 'effort',
+      direction: 'desc',
+      limit: 3,
+    });
+    expect(nb.getEntity('rename-idea-1')).toMatchObject({
+      tag: 'spark-plan',
+      name: 'Alpha idea',
+      fields: fieldsBeforeValue,
+    });
+    const spec = parseInlineQuery(query.text)!;
+    expect(runInlineQuery(spec, nb.listEntities({ limit: 100000 }), nb.listTags()).map((entity) => entity.id)).toEqual([
+      'rename-idea-1',
+    ]);
+
+    const op = nb.listOps()[0];
+    expect(op.action).toBe('rename_tag');
+    expect(op.targetTable).toBe('tags');
+    expect(op.targetId).toBe('idea');
+    expect(op.oldValue).toMatchObject({
+      name: 'idea',
+      blocks: ['rename-idea-1', 'rename-idea-2'],
+      entities: ['rename-idea-1', 'rename-idea-2'],
+      queryBlocks: ['rename-query'],
+    });
+    expect(op.newValue).toMatchObject({ name: 'spark-plan' });
+    expect(op.summary).toBe('You renamed tag #idea to #spark-plan');
+
+    const inspect = new DatabaseSync(file);
+    try {
+      const tagCount = inspect.prepare("SELECT COUNT(*) AS n FROM tags WHERE name = 'idea'").get() as { n: number };
+      const blockCount = inspect.prepare("SELECT COUNT(*) AS n FROM blocks WHERE tag = 'idea'").get() as { n: number };
+      const entityCount = inspect.prepare("SELECT COUNT(*) AS n FROM entities WHERE tag = 'idea'").get() as { n: number };
+      expect(Number(tagCount.n) + Number(blockCount.n) + Number(entityCount.n)).toBe(0);
+    } finally {
+      inspect.close();
+    }
+
+    const undo = nb.undoOp(op.id);
+    expect(undo.revertOf).toBe(op.id);
+    expect(undo.summary.startsWith(`Undo of #${op.id}:`)).toBe(true);
+    expect(nb.getTag('spark-plan')).toBeNull();
+    expect(nb.getTag('idea')).toMatchObject({ name: 'idea', fields: fieldsBefore });
+    expect(nb.getPage(page.id).blocks.find((block) => block.id === 'rename-idea-1')).toMatchObject({
+      tag: 'idea',
+      text: 'Alpha idea',
+    });
+    expect(JSON.parse(nb.getPage(page.id).blocks.find((block) => block.id === 'rename-query')!.text).tag).toBe('idea');
+    expect(nb.getEntity('rename-idea-1')).toMatchObject({ tag: 'idea', fields: fieldsBeforeValue });
+    expect(nb.getOp(op.id)?.status).toBe('reverted');
+  });
+
+  it('rejects invalid, empty, missing and duplicate rename targets without writing ops', () => {
+    nb.ensureTag('idea');
+    const revision = nb.getRevision();
+    expect(() => nb.renameTag('idea', '   ')).toThrow('Tag name is required');
+    expect(() => nb.renameTag('idea', 'bad name')).toThrow(/Invalid tag name/);
+    expect(() => nb.renameTag('ghost', 'spirit')).toThrow(/Tag not found: #ghost/);
+    expect(() => nb.renameTag('idea', 'book')).toThrow(/A tag named #book already exists/);
+    expect(nb.renameTag('idea', 'IDEA')).toEqual({ name: 'idea', icon: 'tag', color: 'gray', fields: [] });
+    expect(nb.getRevision()).toBe(revision);
+    expect(nb.getTag('book')?.fields).toHaveLength(3);
+    expect(nb.getTag('idea')).not.toBeNull();
+    expect(() => nb.deleteTag('ghost')).toThrow(/Tag not found: #ghost/);
+    expect(nb.getRevision()).toBe(revision);
+  });
+
+  it('updates only tag icon and color, validates palettes, skips no-op writes and undoes', () => {
+    nb.ensureTag('idea');
+    nb.updateTagSchema('idea', [
+      { key: 'status', label: 'Status', type: 'choice', options: ['Open', 'Done'] },
+      { key: 'effort', label: 'Effort', type: 'number' },
+    ]);
+    const page = nb.createPage('Tag meta page');
+    nb.savePage(page.id, [{ id: 'meta-idea', kind: 'paragraph', text: 'Meta idea', tag: 'idea', depth: 0 }]);
+    nb.updateEntityFields('meta-idea', { status: 'Done', effort: 3 });
+    const tagBefore = nb.getTag('idea')!;
+    const entityBefore = nb.getEntity('meta-idea')!;
+    const revisionBefore = nb.getRevision();
+
+    expect(nb.updateTagMeta('idea', { icon: tagBefore.icon, color: tagBefore.color })).toEqual(tagBefore);
+    expect(nb.getRevision()).toBe(revisionBefore);
+    expect(() => nb.updateTagMeta('idea', { icon: 'rocket', color: 'red' })).toThrow(/Invalid tag icon/);
+    expect(() => nb.updateTagMeta('idea', { icon: 'star', color: 'chartreuse' })).toThrow(/Invalid tag color/);
+    expect(nb.getTag('idea')).toEqual(tagBefore);
+    expect(nb.getRevision()).toBe(revisionBefore);
+
+    const updated = nb.updateTagMeta('idea', { icon: 'star', color: 'red' });
+    expect(updated).toEqual({ ...tagBefore, icon: 'star', color: 'red' });
+    expect(nb.getTag('idea')?.fields).toEqual(tagBefore.fields);
+    expect(nb.getEntity('meta-idea')?.fields).toEqual(entityBefore.fields);
+    const op = nb.listOps()[0];
+    expect(op.action).toBe('update_tag_meta');
+    expect(op.targetTable).toBe('tags');
+    expect(op.targetId).toBe('idea');
+    expect(op.oldValue).toEqual({ icon: tagBefore.icon, color: tagBefore.color });
+    expect(op.newValue).toEqual({ icon: 'star', color: 'red' });
+    expect(op.summary).toBe('You changed #idea icon from tag to star and color from gray to red');
+
+    const undo = nb.undoOp(op.id);
+    expect(undo.summary.startsWith(`Undo of #${op.id}:`)).toBe(true);
+    expect(nb.getTag('idea')).toEqual(tagBefore);
+    expect(nb.getEntity('meta-idea')?.fields).toEqual(entityBefore.fields);
+
+    nb.ensureTag('other');
+    nb.updateTagMeta('other', { icon: 'star', color: 'purple' });
+    nb.updateTagMeta('other', { icon: 'star', color: 'red' });
+    expect(nb.listOps()[0].summary).toBe('You changed #other color from purple to red');
+  });
+
+  it('deletes a tag, clears block tags, removes entity rows, keeps blocks and restores fields on undo', () => {
+    nb.ensureTag('idea');
+    nb.updateTagSchema('idea', [
+      { key: 'status', label: 'Status', type: 'choice', options: ['Open', 'Done'] },
+      { key: 'effort', label: 'Effort', type: 'number' },
+    ]);
+    const page = nb.createPage('Tag delete page');
+    const queryText = JSON.stringify({
+      version: 1,
+      tag: 'idea',
+      filter: '',
+      sort: 'name',
+      direction: 'asc',
+      limit: 10,
+    });
+    nb.savePage(page.id, [
+      { id: 'delete-idea-1', kind: 'paragraph', text: 'First idea', tag: 'idea', depth: 0 },
+      { id: 'delete-idea-2', kind: 'bullet', text: 'Second idea', tag: 'idea', depth: 0 },
+      { id: 'delete-plain', kind: 'paragraph', text: 'Plain text', tag: null, depth: 0 },
+      { id: 'delete-query', kind: 'query', text: queryText, tag: null, depth: 0 },
+    ]);
+    nb.updateEntityFields('delete-idea-1', { status: 'Done', effort: 5 });
+    const tagBefore = nb.getTag('idea')!;
+    const entityBefore = nb.getEntity('delete-idea-1')!;
+
+    nb.deleteTag('idea');
+    expect(nb.getTag('idea')).toBeNull();
+    expect(nb.listTags().map((tag) => tag.name)).toEqual(['book', 'project', 'task']);
+    expect(nb.listEntities({ tag: 'idea' })).toEqual([]);
+    expect(nb.listEntities({ limit: 100000 }).some((entity) => entity.id === 'delete-idea-1')).toBe(false);
+    const blocksAfter = nb.getPage(page.id).blocks;
+    expect(blocksAfter).toHaveLength(4);
+    expect(blocksAfter.find((block) => block.id === 'delete-idea-1')).toMatchObject({ text: 'First idea', tag: null });
+    expect(blocksAfter.find((block) => block.id === 'delete-idea-2')).toMatchObject({ text: 'Second idea', tag: null });
+    expect(blocksAfter.find((block) => block.id === 'delete-plain')?.text).toBe('Plain text');
+    expect(blocksAfter.find((block) => block.id === 'delete-query')?.text).toBe(queryText);
+    const spec = parseInlineQuery(queryText)!;
+    expect(runInlineQuery(spec, nb.listEntities({ limit: 100000 }), nb.listTags())).toEqual([]);
+
+    const op = nb.listOps()[0];
+    expect(op.action).toBe('delete_tag');
+    expect(op.targetTable).toBe('tags');
+    expect(op.targetId).toBe('idea');
+    expect(op.summary).toBe('You deleted tag #idea with 2 blocks and 2 entities');
+    const snapshot = op.oldValue as {
+      tag: typeof tagBefore;
+      blocks: Array<{ id: string; tag: string | null }>;
+      entities: Array<{ id: string; tag: string; fields: Record<string, unknown> }>;
+    };
+    expect(snapshot.tag).toEqual(tagBefore);
+    expect(snapshot.blocks.map((block) => block.id)).toEqual(['delete-idea-1', 'delete-idea-2']);
+    expect(snapshot.entities.find((entity) => entity.id === 'delete-idea-1')).toEqual({
+      id: 'delete-idea-1',
+      tag: 'idea',
+      fields: entityBefore.fields,
+    });
+    const inspect = new DatabaseSync(file);
+    try {
+      const entityCount = inspect.prepare("SELECT COUNT(*) AS n FROM entities WHERE tag = 'idea'").get() as { n: number };
+      const tagCount = inspect.prepare("SELECT COUNT(*) AS n FROM tags WHERE name = 'idea'").get() as { n: number };
+      expect(Number(entityCount.n) + Number(tagCount.n)).toBe(0);
+    } finally {
+      inspect.close();
+    }
+
+    const undo = nb.undoOp(op.id);
+    expect(undo.revertOf).toBe(op.id);
+    expect(nb.getTag('idea')).toEqual(tagBefore);
+    expect(nb.getPage(page.id).blocks.find((block) => block.id === 'delete-idea-1')).toMatchObject({
+      tag: 'idea',
+      text: 'First idea',
+    });
+    expect(nb.getEntity('delete-idea-1')?.fields).toEqual(entityBefore.fields);
+    expect(nb.getEntity('delete-idea-2')?.tag).toBe('idea');
+    expect(runInlineQuery(spec, nb.listEntities({ limit: 100000 }), nb.listTags()).map((entity) => entity.id)).toEqual([
+      'delete-idea-1',
+      'delete-idea-2',
+    ]);
+    expect(nb.getOp(op.id)?.status).toBe('reverted');
+    expect(() => nb.undoOp(undo.id)).toThrow('An undo change cannot itself be undone');
+  });
+
+  it('round-trips renamed tags and deleted tags through sync snapshots', () => {
+    nb.ensureTag('idea');
+    nb.updateTagSchema('idea', [{ key: 'status', label: 'Status', type: 'choice', options: ['Open', 'Done'] }]);
+    const page = nb.createPage('Tag sync page');
+    nb.savePage(page.id, [{ id: 'sync-idea', kind: 'paragraph', text: 'Sync idea', tag: 'idea', depth: 0 }]);
+    nb.updateEntityFields('sync-idea', { status: 'Done' });
+    const renamed = nb.renameTag('idea', 'spark');
+    nb.updateTagMeta('spark', { icon: 'flag', color: 'purple' });
+    const snapshot = nb.exportSyncSnapshot('tags-sync');
+    expect(snapshot.tags.find((tag) => tag.name === 'spark')).toMatchObject({
+      icon: 'flag',
+      color: 'purple',
+      fields: renamed.fields,
+    });
+    expect(snapshot.blocks.find((block) => block.id === 'sync-idea')?.tag).toBe('spark');
+    expect(snapshot.entities.find((entity) => entity.id === 'sync-idea')?.tag).toBe('spark');
+    expect(snapshot.opLog.some((op) => op.action === 'rename_tag')).toBe(true);
+
+    const other = Notebook.open(path.join(dir, 'Other.sqlite'));
+    try {
+      other.importSyncSnapshot(JSON.parse(JSON.stringify(snapshot)), 'tags-sync');
+      expect(other.getTag('idea')).toBeNull();
+      expect(other.getTag('spark')).toMatchObject({ icon: 'flag', color: 'purple' });
+      expect(other.getEntity('sync-idea')).toMatchObject({ tag: 'spark', fields: { status: 'Done' } });
+      expect(other.getPage(page.id).blocks.find((block) => block.id === 'sync-idea')?.tag).toBe('spark');
+      const renameOp = other.listOps().find((op) => op.action === 'rename_tag')!;
+      other.undoOp(renameOp.id);
+      expect(other.getTag('idea')).not.toBeNull();
+      expect(other.getEntity('sync-idea')?.tag).toBe('idea');
+
+      nb.deleteTag('spark');
+      const deleted = nb.exportSyncSnapshot('tags-sync');
+      expect(deleted.tags.some((tag) => tag.name === 'spark')).toBe(false);
+      expect(deleted.blocks.find((block) => block.id === 'sync-idea')?.tag).toBeNull();
+      expect(deleted.entities.some((entity) => entity.id === 'sync-idea')).toBe(false);
+      other.importSyncSnapshot(JSON.parse(JSON.stringify(deleted)), 'tags-sync');
+      expect(other.getTag('spark')).toBeNull();
+      expect(other.getEntity('sync-idea')).toBeNull();
+      expect(other.getPage(page.id).blocks.find((block) => block.id === 'sync-idea')?.text).toBe('Sync idea');
+      expect(other.listTags().map((tag) => tag.name)).toEqual(['book', 'project', 'task']);
+    } finally {
+      other.close();
     }
   });
 });

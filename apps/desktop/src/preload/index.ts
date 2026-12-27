@@ -11,6 +11,8 @@ import type {
   SyncConfigInput,
   SyncConfigView,
   SyncResult,
+  TagMeta,
+  TagSchema,
   TrashEntry,
   WriteResult,
 } from '@endpaper/core';
@@ -79,6 +81,12 @@ const api = {
     ipcRenderer.invoke('endpaper:deleteConnection', name),
   updateTagSchema: (tagName: string, fields: unknown): Promise<{ state: NotebookState }> =>
     ipcRenderer.invoke('endpaper:updateTagSchema', tagName, fields),
+  renameTag: (tagName: string, newName: string): Promise<{ state: NotebookState; tag: TagSchema }> =>
+    ipcRenderer.invoke('endpaper:renameTag', tagName, newName),
+  updateTagMeta: (tagName: string, meta: TagMeta): Promise<{ state: NotebookState; tag: TagSchema }> =>
+    ipcRenderer.invoke('endpaper:updateTagMeta', tagName, meta),
+  deleteTag: (tagName: string): Promise<{ state: NotebookState }> =>
+    ipcRenderer.invoke('endpaper:deleteTag', tagName),
   getSyncConfig: (): Promise<SyncConfigView> => ipcRenderer.invoke('endpaper:getSyncConfig'),
   configureSync: (input: SyncConfigInput): Promise<{ config: SyncConfigView; state: NotebookState }> =>
     ipcRenderer.invoke('endpaper:configureSync', input),

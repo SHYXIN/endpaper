@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Backlink, BlockInput, ConnectionPolicy, EditorBlock, NotebookState, PageInfo, SearchHit, SyncConfigInput, SyncConfigView, SyncResult, TagSchema, TrashEntry } from '@endpaper/core';
+import type { Backlink, BlockInput, ConnectionPolicy, EditorBlock, NotebookState, PageInfo, SearchHit, SyncConfigInput, SyncConfigView, SyncResult, TagMeta, TagSchema, TrashEntry } from '@endpaper/core';
 import type { AppInfo, PagePayload } from '../preload/index';
 import { BoardView } from './components/BoardView';
 import { ConnectionsDrawer } from './components/ConnectionsDrawer';
@@ -13,6 +13,8 @@ import { SyncDrawer } from './components/SyncDrawer';
 import { BlockEditor } from './editor/BlockEditor';
 import { EditorContext, type EditorContextValue } from './editor/EditorContext';
 import { useI18n, type Language } from './i18n';
+import { removeSavedViewsForTag, renameSavedViewsForTag } from './savedViews';
+import { tagAppearance } from './tagAppearance';
 
 type View = 'doc' | 'table' | 'board';
 type SaveStatus = 'saved' | 'saving' | 'error';
@@ -523,14 +525,63 @@ export function App() {
     [showToast, t],
   );
 
+  const reconcileTagSelection = useCallback((next: NotebookState) => {
+    setDataTag((current) => (next.tags.some((tag) => tag.name === current) ? current : next.tags[0]?.name ?? current));
+    setTagSettingsTag((current) => (current && next.tags.some((tag) => tag.name === current) ? current : null));
+    setDialogEntityId((current) => (current && next.entities.some((entity) => entity.id === current) ? current : null));
+    if (next.tags.length === 0) setView((current) => (current === 'doc' ? current : 'doc'));
+  }, []);
+
   const afterOpChange = useCallback(
     async (res: { state: NotebookState }) => {
       applyState(res.state);
+      reconcileTagSelection(res.state);
       const pageId = activePageIdRef.current;
       if (pageId) await reloadPage(pageId, true);
       await refreshTrash();
     },
-    [applyState, reloadPage, refreshTrash],
+    [applyState, reconcileTagSelection, reloadPage, refreshTrash],
+  );
+
+  const handleRenameTag = useCallback(
+    async (oldName: string, newName: string): Promise<TagSchema> => {
+      const res = await window.endpaper.renameTag(oldName, newName);
+      renameSavedViewsForTag(res.state.path, oldName, res.tag.name);
+      applyState(res.state);
+      setDataTag((current) => (current === oldName ? res.tag.name : current));
+      setTagSettingsTag((current) => (current === oldName ? res.tag.name : current));
+      const pageId = activePageIdRef.current;
+      if (pageId) await reloadPage(pageId, true);
+      return res.tag;
+    },
+    [applyState, reloadPage],
+  );
+
+  const handleUpdateTagMeta = useCallback(
+    async (name: string, meta: TagMeta): Promise<TagSchema> => {
+      const res = await window.endpaper.updateTagMeta(name, meta);
+      applyState(res.state);
+      return res.tag;
+    },
+    [applyState],
+  );
+
+  const handleDeleteTag = useCallback(
+    async (name: string): Promise<void> => {
+      const res = await window.endpaper.deleteTag(name);
+      removeSavedViewsForTag(res.state.path, name);
+      applyState(res.state);
+      setTagSettingsTag((current) => (current === name ? null : current));
+      setDataTag((current) => {
+        if (current !== name) return current;
+        return res.state.tags[0]?.name ?? current;
+      });
+      setDialogEntityId((current) => (current && res.state.entities.some((entity) => entity.id === current) ? current : null));
+      if (res.state.tags.length === 0) setView((current) => (current === 'doc' ? current : 'doc'));
+      const pageId = activePageIdRef.current;
+      if (pageId) await reloadPage(pageId, true);
+    },
+    [applyState, reloadPage],
   );
 
   const handleApprove = useCallback(
@@ -811,7 +862,7 @@ export function App() {
           <span className="brand-name">Endpaper</span>
           <span className="alpha-chip">alpha</span>
         </div>
-        <GlobalSearch onOpenHit={(hit) => void handleSearchHit(hit)} />
+        <GlobalSearch tags={state.tags} onOpenHit={(hit) => void handleSearchHit(hit)} />
         <nav className="nav" aria-label={t('Views')}>
           <button type="button" className={`nav-item${view === 'doc' ? ' is-active' : ''}`} data-testid="nav-document" onClick={() => setView('doc')}>
             <span aria-hidden="true">☀</span> {t('Today')}
@@ -1087,21 +1138,28 @@ export function App() {
 
         <div className="side-section">{t('Tags')}</div>
         <div className="tag-list">
-          {state.tags.map((tag) => (
-            <button
-              key={tag.name}
-              type="button"
-              className={`side-tag${view !== 'doc' && activeSchema?.name === tag.name ? ' is-current' : ''}`}
-              data-testid={`side-tag-${tag.name}`}
-              onClick={() => {
-                setDataTag(tag.name);
-                setView('table');
-              }}
-            >
-              <span className={`mini-tag tag-${tag.name}`}>#{tag.name}</span>
-              <span className="side-count">{tagCounts.get(tag.name) ?? 0}</span>
-            </button>
-          ))}
+          {state.tags.map((tag) => {
+            const appearance = tagAppearance(tag);
+            return (
+              <button
+                key={tag.name}
+                type="button"
+                className={`side-tag${view !== 'doc' && activeSchema?.name === tag.name ? ' is-current' : ''}`}
+                data-testid={`side-tag-${tag.name}`}
+                data-color={appearance.color}
+                data-icon={appearance.icon}
+                onClick={() => {
+                  setDataTag(tag.name);
+                  setView('table');
+                }}
+              >
+                <span className="mini-tag tag-tint" data-color={appearance.color}>
+                  #{tag.name}
+                </span>
+                <span className="side-count">{tagCounts.get(tag.name) ?? 0}</span>
+              </button>
+            );
+          })}
         </div>
 
         <div className="side-spacer" />
@@ -1281,7 +1339,6 @@ export function App() {
 
       {tagSettingsSchema ? (
         <TagSettingsDialog
-          key={tagSettingsSchema.name}
           schema={tagSettingsSchema}
           onClose={() => setTagSettingsTag(null)}
           onSave={async (fields) => {
@@ -1289,6 +1346,9 @@ export function App() {
             applyState(res.state);
             setTagSettingsTag(null);
           }}
+          onRename={(newName) => handleRenameTag(tagSettingsSchema.name, newName)}
+          onUpdateMeta={(meta) => handleUpdateTagMeta(tagSettingsSchema.name, meta)}
+          onDelete={() => handleDeleteTag(tagSettingsSchema.name)}
         />
       ) : null}
 

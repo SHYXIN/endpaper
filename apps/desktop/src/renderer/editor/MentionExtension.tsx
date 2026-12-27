@@ -12,6 +12,7 @@ import {
   type MentionRef,
 } from '@endpaper/core/mentions';
 import { useI18n } from '../i18n';
+import { tagAppearance } from '../tagAppearance';
 import { EditorContext } from './EditorContext';
 
 export interface MentionQuery {
@@ -229,6 +230,7 @@ export function MentionMenu({
   onHover: (index: number) => void;
 }) {
   const { t } = useI18n();
+  const ctx = useContext(EditorContext);
   if (!position) return null;
   const active = options.length > 0 ? Math.min(Math.max(menu.activeIndex, 0), options.length - 1) : -1;
   return (
@@ -244,8 +246,11 @@ export function MentionMenu({
           {t('No matching pages or entities.')}
         </p>
       ) : (
-        options.map((option, index) => (
-          <button
+        options.map((option, index) => {
+          const tagSchema = option.tag ? ctx.tags.find((tag) => tag.name === option.tag) : undefined;
+          const appearance = tagAppearance(tagSchema);
+          return (
+            <button
             key={`${option.kind}-${option.id}`}
             id={`mention-option-${option.kind}-${option.id}`}
             type="button"
@@ -262,11 +267,14 @@ export function MentionMenu({
             <span className="mention-option-label">@{option.label}</span>
             {option.tag ? (
               <span className="mention-option-tag">
-                <span className={`mini-tag tag-${option.tag}`}>#{option.tag}</span>
+                <span className="mini-tag tag-tint" data-color={appearance.color}>
+                  #{option.tag}
+                </span>
               </span>
             ) : null}
-          </button>
-        ))
+            </button>
+          );
+        })
       )}
     </div>
   );

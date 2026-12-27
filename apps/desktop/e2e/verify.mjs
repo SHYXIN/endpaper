@@ -2143,6 +2143,319 @@ try {
     return { ideaId: idea.id, fields: updatedTag.fields.map((field) => field.key), schemaOpId: schemaOp.id };
   });
 
+  await step('tag management: rename a tag, edit its icon and color, reload, delete it and undo the delete', async () => {
+    const ideaEntity = nb.listEntities({ query: 'Idea one' }).find((entity) => entity.tag === 'idea');
+    expect(Boolean(ideaEntity), '#idea entity from the custom tag step is missing');
+    const ideaId = ideaEntity.id;
+    const ideaPageId = ideaEntity.pageId;
+    expect(Boolean(ideaPageId), '#idea entity has no page');
+    const fieldsBefore = nb.getTag('idea').fields.map((field) => field.key);
+    expect(JSON.stringify(fieldsBefore) === JSON.stringify(['status', 'effort']), `#idea fields=${fieldsBefore.join(',')}`);
+    const entityBefore = readEntity(ideaId);
+    expect(
+      entityBefore?.tag === 'idea' && entityBefore.fields.status === 'Done' && entityBefore.fields.effort === 0,
+      `#idea entity before rename=${JSON.stringify(entityBefore)}`,
+    );
+
+    await page.locator('[data-testid="side-tag-idea"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#idea', 'sidebar #idea did not open its table');
+    const storageKey = 'endpaper.savedViews';
+    const readViews = async () => {
+      const stored = await page.evaluate((key) => window.localStorage.getItem(key), storageKey);
+      const all = stored ? JSON.parse(stored) : {};
+      return all[notebookPath] ?? [];
+    };
+    await page.locator('[data-testid="save-view-open"]').click();
+    await page.locator('[data-testid="view-name-input"]').fill('Ideas default');
+    await page.locator('[data-testid="view-save-submit"]').click();
+    await waitFor(
+      async () => (await readViews()).some((view) => view.tag === 'idea' && view.name === 'Ideas default'),
+      'saved view for #idea was not stored',
+    );
+    const ideaView = (await readViews()).find((view) => view.tag === 'idea' && view.name === 'Ideas default');
+    expect(Boolean(ideaView?.id), 'saved view for #idea has no id');
+
+    const headerIcon = page.locator('[data-testid="tag-header-icon"]');
+    await waitFor(
+      async () =>
+        (await headerIcon.getAttribute('data-icon')) === 'tag' &&
+        (await headerIcon.getAttribute('data-color')) === 'gray',
+      'new custom tag should start with the tag icon and gray color',
+    );
+    const beforeLook = await headerIcon.evaluate((element) => ({
+      bg: getComputedStyle(element).backgroundColor,
+      text: (element.textContent ?? '').trim(),
+    }));
+    const sidebarBefore = await page
+      .locator('[data-testid="side-tag-idea"] .mini-tag')
+      .evaluate((element) => getComputedStyle(element).backgroundColor);
+    const tagOrderBefore = await page
+      .locator('.tag-list .side-tag')
+      .evaluateAll((buttons) => buttons.map((button) => button.getAttribute('data-testid')));
+    expect(
+      JSON.stringify(tagOrderBefore) === JSON.stringify(nb.listTags().map((tag) => `side-tag-${tag.name}`)),
+      `sidebar tag order does not match listTags: ${tagOrderBefore.join(',')}`,
+    );
+
+    await page.locator('[data-testid="tag-settings-button"]').click();
+    await page.waitForSelector('[data-testid="tag-settings-dialog"]');
+    const dialog = page.locator('[data-testid="tag-settings-dialog"]');
+    const nameInput = page.locator('[data-testid="tag-name-input"]');
+    const renameButton = page.locator('[data-testid="tag-rename-button"]');
+    expect((await nameInput.inputValue()) === 'idea', 'tag name input should start with the current name');
+    expect((await page.locator('[data-testid="tag-icon-select"]').inputValue()) === 'tag', 'tag icon select should start on tag');
+    expect((await page.locator('[data-testid="tag-color-select"]').inputValue()) === 'gray', 'tag color select should start on gray');
+
+    await nameInput.fill('   ');
+    await renameButton.click();
+    await waitFor(
+      async () => ((await page.locator('[data-testid="tag-settings-error"]').textContent()) ?? '').includes('Tag name is required'),
+      'empty rename did not show the core error in the dialog',
+    );
+    expect(nb.getTag('idea') !== null, 'empty rename changed the tag name');
+    await nameInput.fill('#Book');
+    await renameButton.click();
+    await waitFor(
+      async () =>
+        ((await page.locator('[data-testid="tag-settings-error"]').textContent()) ?? '').includes(
+          'A tag named #book already exists',
+        ),
+      'duplicate rename did not show the core error in the dialog',
+    );
+    expect(nb.getTag('idea') !== null && nb.getTag('book')?.fields.length === 3, 'duplicate rename wrote a tag change');
+
+    const originalViewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+    await page.setViewportSize({ width: 1024, height: 900 });
+    await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === 1024, 'window did not resize to 1024px for tag settings');
+    const dialogFit = await dialog.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      return {
+        open: element.open,
+        left: rect.left,
+        right: rect.right,
+        top: rect.top,
+        bottom: rect.bottom,
+        scrollWidth: element.scrollWidth,
+        clientWidth: element.clientWidth,
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        documentScrollWidth: document.documentElement.scrollWidth,
+      };
+    });
+    expect(dialogFit.open, 'tag settings dialog should be open for the layout check');
+    expect(dialogFit.left >= 0 && dialogFit.right <= dialogFit.innerWidth + 1, `tag settings dialog leaves the 1024px viewport: ${JSON.stringify(dialogFit)}`);
+    expect(dialogFit.top >= 0 && dialogFit.bottom <= dialogFit.innerHeight + 1, `tag settings dialog leaves the 900px height: ${JSON.stringify(dialogFit)}`);
+    expect(dialogFit.scrollWidth <= dialogFit.clientWidth + 1, `tag settings dialog scrolls sideways at 1024px: ${JSON.stringify(dialogFit)}`);
+    expect(dialogFit.documentScrollWidth <= dialogFit.innerWidth + 1, `tag management page scrolls sideways at 1024px: ${JSON.stringify(dialogFit)}`);
+    await page.setViewportSize(originalViewport);
+    await waitFor(
+      async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width,
+      'window did not return to its original width after the tag settings layout check',
+    );
+
+    await nameInput.fill('#Spark');
+    await renameButton.click();
+    await waitFor(() => nb.getTag('spark') !== null && nb.getTag('idea') === null, 'tag rename did not persist');
+    const renamedTag = nb.getTag('spark');
+    expect(
+      JSON.stringify(renamedTag.fields.map((field) => field.key)) === JSON.stringify(fieldsBefore),
+      `tag fields changed on rename: ${JSON.stringify(renamedTag.fields)}`,
+    );
+    expect(renamedTag.icon === 'tag' && renamedTag.color === 'gray', 'rename changed tag appearance');
+    await waitFor(async () => ((await dialog.locator('h2').textContent()) ?? '').includes('#spark'), 'tag settings title did not follow the rename');
+    await waitFor(async () => (await nameInput.inputValue()) === 'spark', 'tag name input did not show the normalized name');
+    await waitFor(
+      async () =>
+        (await page.locator('[data-testid="side-tag-spark"]').count()) === 1 &&
+        (await page.locator('[data-testid="side-tag-idea"]').count()) === 0,
+      'sidebar did not follow the rename',
+    );
+    await waitFor(async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#spark', 'table heading did not follow the rename');
+
+    const entityAfterRename = readEntity(ideaId);
+    expect(
+      entityAfterRename?.tag === 'spark' && entityAfterRename.name === 'Idea one',
+      `renamed entity row=${JSON.stringify(entityAfterRename)}`,
+    );
+    expect(
+      JSON.stringify(entityAfterRename.fields) === JSON.stringify(entityBefore.fields),
+      `rename lost entity fields: ${JSON.stringify(entityAfterRename.fields)}`,
+    );
+    expect(raw.prepare('SELECT tag, text FROM blocks WHERE id = ?').get(ideaId)?.tag === 'spark', 'blocks.tag was not renamed');
+    for (const table of ['tags', 'blocks', 'entities']) {
+      const column = table === 'tags' ? 'name' : 'tag';
+      const count = raw.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${column} = 'idea'`).get();
+      expect(Number(count.n) === 0, `${table} still contains the old tag name`);
+    }
+    await waitFor(
+      async () =>
+        (await page.locator('#bookTable tbody tr').count()) === 1 &&
+        (await page.locator(`[data-testid="table-${ideaId}-status"]`).count()) === 1,
+      'table contents did not survive the rename',
+    );
+    expect((await page.locator(`[data-testid="table-${ideaId}-status"]`).inputValue()) === 'Done', 'renamed tag table lost the status value');
+    expect((await readViews()).find((view) => view.id === ideaView.id)?.tag === 'spark', 'saved view still points at the old tag name');
+    await waitFor(async () => (await page.locator(`[data-testid="saved-view-${ideaView.id}"]`).count()) === 1, 'saved view for the renamed tag disappeared');
+    const tagOrderAfterRename = await page
+      .locator('.tag-list .side-tag')
+      .evaluateAll((buttons) => buttons.map((button) => button.getAttribute('data-testid')));
+    expect(
+      JSON.stringify(tagOrderAfterRename) === JSON.stringify(nb.listTags().map((tag) => `side-tag-${tag.name}`)),
+      `sidebar tag order after rename: ${tagOrderAfterRename.join(',')}`,
+    );
+    expect((await page.locator('[data-testid="side-tag-spark"] .side-count').textContent())?.trim() === '1', 'renamed tag sidebar count should be 1');
+
+    await page.locator('[data-testid="tag-icon-select"]').selectOption('star');
+    await waitFor(() => nb.getTag('spark')?.icon === 'star', 'tag icon change did not persist');
+    await page.locator('[data-testid="tag-color-select"]').selectOption('red');
+    await waitFor(() => nb.getTag('spark')?.color === 'red', 'tag color change did not persist');
+    const metaTag = nb.getTag('spark');
+    expect(
+      metaTag.icon === 'star' && metaTag.color === 'red' &&
+        JSON.stringify(metaTag.fields.map((field) => field.key)) === JSON.stringify(fieldsBefore),
+      `tag appearance change touched fields: ${JSON.stringify(metaTag)}`,
+    );
+    expect(JSON.stringify(readEntity(ideaId)?.fields) === JSON.stringify(entityBefore.fields), 'tag appearance change touched entity fields');
+    await waitFor(
+      async () =>
+        (await headerIcon.getAttribute('data-icon')) === 'star' &&
+        (await headerIcon.getAttribute('data-color')) === 'red',
+      'tag header did not reflect the new icon and color',
+    );
+    const afterLook = await headerIcon.evaluate((element) => ({
+      bg: getComputedStyle(element).backgroundColor,
+      text: (element.textContent ?? '').trim(),
+    }));
+    expect(afterLook.text.length > 0 && afterLook.text !== beforeLook.text, `tag header glyph did not change: ${beforeLook.text} -> ${afterLook.text}`);
+    expect(afterLook.bg !== beforeLook.bg, `tag header background did not change: ${beforeLook.bg}`);
+    const sidebarAfter = await page
+      .locator('[data-testid="side-tag-spark"] .mini-tag')
+      .evaluate((element) => getComputedStyle(element).backgroundColor);
+    expect(sidebarAfter !== sidebarBefore, `sidebar tag background did not change: ${sidebarBefore}`);
+    const metaOps = raw.prepare("SELECT id FROM op_log WHERE action = 'update_tag_meta' AND target_id = 'spark' ORDER BY id").all();
+    expect(metaOps.length === 2, `expected 2 update_tag_meta ops, got ${metaOps.length}`);
+    expect(nb.getOp(metaOps[0].id)?.summary === 'You changed #spark icon from tag to star', `icon summary=${nb.getOp(metaOps[0].id)?.summary}`);
+    expect(nb.getOp(metaOps[1].id)?.summary === 'You changed #spark color from gray to red', `color summary=${nb.getOp(metaOps[1].id)?.summary}`);
+    await shot('05d-tag-renamed-appearance.png');
+
+    await page.locator('[data-testid="tag-settings-close"]').click();
+    await waitFor(async () => (await page.locator('[data-testid="tag-settings-dialog"]').count()) === 0, 'tag settings did not close');
+    await page.locator('[data-testid="view-doc"]').click();
+    await page.waitForSelector('[data-testid="document-view"]');
+    await page.locator(`[data-testid="page-${ideaPageId}"]`).click();
+    await waitFor(async () => (await page.locator(`[data-testid="tag-${ideaId}"]`).textContent())?.trim() === '#spark', 'document tag pill did not follow the rename');
+    expect((await page.locator(`[data-testid="chip-${ideaId}-status"]`).textContent())?.trim() === 'Done', 'document chip lost its field after the rename');
+    expect((await page.locator(`[data-testid="tag-${ideaId}"]`).getAttribute('data-color')) === 'red', 'document tag pill did not take the palette color');
+    await page.locator('[data-testid="view-board"]').click();
+    await page.waitForSelector('[data-testid="board-view"]');
+    await waitFor(async () => (await page.locator('[data-testid="board-view"] h1').textContent())?.trim() === '#spark', 'board header did not follow the rename');
+    expect((await page.locator('[data-testid="board-view"] [data-testid="tag-header-icon"]').getAttribute('data-icon')) === 'star', 'board header icon mismatch');
+    expect((await page.locator('[data-testid="board-view"] [data-testid="tag-header-icon"]').getAttribute('data-color')) === 'red', 'board header color mismatch');
+    await shot('05e-tag-board-appearance.png');
+
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'reload after the tag rename did not return to page-today');
+    await page.locator('[data-testid="side-tag-spark"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#spark', 'renamed tag table did not survive reload');
+    const reloadedIcon = page.locator('[data-testid="table-view"] [data-testid="tag-header-icon"]');
+    expect((await reloadedIcon.getAttribute('data-icon')) === 'star', 'tag icon did not persist across reload');
+    expect((await reloadedIcon.getAttribute('data-color')) === 'red', 'tag color did not persist across reload');
+    expect((await reloadedIcon.textContent())?.trim() === '★', `reloaded tag icon glyph=${(await reloadedIcon.textContent())?.trim()}`);
+    expect(nb.getTag('spark')?.icon === 'star' && nb.getTag('spark')?.color === 'red', 'reloaded tag appearance missing in the DB');
+
+    await page.locator('[data-testid="tag-settings-button"]').click();
+    await page.waitForSelector('[data-testid="tag-settings-dialog"]');
+    await page.locator('[data-testid="tag-delete-button"]').click();
+    await page.locator('[data-testid="tag-delete-confirm"]').waitFor();
+    const confirmText = (await page.locator('[data-testid="tag-delete-confirm-panel"]').textContent()) ?? '';
+    expect(
+      confirmText.includes('blocks stay') && confirmText.includes('entity fields are removed') && confirmText.includes('History'),
+      `delete confirmation text=${confirmText}`,
+    );
+    expect(nb.getTag('spark') !== null, 'delete confirmation changed the tag before the confirm click');
+    await page.locator('[data-testid="tag-delete-confirm"]').click();
+    await waitFor(() => nb.getTag('spark') === null, 'tag delete did not persist');
+    await waitFor(async () => (await page.locator('[data-testid="tag-settings-dialog"]').count()) === 0, 'tag settings dialog stayed open after delete');
+    await waitFor(async () => (await page.locator('[data-testid="side-tag-spark"]').count()) === 0, 'sidebar still shows the deleted tag');
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#book', 'deleting the active tag did not move to the first remaining tag');
+    const blockAfterDelete = raw.prepare('SELECT text, tag FROM blocks WHERE id = ?').get(ideaId);
+    expect(blockAfterDelete?.text === 'Idea one' && blockAfterDelete.tag === null, `block after delete=${JSON.stringify(blockAfterDelete)}`);
+    expect(nb.getEntity(ideaId) === null, 'deleted tag entity row still exists');
+    expect(Number(raw.prepare('SELECT COUNT(*) AS n FROM entities WHERE id = ?').get(ideaId).n) === 0, 'deleted tag entity row count is not zero');
+    expect(nb.listTags().map((tag) => tag.name).join(',') === 'book,project,task', 'deleted tag still in listTags');
+    expect((await readViews()).every((view) => view.tag !== 'spark' && view.tag !== 'idea'), 'saved views for the deleted tag still exist');
+    const tagOrderAfterDelete = await page
+      .locator('.tag-list .side-tag')
+      .evaluateAll((buttons) => buttons.map((button) => button.getAttribute('data-testid')));
+    expect(
+      JSON.stringify(tagOrderAfterDelete) === JSON.stringify(nb.listTags().map((tag) => `side-tag-${tag.name}`)),
+      `sidebar tag order after delete: ${tagOrderAfterDelete.join(',')}`,
+    );
+    const deleteRow = raw
+      .prepare("SELECT id FROM op_log WHERE action = 'delete_tag' AND target_id = 'spark' ORDER BY id DESC LIMIT 1")
+      .get();
+    expect(Boolean(deleteRow), 'delete_tag op missing');
+    const deleteRecord = nb.getOp(deleteRow.id);
+    expect(deleteRecord.summary === 'You deleted tag #spark with 1 block and 1 entity', `delete summary=${deleteRecord.summary}`);
+
+    await page.locator(`[data-testid="page-${ideaPageId}"]`).click();
+    await waitFor(async () => (await page.locator(`[data-testid="block-${ideaId}"]`).count()) === 1, 'tagged block disappeared after tag delete');
+    expect((await page.locator(`[data-testid="block-${ideaId}"] .blk-text`).textContent())?.trim() === 'Idea one', 'block text changed after tag delete');
+    expect((await page.locator(`[data-testid="tag-${ideaId}"]`).count()) === 0, 'document still shows the deleted tag');
+    expect((await page.locator(`[data-testid="chip-${ideaId}-status"]`).count()) === 0, 'document still shows deleted tag fields');
+    await shot('05f-tag-deleted.png');
+
+    await page.locator('[data-testid="history-button"]').click();
+    await page.waitForSelector('[data-testid="history-drawer"]');
+    await page.locator(`[data-testid="undo-op-${deleteRow.id}"]`).click();
+    await waitFor(() => nb.getTag('spark') !== null, 'History undo did not restore the deleted tag');
+    await waitFor(async () => (await page.locator(`[data-testid="op-row-${deleteRow.id}"]`).getAttribute('data-status')) === 'reverted', 'delete_tag op was not marked reverted');
+    const restoredTag = nb.getTag('spark');
+    expect(
+      JSON.stringify(restoredTag.fields.map((field) => field.key)) === JSON.stringify(fieldsBefore) &&
+        restoredTag.icon === 'star' && restoredTag.color === 'red',
+      `undo did not restore tag fields and appearance: ${JSON.stringify(restoredTag)}`,
+    );
+    const restoredEntity = readEntity(ideaId);
+    expect(
+      restoredEntity?.tag === 'spark' && restoredEntity.name === 'Idea one' &&
+        JSON.stringify(restoredEntity.fields) === JSON.stringify(entityBefore.fields),
+      `undo did not restore the entity row and fields: ${JSON.stringify(restoredEntity)}`,
+    );
+    expect(raw.prepare('SELECT tag FROM blocks WHERE id = ?').get(ideaId)?.tag === 'spark', 'undo did not restore blocks.tag');
+    const undoRow = raw.prepare('SELECT id FROM op_log WHERE revert_of = ? ORDER BY id DESC LIMIT 1').get(deleteRow.id);
+    expect(Boolean(undoRow), 'undo op for delete_tag missing');
+    expect(nb.getOp(undoRow.id)?.summary.startsWith(`Undo of #${deleteRow.id}:`), 'undo summary for delete_tag missing');
+    await page.locator('[data-testid="history-close"]').click();
+
+    await waitFor(async () => (await page.locator('[data-testid="side-tag-spark"]').count()) === 1, 'restored tag is missing from the sidebar');
+    await page.locator('[data-testid="side-tag-spark"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#spark', 'restored tag table did not open');
+    await waitFor(async () => (await page.locator(`[data-testid="table-${ideaId}-status"]`).count()) === 1, 'restored table row is missing');
+    expect((await page.locator(`[data-testid="table-${ideaId}-status"]`).inputValue()) === 'Done', 'restored table field value mismatch');
+    expect((await page.locator('[data-testid="tag-header-icon"]').getAttribute('data-icon')) === 'star', 'restored tag header icon mismatch');
+    await shot('05g-tag-restored.png');
+    await page.locator('[data-testid="page-page-today"]').click();
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'tag management check did not return to page-today');
+    await waitFor(async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved', 'save status did not settle after tag management checks');
+    return {
+      ideaId,
+      renamedTag: 'spark',
+      fields: fieldsBefore,
+      appearance: { icon: 'star', color: 'red' },
+      deleteOpId: deleteRow.id,
+      undoOpId: undoRow.id,
+      savedViewId: ideaView.id,
+      layoutWidths: [1024, 1440],
+      editOps: metaOps.length,
+    };
+  });
+
   let pendingOpId = null;
 
   await step('criterion 5: MCP reads entities; approval connection queues writes in History; approve applies them', async () => {

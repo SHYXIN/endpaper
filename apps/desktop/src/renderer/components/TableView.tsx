@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import type { EntityRecord, TagSchema } from '@endpaper/core';
 import { languageLocale, useI18n } from '../i18n';
 import type { SavedViewSnapshot } from '../savedViews';
+import { tagAppearance } from '../tagAppearance';
 import { SavedViewsBar } from './SavedViewsBar';
 
 interface Props {
@@ -70,6 +71,7 @@ export function TableView({ notebookPath, entities, schema, onOpenTagSettings, o
   );
 
   const noun = entities.length === 1 ? t('entity') : t('entities');
+  const appearance = tagAppearance(schema);
 
   const filtered = useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -129,8 +131,14 @@ export function TableView({ notebookPath, entities, schema, onOpenTagSettings, o
   return (
     <div className="data-inner" data-testid="table-view">
       <div className="tag-head">
-        <div className={`tag-icon tag-icon-${schema.name}`} aria-hidden="true">
-          ▤
+        <div
+          className="tag-icon tag-tint"
+          data-testid="tag-header-icon"
+          data-icon={appearance.icon}
+          data-color={appearance.color}
+          aria-hidden="true"
+        >
+          {appearance.glyph}
         </div>
         <div>
           <p className="eyebrow">{t('Tags ›')}</p>

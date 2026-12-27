@@ -4,6 +4,7 @@ import { EditorContext } from './EditorContext';
 import { useI18n } from '../i18n';
 import { InlineQueryBlock } from './InlineQueryBlock';
 import { AttachmentBlock } from './AttachmentBlock';
+import { tagAppearance } from '../tagAppearance';
 
 function stars(value: unknown): string {
   const n = Math.max(0, Math.min(5, Number(value) || 0));
@@ -29,6 +30,7 @@ function TextBlockView({ node, updateAttributes }: NodeViewProps) {
   };
   const entity = attrs.tag ? ctx.entities.get(attrs.id) : undefined;
   const schema = attrs.tag ? ctx.tags.find((t) => t.name === attrs.tag) : undefined;
+  const appearance = tagAppearance(schema);
   const isTask = attrs.tag === 'task' || attrs.kind === 'task';
   const isDone = isTask && entity?.fields.status === 'Done';
   const depth = Number(attrs.depth) || 0;
@@ -88,7 +90,9 @@ function TextBlockView({ node, updateAttributes }: NodeViewProps) {
             <>
               <button
                 type="button"
-                className={`tag tag-${attrs.tag}`}
+                className="tag tag-tint tag-glyph"
+                data-color={appearance.color}
+                data-icon={appearance.icon}
                 contentEditable={false}
                 data-testid={`tag-${attrs.id}`}
                 title={t('Open #{tag}', { tag: attrs.tag })}

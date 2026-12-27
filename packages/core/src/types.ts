@@ -15,6 +15,11 @@ export interface TagSchema {
   fields: FieldDef[];
 }
 
+export interface TagMeta {
+  icon: string;
+  color: string;
+}
+
 export interface PageInfo {
   id: string;
   title: string;
@@ -130,7 +135,10 @@ export type OpAction =
   | 'rename_page'
   | 'delete_page'
   | 'move_page'
-  | 'update_tag_schema';
+  | 'update_tag_schema'
+  | 'rename_tag'
+  | 'delete_tag'
+  | 'update_tag_meta';
 
 export type OpStatus = 'applied' | 'pending' | 'rejected' | 'reverted';
 

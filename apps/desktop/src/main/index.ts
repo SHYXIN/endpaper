@@ -9,6 +9,7 @@ import {
   type BlockInput,
   type ConnectionPolicy,
   type SyncConfigInput,
+  type TagMeta,
 } from '@endpaper/core';
 
 let notebook: Notebook | null = null;
@@ -144,6 +145,18 @@ function registerIpc(): void {
   });
   ipcMain.handle('endpaper:updateTagSchema', (_event, tagName: string, fields: unknown) => {
     nb().updateTagSchema(tagName, fields);
+    return { state: nb().getState() };
+  });
+  ipcMain.handle('endpaper:renameTag', (_event, tagName: string, newName: string) => {
+    const tag = nb().renameTag(tagName, newName);
+    return { state: nb().getState(), tag };
+  });
+  ipcMain.handle('endpaper:updateTagMeta', (_event, tagName: string, meta: TagMeta) => {
+    const tag = nb().updateTagMeta(tagName, meta);
+    return { state: nb().getState(), tag };
+  });
+  ipcMain.handle('endpaper:deleteTag', (_event, tagName: string) => {
+    nb().deleteTag(tagName);
     return { state: nb().getState() };
   });
   ipcMain.handle('endpaper:getSyncConfig', () => nb().getSyncConfig());

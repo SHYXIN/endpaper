@@ -1,5 +1,15 @@
 import type { FieldDef, TagSchema } from './types.js';
 
+export const TAG_ICONS = ['tag', 'book', 'check', 'project', 'star', 'flag'] as const;
+export const TAG_COLORS = ['gray', 'green', 'blue', 'orange', 'red', 'purple'] as const;
+
+export function normalizeTagName(raw: string): string {
+  const name = String(raw ?? '').trim().replace(/^#/, '').toLowerCase();
+  if (!name) throw new Error('Tag name is required');
+  if (!/^[\p{L}\p{N}_-]+$/u.test(name)) throw new Error(`Invalid tag name: ${raw}`);
+  return name;
+}
+
 export const DEFAULT_TAGS: TagSchema[] = [
   {
     name: 'book',

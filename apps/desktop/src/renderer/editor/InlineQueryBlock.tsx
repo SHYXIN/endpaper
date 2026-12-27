@@ -5,6 +5,7 @@ import type { FieldDef, InlineQuerySpec } from '@endpaper/core';
 import { EditorContext } from './EditorContext';
 import { useI18n } from '../i18n';
 import { removeInlineQuery, updateInlineQuery } from './inlineQuery';
+import { tagAppearance } from '../tagAppearance';
 
 function stars(value: unknown): string {
   const n = Math.max(0, Math.min(5, Number(value) || 0));
@@ -51,6 +52,7 @@ export function InlineQueryBlock({ node, editor, getPos, updateAttributes }: Nod
   const results = useMemo(() => (spec ? runInlineQuery(spec, entities, ctx.tags) : []), [text, entities, ctx.tags]);
 
   const tagSchema = spec ? ctx.tags.find((tag) => tag.name === spec.tag) : undefined;
+  const appearance = tagAppearance(tagSchema);
   const fieldDefs = tagSchema?.fields ?? [];
   const depth = Number(attrs.depth) || 0;
   const draftSchema = ctx.tags.find((tag) => tag.name === draft.tag);
@@ -128,7 +130,13 @@ export function InlineQueryBlock({ node, editor, getPos, updateAttributes }: Nod
           <header className="iq-head">
             <div className="iq-title">
               <span className="iq-kicker">{t('Inline view')}</span>
-              <span className={`tag iq-tag tag-${spec?.tag ?? 'unknown'}`}>#{spec ? spec.tag : '?'}</span>
+              <span
+                className="tag tag-tint tag-glyph iq-tag"
+                data-color={appearance.color}
+                data-icon={appearance.icon}
+              >
+                #{spec ? spec.tag : '?'}
+              </span>
               <span className="iq-count" data-testid={`inline-query-count-${attrs.id}`}>
                 {results.length} {results.length === 1 ? t('result') : t('results')}
               </span>

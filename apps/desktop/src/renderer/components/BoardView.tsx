@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import type { EntityRecord, TagSchema } from '@endpaper/core';
 import { languageLocale, useI18n } from '../i18n';
 import type { SavedViewSnapshot } from '../savedViews';
+import { tagAppearance } from '../tagAppearance';
 import { SavedViewsBar } from './SavedViewsBar';
 
 interface Props {
@@ -121,6 +122,7 @@ export function BoardView({ notebookPath, entities, schema, onOpenTagSettings }:
   }, [entities, groupDef, t]);
 
   const noun = entities.length === 1 ? t('entity') : t('entities');
+  const appearance = tagAppearance(schema);
   const description = groupDef
     ? t('{count} {noun} grouped by {field}. Change a status in the sentence or table and the card moves.', {
         count: entities.length,
@@ -132,8 +134,14 @@ export function BoardView({ notebookPath, entities, schema, onOpenTagSettings }:
   return (
     <div className="data-inner" data-testid="board-view">
       <div className="tag-head">
-        <div className={`tag-icon tag-icon-${schema.name}`} aria-hidden="true">
-          ▤
+        <div
+          className="tag-icon tag-tint"
+          data-testid="tag-header-icon"
+          data-icon={appearance.icon}
+          data-color={appearance.color}
+          aria-hidden="true"
+        >
+          {appearance.glyph}
         </div>
         <div>
           <p className="eyebrow">{t('Tags ›')}</p>
@@ -220,8 +228,8 @@ export function BoardView({ notebookPath, entities, schema, onOpenTagSettings }:
               {items.map((entity) => (
                 <article className="board-card" key={entity.id} tabIndex={0} data-testid={`board-card-${entity.id}`}>
                   <div className="card-title">
-                    <span className="entity-glyph" aria-hidden="true">
-                      ▤
+                    <span className="entity-glyph" data-color={appearance.color} aria-hidden="true">
+                      {appearance.glyph}
                     </span>
                     <span>{entity.name}</span>
                   </div>
@@ -233,7 +241,9 @@ export function BoardView({ notebookPath, entities, schema, onOpenTagSettings }:
                     </p>
                   ) : null}
                   <div className="card-foot">
-                    <span className={`tag tag-${schema.name}`}>#{schema.name}</span>
+                    <span className="tag tag-tint tag-glyph" data-color={appearance.color} data-icon={appearance.icon}>
+                      #{schema.name}
+                    </span>
                     {visibleRatingDef ? <span className="card-rating">{stars(entity.fields[visibleRatingDef.key])}</span> : null}
                   </div>
                 </article>

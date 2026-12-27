@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import type { FieldDef, TagSchema } from '@endpaper/core';
+import { TAG_COLORS, TAG_ICONS, type FieldDef, type TagMeta, type TagSchema } from '@endpaper/core';
 import { useI18n } from '../i18n';
+import {
+  TAG_COLOR_LABELS,
+  TAG_ICON_LABELS,
+  isTagColor,
+  isTagIcon,
+  tagAppearance,
+} from '../tagAppearance';
 
 interface DraftField {
   label: string;
@@ -28,13 +35,20 @@ function uniqueKey(base: string, taken: Set<string>): string {
   return key;
 }
 
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 interface Props {
   schema: TagSchema;
   onClose: () => void;
   onSave: (fields: FieldDef[]) => Promise<void>;
+  onRename: (name: string) => Promise<TagSchema>;
+  onUpdateMeta: (meta: TagMeta) => Promise<TagSchema>;
+  onDelete: () => Promise<void>;
 }
 
-export function TagSettingsDialog({ schema, onClose, onSave }: Props) {
+export function TagSettingsDialog({ schema, onClose, onSave, onRename, onUpdateMeta, onDelete }: Props) {
   const { t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [rows, setRows] = useState<DraftField[]>(() =>
@@ -47,6 +61,13 @@ export function TagSettingsDialog({ schema, onClose, onSave }: Props) {
   );
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [nameDraft, setNameDraft] = useState(schema.name);
+  const [iconDraft, setIconDraft] = useState(schema.icon);
+  const [colorDraft, setColorDraft] = useState(schema.color);
+  const [renaming, setRenaming] = useState(false);
+  const [savingMeta, setSavingMeta] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -57,6 +78,15 @@ export function TagSettingsDialog({ schema, onClose, onSave }: Props) {
       if (dialog.open) dialog.close();
     };
   }, []);
+
+  useEffect(() => {
+    setNameDraft(schema.name);
+  }, [schema.name]);
+
+  useEffect(() => {
+    setIconDraft(schema.icon);
+    setColorDraft(schema.color);
+  }, [schema.icon, schema.color]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -109,11 +139,67 @@ export function TagSettingsDialog({ schema, onClose, onSave }: Props) {
       dialogRef.current?.close();
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorText(err));
     } finally {
       setSaving(false);
     }
   }
+
+  async function handleRename() {
+    if (renaming) return;
+    setRenaming(true);
+    setError('');
+    try {
+      const tag = await onRename(nameDraft);
+      setNameDraft(tag.name);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setRenaming(false);
+    }
+  }
+
+  async function saveMeta(next: TagMeta) {
+    if (savingMeta) return;
+    const previous = { icon: iconDraft, color: colorDraft };
+    setIconDraft(next.icon);
+    setColorDraft(next.color);
+    setSavingMeta(true);
+    setError('');
+    try {
+      const tag = await onUpdateMeta(next);
+      setIconDraft(tag.icon);
+      setColorDraft(tag.color);
+    } catch (err) {
+      setIconDraft(previous.icon);
+      setColorDraft(previous.color);
+      setError(errorText(err));
+    } finally {
+      setSavingMeta(false);
+    }
+  }
+
+  function handleIconChange(icon: string) {
+    void saveMeta({ icon, color: isTagColor(colorDraft) ? colorDraft : 'gray' });
+  }
+
+  function handleColorChange(color: string) {
+    void saveMeta({ icon: isTagIcon(iconDraft) ? iconDraft : 'tag', color });
+  }
+
+  async function handleDelete() {
+    if (deleting) return;
+    setDeleting(true);
+    setError('');
+    try {
+      await onDelete();
+    } catch (err) {
+      setError(errorText(err));
+      setDeleting(false);
+    }
+  }
+
+  const busy = saving || renaming || savingMeta || deleting;
 
   return (
     <dialog
@@ -134,6 +220,83 @@ export function TagSettingsDialog({ schema, onClose, onSave }: Props) {
         </button>
       </header>
       <div className="dialog-fields">
+        <section className="tag-manage" aria-labelledby="tag-manage-title">
+          <h3 id="tag-manage-title" className="tag-manage-title">
+            {t('Tag name and appearance')}
+          </h3>
+          <div className="tag-name-row">
+            <label className="field">
+              <span className="field-label">{t('Tag name')}</span>
+              <input
+                type="text"
+                data-testid="tag-name-input"
+                aria-label={t('Tag name')}
+                autoComplete="off"
+                value={nameDraft}
+                onChange={(event) => {
+                  setNameDraft(event.target.value);
+                  setError('');
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    void handleRename();
+                  }
+                }}
+              />
+            </label>
+            <button
+              type="button"
+              className="btn-secondary"
+              data-testid="tag-rename-button"
+              disabled={busy}
+              onClick={() => void handleRename()}
+            >
+              {renaming ? t('Saving…') : t('Rename tag')}
+            </button>
+          </div>
+          <div className="tag-appearance-grid">
+            <label className="field">
+              <span className="field-label">{t('Icon')}</span>
+              <select
+                data-testid="tag-icon-select"
+                aria-label={t('Tag icon')}
+                value={iconDraft}
+                disabled={busy}
+                onChange={(event) => handleIconChange(event.target.value)}
+              >
+                {TAG_ICONS.map((icon) => (
+                  <option key={icon} value={icon}>
+                    {tagAppearance({ icon, color: 'gray' }).glyph} {t(TAG_ICON_LABELS[icon])}
+                  </option>
+                ))}
+                {!isTagIcon(iconDraft) ? (
+                  <option value={iconDraft}>{t('{value} (current)', { value: iconDraft || '—' })}</option>
+                ) : null}
+              </select>
+            </label>
+            <label className="field">
+              <span className="field-label">{t('Color')}</span>
+              <select
+                data-testid="tag-color-select"
+                aria-label={t('Tag color')}
+                value={colorDraft}
+                disabled={busy}
+                onChange={(event) => handleColorChange(event.target.value)}
+              >
+                {TAG_COLORS.map((color) => (
+                  <option key={color} value={color}>
+                    {t(TAG_COLOR_LABELS[color])}
+                  </option>
+                ))}
+                {!isTagColor(colorDraft) ? (
+                  <option value={colorDraft}>{t('{value} (current)', { value: colorDraft || '—' })}</option>
+                ) : null}
+              </select>
+            </label>
+          </div>
+          <p className="dialog-note">{t('Icon and color changes save right away and can be undone in History.')}</p>
+        </section>
         <p className="dialog-note">
           {t('Fields apply to every #{tag} entity. Values stay when the key and type still fit.', { tag: schema.name })}
         </p>
@@ -201,6 +364,55 @@ export function TagSettingsDialog({ schema, onClose, onSave }: Props) {
         >
           {t('＋ Add field')}
         </button>
+        <div className="tag-delete-zone">
+          {!confirmingDelete ? (
+            <button
+              type="button"
+              className="btn-secondary danger-outline"
+              data-testid="tag-delete-button"
+              disabled={busy}
+              onClick={() => {
+                setConfirmingDelete(true);
+                setError('');
+              }}
+            >
+              {t('Delete tag')}
+            </button>
+          ) : (
+            <div
+              className="tag-delete-confirm"
+              role="group"
+              data-testid="tag-delete-confirm-panel"
+              aria-label={t('Delete tag #{tag}?', { tag: schema.name })}
+            >
+              <p>
+                {t('Delete tag #{tag}? Its blocks stay, but lose the tag and its entity fields are removed. You can undo this in History.', {
+                  tag: schema.name,
+                })}
+              </p>
+              <div className="tag-delete-actions">
+                <button
+                  type="button"
+                  className="btn-small"
+                  data-testid="tag-delete-cancel"
+                  disabled={deleting}
+                  onClick={() => setConfirmingDelete(false)}
+                >
+                  {t('Cancel')}
+                </button>
+                <button
+                  type="button"
+                  className="btn-small danger"
+                  data-testid="tag-delete-confirm"
+                  disabled={deleting}
+                  onClick={() => void handleDelete()}
+                >
+                  {deleting ? t('Deleting…') : t('Delete tag')}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
         {error ? (
           <p className="dialog-error" role="alert" data-testid="tag-settings-error">
             {error}

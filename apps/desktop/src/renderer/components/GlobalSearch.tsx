@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
-import type { SearchHit } from '@endpaper/core';
+import type { SearchHit, TagSchema } from '@endpaper/core';
 import { useI18n } from '../i18n';
+import { tagAppearance } from '../tagAppearance';
 
 const SEARCH_DEBOUNCE_MS = 160;
 const SEARCH_LOADING_DELAY_MS = 220;
@@ -26,7 +27,7 @@ function optionId(hit: SearchHit): string {
   return `search-option-${hit.kind}-${hit.id}`;
 }
 
-export function GlobalSearch({ onOpenHit }: { onOpenHit: (hit: SearchHit) => void }) {
+export function GlobalSearch({ tags, onOpenHit }: { tags: TagSchema[]; onOpenHit: (hit: SearchHit) => void }) {
   const { t } = useI18n();
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SearchHit[] | null>(null);
@@ -244,6 +245,7 @@ export function GlobalSearch({ onOpenHit }: { onOpenHit: (hit: SearchHit) => voi
           {!error && results !== null && results.length > 0
             ? results.map((hit, index) => {
                 const active = index === currentIndex;
+                const appearance = tagAppearance(hit.tag ? tags.find((tag) => tag.name === hit.tag) : undefined);
                 return (
                   <button
                     key={`${hit.kind}-${hit.id}`}
@@ -261,7 +263,9 @@ export function GlobalSearch({ onOpenHit }: { onOpenHit: (hit: SearchHit) => voi
                     <span className="search-hit-meta">
                       <span className="search-hit-kind">{t(kindLabel(hit.kind))}</span>
                       {hit.kind === 'entity' && hit.tag ? (
-                        <span className={`mini-tag tag-${hit.tag}`}>#{hit.tag}</span>
+                        <span className="mini-tag tag-tint" data-color={appearance.color}>
+                          #{hit.tag}
+                        </span>
                       ) : null}
                       {hit.kind !== 'page' ? <span className="search-hit-page">{hit.pageTitle}</span> : null}
                     </span>
