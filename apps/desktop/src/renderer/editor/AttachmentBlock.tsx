@@ -9,6 +9,7 @@ import {
 } from '@endpaper/core/attachments';
 import { useI18n } from '../i18n';
 import { removeAttachment, updateAttachment } from './attachment';
+import { BlockGutterControls } from './BlockChrome';
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '—';
@@ -92,19 +93,11 @@ export function AttachmentBlock({ node, editor, getPos, updateAttributes }: Node
       data-testid={`block-${attrs.id}`}
     >
       <div className="blk-gutter" contentEditable={false}>
-        <button
-          type="button"
-          className="fold"
-          aria-expanded={!attrs.folded}
-          aria-label={t('Fold block')}
-          contentEditable={false}
-          onClick={(event) => {
-            event.stopPropagation();
-            updateAttributes({ folded: !attrs.folded });
-          }}
-        >
-          ›
-        </button>
+        <BlockGutterControls
+          id={attrs.id}
+          folded={Boolean(attrs.folded)}
+          onToggleFold={() => updateAttributes({ folded: !attrs.folded })}
+        />
       </div>
       <div className="blk-main">
         <div className="attachment-card" data-testid={`attachment-${attrs.id}`} contentEditable={false}>

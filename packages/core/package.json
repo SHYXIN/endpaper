@@ -21,6 +21,10 @@
     "./mentions": {
       "types": "./dist/mentions.d.ts",
       "import": "./dist/mentions.js"
+    },
+    "./links": {
+      "types": "./dist/links.d.ts",
+      "import": "./dist/links.js"
     }
   },
   "files": ["dist"],

@@ -790,6 +790,16 @@ export function App() {
         );
       },
       onOpenMention: handleOpenMention,
+      onOpenLink: (href) => {
+        void window.endpaper
+          .openLink(href)
+          .then((result) => {
+            if (!result.ok) {
+              showToast(t('Could not open link: {error}', { error: result.error ?? t('Unknown error') }));
+            }
+          })
+          .catch((error) => showToast(t('Could not open link: {error}', { error: errorText(error) })));
+      },
     }),
     [entityMap, state?.tags, state?.pages, activePageId, patchEntity, showToast, t, handleOpenMention],
   );
@@ -1239,7 +1249,7 @@ export function App() {
                     <span className="tag tag-day">{t('Today')}</span>
                   </div>
                   <p className="editor-hint">
-                    {t('Enter new block · Tab indent · Shift+Tab outdent · type #book or #task at the end of a block to make it an entity · type @ to mention a page or entity')}
+                    {t('Enter new block · Tab indent · Shift+Tab outdent · type #book or #task at the end of a block to make it an entity · type @ to mention a page or entity · start a block with > for a quote, ``` for code, or --- for a divider')}
                   </p>
                   <EditorContext.Provider value={editorContext}>
                     <BlockEditor

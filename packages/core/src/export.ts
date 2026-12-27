@@ -27,6 +27,20 @@ function inlineQuerySummary(text: string): string {
   return `Inline query · #${spec.tag} · filter ${filter} · sort ${spec.sort} ${spec.direction} · limit ${spec.limit}`;
 }
 
+function codeFence(text: string): string {
+  let longest = 0;
+  let current = 0;
+  for (const char of text) {
+    if (char === '`') {
+      current += 1;
+      longest = Math.max(longest, current);
+    } else {
+      current = 0;
+    }
+  }
+  return '`'.repeat(Math.max(3, longest + 1));
+}
+
 export function exportMarkdown(snapshot: ExportSnapshot): string {
   const tagBySlug = new Map(snapshot.tags.map((t) => [t.name, t]));
   const entityById = new Map(snapshot.entities.map((e) => [e.id, e]));
@@ -46,6 +60,19 @@ export function exportMarkdown(snapshot: ExportSnapshot): string {
         lines.push('');
         continue;
       }
+      if (block.kind === 'divider') {
+        lines.push(`${indent}---`);
+        lines.push('');
+        continue;
+      }
+      if (block.kind === 'code') {
+        const fence = codeFence(block.text);
+        lines.push(`${indent}${fence}`);
+        for (const line of block.text.split('\n')) lines.push(`${indent}${line}`);
+        lines.push(`${indent}${fence}`);
+        lines.push('');
+        continue;
+      }
       const entity = block.tag ? entityById.get(block.id) : undefined;
       const text = block.kind === 'query' ? block.text : readable(block.text);
       const tagSuffix = block.tag
@@ -57,6 +84,9 @@ export function exportMarkdown(snapshot: ExportSnapshot): string {
         lines.push(`${indent}## ${text}`);
       } else if (block.kind === 'paragraph') {
         lines.push(`${indent}${text}${tagSuffix}`);
+      } else if (block.kind === 'quote') {
+        const quoted = text.split('\n').map((line) => `> ${line}`).join(`\n${indent}`);
+        lines.push(`${indent}${quoted}${tagSuffix}`);
       } else if (block.kind === 'task') {
         const done = entity?.fields.status === 'Done' ? 'x' : ' ';
         lines.push(`${indent}- [${done}] ${text}${tagSuffix}`);

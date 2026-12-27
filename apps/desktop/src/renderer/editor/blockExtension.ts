@@ -7,6 +7,7 @@ import { BlockView } from './BlockView';
 import { makeBlockId } from './ids';
 import { QUERY_ACTION_META } from './inlineQuery';
 import { ATTACHMENT_ACTION_META } from './attachment';
+import { BLOCK_BATCH_ACTION_META } from './blockActions';
 import { blockText } from './MentionExtension';
 
 export const Doc = Node.create({
@@ -23,6 +24,8 @@ export const TextNode = Node.create({
 const normalizeKey = new PluginKey('endpaper-normalize');
 const foldKey = new PluginKey('endpaper-fold');
 const queryGuardKey = new PluginKey('endpaper-query-guard');
+const plainTextKind = (kind: unknown): boolean =>
+  kind === 'paragraph' || kind === 'heading' || kind === 'bullet' || kind === 'task';
 
 const normalizePlugin = new Plugin({
   key: normalizeKey,
@@ -57,19 +60,32 @@ const normalizePlugin = new Plugin({
       const currentDepth = Number(attrs.depth) || 0;
       const depth = Math.max(0, Math.min(currentDepth, index === 0 ? 0 : previousDepth + 1));
 
-      if (!attrs.tag && attrs.kind !== 'query' && attrs.kind !== 'attachment') {
+      if (!attrs.tag && plainTextKind(attrs.kind)) {
         let markdownKind: string | null = null;
         let removeLength = 0;
-        if (text.startsWith('# ') && text.length > 2) {
+        if (text === '---' || text === '--- ') {
+          markdownKind = 'divider';
+          removeLength = text.length;
+        } else if (text.startsWith('# ') && text.length > 2) {
           markdownKind = 'heading';
           removeLength = 2;
         } else if (text.startsWith('- ') && text.length > 2) {
           markdownKind = 'bullet';
           removeLength = 2;
+        } else if (text.startsWith('> ') && text.length > 2) {
+          markdownKind = 'quote';
+          removeLength = 2;
+        } else if (/^```[ \n]/.test(text)) {
+          markdownKind = 'code';
+          removeLength = 4;
         }
         if (markdownKind) {
           fixes.push((tr) => {
-            tr.delete(pos + 1, pos + 1 + removeLength);
+            if (markdownKind === 'divider') {
+              tr.delete(pos + 1, pos + 1 + node.content.size);
+            } else {
+              tr.delete(pos + 1, pos + 1 + removeLength);
+            }
             tr.setNodeMarkup(pos, undefined, { ...attrs, id, kind: markdownKind, depth, folded: false });
           });
           return;
@@ -142,7 +158,13 @@ const queryGuardPlugin = new Plugin({
   key: queryGuardKey,
   filterTransaction(tr, state) {
     if (!tr.docChanged) return true;
-    if (tr.getMeta(QUERY_ACTION_META) === true || tr.getMeta(ATTACHMENT_ACTION_META) === true) return true;
+    if (
+      tr.getMeta(QUERY_ACTION_META) === true ||
+      tr.getMeta(ATTACHMENT_ACTION_META) === true ||
+      tr.getMeta(BLOCK_BATCH_ACTION_META) === true
+    ) {
+      return true;
+    }
     const guarded = (kind: unknown) => kind === 'query' || kind === 'attachment';
     const snapshot = (doc: typeof state.doc) => {
       const blocks = new Map<string, { text: string; tag: unknown; kind: unknown }>();
@@ -164,7 +186,32 @@ const queryGuardPlugin = new Plugin({
       const next = after.get(id);
       if (!next || next.text !== block.text || next.tag !== block.tag || next.kind !== block.kind) return false;
     }
+    // A divider has no editable text and never gets a tag. It may be deleted
+    // or reordered, but no transaction may turn it into another kind.
+    const dividerIds = new Set<string>();
+    state.doc.forEach((node) => {
+      if (node.attrs.kind === 'divider') dividerIds.add(String(node.attrs.id));
+    });
+    let dividersValid = true;
+    tr.doc.forEach((node) => {
+      if (node.attrs.kind === 'divider' && (node.textContent !== '' || node.attrs.tag)) dividersValid = false;
+      if (dividerIds.has(String(node.attrs.id)) && node.attrs.kind !== 'divider') dividersValid = false;
+    });
+    if (!dividersValid) return false;
     return true;
+  },
+});
+
+const dividerInputKey = new PluginKey('endpaper-divider-input');
+
+const dividerInputPlugin = new Plugin({
+  key: dividerInputKey,
+  props: {
+    handleTextInput(view) {
+      const { $from } = view.state.selection;
+      if ($from.depth >= 1 && $from.node(1)?.attrs?.kind === 'divider') return true;
+      return false;
+    },
   },
 });
 
@@ -185,10 +232,19 @@ function findTopBlock(editor: any): { node: any; pos: number } | null {
 function finalizeTrailingTag(editor: any): boolean {
   const target = findTopBlock(editor);
   if (!target) return false;
-  if (target.node.attrs.kind === 'query' || target.node.attrs.kind === 'attachment') return false;
+  if (['query', 'attachment', 'code', 'quote', 'divider'].includes(target.node.attrs.kind)) return false;
   if (target.node.attrs.tag) return false;
   if (!/(?:^|\s)#([\p{L}\p{N}_-]+)\s*$/u.test(blockText(target.node))) return false;
   editor.view.dispatch(editor.state.tr.setMeta('endpaperCommitTags', true));
+  return true;
+}
+
+function insertCodeNewline(editor: any): boolean {
+  const { state, view } = editor;
+  const selection = state.selection;
+  if (selection.$from.parent.type.name !== 'block') return false;
+  if (!selection.empty && !selection.$from.sameParent(selection.$to)) return false;
+  view.dispatch(state.tr.insertText('\n'));
   return true;
 }
 
@@ -256,6 +312,7 @@ export const BlockExtension = Node.create({
   content: 'inline*',
   defining: true,
   selectable: false,
+  whitespace: 'pre',
 
   addAttributes() {
     return {
@@ -284,9 +341,17 @@ export const BlockExtension = Node.create({
       Enter: () => {
         if (controlHasFocus()) return false;
         const target = findTopBlock(this.editor);
-        if (target?.node.attrs.kind === 'query' || target?.node.attrs.kind === 'attachment') return true;
+        const kind = target?.node.attrs.kind;
+        if (kind === 'code') return insertCodeNewline(this.editor);
+        if (kind === 'query' || kind === 'attachment') return true;
         finalizeTrailingTag(this.editor);
         return splitTopBlock(this.editor);
+      },
+      'Shift-Enter': () => {
+        if (controlHasFocus()) return false;
+        const target = findTopBlock(this.editor);
+        if (target?.node.attrs.kind !== 'code') return false;
+        return insertCodeNewline(this.editor);
       },
       Tab: () => {
         if (controlHasFocus()) return false;
@@ -308,6 +373,6 @@ export const BlockExtension = Node.create({
   },
 
   addProseMirrorPlugins() {
-    return [normalizePlugin, foldPlugin, queryGuardPlugin];
+    return [normalizePlugin, foldPlugin, queryGuardPlugin, dividerInputPlugin];
   },
 });

@@ -1888,6 +1888,8 @@ try {
   let outlineId = null;
   let childId = null;
   let duneId = null;
+  let breadthPageId = null;
+  let breadth = null;
 
   await step('criterion 2: mixed paragraphs/outline on one page; Enter adds block, Tab indents, fold hides children', async () => {
     // Append two fresh top-level blocks, then indent the second one.
@@ -1918,6 +1920,514 @@ try {
     await waitFor(async () => await domChild.isVisible(), 'unfold did not show the indented child');
     await shot('02-outline-and-fold.png');
     return { outlineId, childId, margin };
+  });
+
+  await step('criterion 2b: editor breadth creates quote, code and divider blocks and a UI link that coexist with a mention across reload', async () => {
+    expect((await page.locator('[data-testid="document-view"]').count()) === 1, 'editor breadth check should start in document view');
+    expect((await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'editor breadth check should start on page-today');
+    const pagesBefore = JSON.stringify(nb.listPages());
+    const todayBefore = JSON.stringify(nb.getPage('page-today').blocks);
+    const trashBefore = JSON.stringify(nb.listTrash());
+    const entitiesBefore = JSON.stringify(nb.listEntities({ limit: 100000 }));
+    const originalViewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+
+    await page.locator('[data-testid="new-page"]').click();
+    await waitFor(() => nb.listPages().length === 3, 'temporary editor breadth page was not created');
+    const temp = nb.listPages().find((candidate) => candidate.title === 'Untitled page');
+    expect(Boolean(temp), 'new editor breadth page should start as Untitled page');
+    breadthPageId = temp.id;
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Untitled page', 'new editor breadth page did not open');
+    await page.locator(`[data-testid="rename-page-${breadthPageId}"]`).click();
+    const renameInput = page.locator('[data-testid="rename-page-input"]');
+    await renameInput.waitFor();
+    await renameInput.fill('Editor breadth');
+    await renameInput.press('Enter');
+    await waitFor(() => nb.listPages().find((candidate) => candidate.id === breadthPageId)?.title === 'Editor breadth', 'temporary editor breadth page was not renamed');
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Editor breadth', 'renamed editor breadth page did not open');
+
+    await page.waitForTimeout(350);
+    await page.locator('.endpaper-editor .blk-text').first().click();
+    await page.waitForSelector('.endpaper-editor.ProseMirror-focused');
+    await page.waitForTimeout(150);
+
+    // A leading "> " turns the paragraph into a styled quote.
+    await typeSlow('> Quoted line');
+    const quote = await waitFor(
+      () => nb.getPage(breadthPageId).blocks.find((block) => block.kind === 'quote' && block.text === 'Quoted line'),
+      'typing "> " did not save a quote block',
+    );
+    expect(quote.tag === null && quote.depth === 0, `unexpected quote block: ${JSON.stringify(quote)}`);
+    const quoteEl = page.locator(`[data-testid="block-${quote.id}"]`);
+    await quoteEl.waitFor();
+    expect(((await quoteEl.getAttribute('class')) ?? '').includes('blk-quote'), 'quote wrapper class missing');
+    const quoteStyle = await quoteEl.evaluate((element) => ({
+      border: getComputedStyle(element.querySelector('.blk-line')).borderLeftWidth,
+      fontStyle: getComputedStyle(element.querySelector('.blk-text')).fontStyle,
+    }));
+    expect(parseFloat(quoteStyle.border) > 0 && quoteStyle.fontStyle === 'italic', `quote style missing: ${JSON.stringify(quoteStyle)}`);
+    await shot('02b-editor-quote.png');
+
+    // Enter splits the quote into a new paragraph; a triple-backtick prefix makes code.
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(100);
+    await typeSlow('``` ');
+    const code = await waitFor(
+      () => nb.getPage(breadthPageId).blocks.find((block) => block.kind === 'code'),
+      'typing the triple-backtick prefix did not save a code block',
+    );
+    expect(code.text === '' && code.tag === null, `unexpected empty code block: ${JSON.stringify(code)}`);
+    await typeSlow('const x = 1;');
+    await page.keyboard.press('Shift+Enter');
+    await typeSlow('return x;');
+    const codeText = 'const x = 1;\nreturn x;';
+    await waitFor(
+      () => nb.getPage(breadthPageId).blocks.find((block) => block.id === code.id && block.text === codeText),
+      'Shift+Enter did not save a newline inside the code block',
+    );
+    const codeStyle = await page.locator(`[data-testid="block-${code.id}"] .blk-text`).evaluate((element) => ({
+      font: getComputedStyle(element).fontFamily,
+      text: element.textContent,
+    }));
+    expect(/mono|consolas|cascadia/i.test(codeStyle.font), `code block is not monospace: ${codeStyle.font}`);
+    expect(codeStyle.text === codeText, `code block DOM text lost the newline: ${JSON.stringify(codeStyle.text)}`);
+    await shot('02b-editor-code.png');
+
+    // A line that is exactly three hyphens becomes an empty divider block.
+    await page.locator('[data-testid="add-block"]').click();
+    await waitFor(async () => (await page.locator('.endpaper-editor.ProseMirror-focused').count()) === 1, 'editor did not focus after Add block for the divider');
+    await page.waitForTimeout(150);
+    await typeSlow('---');
+    const divider = await waitFor(
+      () => nb.getPage(breadthPageId).blocks.find((block) => block.kind === 'divider'),
+      'typing --- did not save a divider block',
+    );
+    expect(divider.text === '' && divider.tag === null, `unexpected divider block: ${JSON.stringify(divider)}`);
+    await page.locator(`[data-testid="divider-${divider.id}"]`).waitFor();
+    expect((await page.locator(`[data-testid="block-${divider.id}"] .divider-source`).textContent())?.trim() === '', 'divider should expose no editable raw text');
+
+    // A paragraph with a real mention and a UI-inserted Markdown link.
+    await page.locator('[data-testid="add-block"]').click();
+    await waitFor(async () => (await page.locator('.endpaper-editor.ProseMirror-focused').count()) === 1, 'editor did not focus after Add block for the link block');
+    await page.waitForTimeout(150);
+    await typeSlow('See @Read');
+    await page.locator('[data-testid="mention-option-page-page-reading"]').waitFor();
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('[data-testid="mention-page-page-reading"]');
+    await typeSlow(' and ');
+    const mentionText = 'See @[page:page-reading] and ';
+    await waitFor(
+      () => nb.getPage(breadthPageId).blocks.some((block) => block.text === mentionText),
+      'the mention token was not saved before the link check',
+    );
+
+    await page.locator('[data-testid="insert-link"]').click();
+    await page.waitForSelector('[data-testid="link-form"]');
+    expect((await page.locator('[data-testid="link-text-input"]').inputValue()) === '', 'an empty selection should start with empty link text');
+    await page.locator('[data-testid="link-text-input"]').fill('Endpaper docs');
+    await page.locator('[data-testid="link-url-input"]').fill('javascript:alert(1)');
+    await page.locator('[data-testid="link-submit"]').click();
+    await waitFor(
+      async () => ((await page.locator('[data-testid="link-error"]').textContent()) ?? '').includes('http'),
+      'the link form did not reject a javascript URL',
+    );
+    expect((await page.locator('[data-testid="link-form"]').count()) === 1, 'an invalid URL should keep the link form open');
+    expect(!nb.getPage(breadthPageId).blocks.some((block) => block.text.includes('javascript')), 'an invalid URL was persisted');
+    await shot('02b-editor-link-error.png');
+
+    await page.locator('[data-testid="link-url-input"]').fill('https://example.com/docs');
+    await page.locator('[data-testid="link-submit"]').click();
+    await waitFor(async () => (await page.locator('[data-testid="link-form"]').count()) === 0, 'the link form did not close after Insert');
+    const expectedLinkText = 'See @[page:page-reading] and [Endpaper docs](https://example.com/docs)';
+    const linkBlock = await waitFor(
+      () => nb.getPage(breadthPageId).blocks.find((block) => block.text === expectedLinkText),
+      'the DB block text did not store the Markdown link alongside the mention token',
+    );
+    const linkAnchor = page.locator(`[data-testid="block-${linkBlock.id}"] a[data-link]`);
+    await linkAnchor.waitFor();
+    expect((await linkAnchor.textContent())?.trim() === 'Endpaper docs', 'link anchor text mismatch');
+    expect((await linkAnchor.getAttribute('href')) === 'https://example.com/docs', 'link anchor href mismatch');
+    expect((await linkAnchor.getAttribute('target')) === '_blank', 'link anchor should open a new target');
+    const rel = (await linkAnchor.getAttribute('rel')) ?? '';
+    expect(rel.includes('noopener') && rel.includes('noreferrer'), `link anchor rel mismatch: ${rel}`);
+    expect((await page.locator('[data-testid="mention-page-page-reading"]').count()) === 1, 'the mention pill disappeared after linking');
+
+    // Typing after the link keeps its Markdown form intact.
+    await typeSlow(' after.');
+    const expectedSuffixText = `${expectedLinkText} after.`;
+    await waitFor(
+      () => nb.getPage(breadthPageId).blocks.some((block) => block.id === linkBlock.id && block.text === expectedSuffixText),
+      'editing text after the link did not keep the Markdown link',
+    );
+
+    // With text selected, the link form starts from that text; Cancel changes nothing.
+    await page.keyboard.press('Control+Shift+ArrowLeft');
+    await page.keyboard.press('Control+Shift+ArrowLeft');
+    await page.locator('[data-testid="insert-link"]').click();
+    await page.waitForSelector('[data-testid="link-text-input"]');
+    const prefilled = await page.locator('[data-testid="link-text-input"]').inputValue();
+    expect(prefilled.length > 0, `selected text did not prefill the link text: ${prefilled}`);
+    await page.locator('[data-testid="link-cancel"]').click();
+    await waitFor(async () => (await page.locator('[data-testid="link-form"]').count()) === 0, 'link Cancel did not close the form');
+    expect(nb.getPage(breadthPageId).blocks.some((block) => block.id === linkBlock.id && block.text === expectedSuffixText), 'link Cancel changed the saved block');
+
+    await waitFor(async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved', 'editor breadth edits did not finish saving');
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'editor breadth reload did not return to page-today');
+    await page.locator(`[data-testid="page-${breadthPageId}"]`).click();
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Editor breadth', 'editor breadth page did not reopen after reload');
+    const reloadedAnchor = page.locator(`[data-testid="block-${linkBlock.id}"] a[data-link]`);
+    await reloadedAnchor.waitFor();
+    expect((await reloadedAnchor.textContent())?.trim() === 'Endpaper docs', 'reloaded link label mismatch');
+    expect((await reloadedAnchor.getAttribute('href')) === 'https://example.com/docs', 'reloaded link href mismatch');
+    await page.locator('[data-testid="mention-page-page-reading"]').waitFor();
+    expect(nb.getPage(breadthPageId).blocks.find((block) => block.id === linkBlock.id)?.text === expectedSuffixText, 'reload changed the stored Markdown link text');
+    expect(nb.getPage(breadthPageId).blocks.find((block) => block.id === code.id)?.text === codeText, 'reload changed the code block newline');
+
+    // Clicking the anchor must not navigate the app window.
+    const urlBefore = page.url();
+    await reloadedAnchor.click();
+    await page.waitForTimeout(250);
+    expect(page.url() === urlBefore, `clicking the link navigated the app window to ${page.url()}`);
+    expect((await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Editor breadth', 'clicking the link left the current page');
+    expect((await page.locator('[data-testid="document-view"]').count()) === 1, 'clicking the link left the document view');
+
+    // The open link form and the new block kinds fit at 1024 and 1440 widths.
+    const checkLayout = async (width, shotName) => {
+      await page.setViewportSize({ width, height: 900 });
+      await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === width, `window did not resize to ${width}px for editor breadth`);
+      await page.waitForTimeout(150);
+      const metrics = await page.evaluate(() => {
+        const wrap = document.querySelector('.doc-wrap');
+        const form = document.querySelector('[data-testid="link-form"]');
+        const blocks = Array.from(document.querySelectorAll('.endpaper-editor .blk'));
+        const rect = (element) => {
+          const box = element.getBoundingClientRect();
+          return { left: box.left, right: box.right };
+        };
+        return {
+          innerWidth: window.innerWidth,
+          docScroll: document.documentElement.scrollWidth,
+          wrapScroll: wrap.scrollWidth,
+          wrapClient: wrap.clientWidth,
+          form: form ? rect(form) : null,
+          blockRights: blocks.map((block) => rect(block).right),
+        };
+      });
+      expect(metrics.docScroll <= width + 1, `editor breadth page scrolls sideways at ${width}px: ${JSON.stringify(metrics)}`);
+      expect(metrics.wrapScroll <= metrics.wrapClient + 1, `editor breadth content overflows at ${width}px: ${JSON.stringify(metrics)}`);
+      expect(metrics.form && metrics.form.left >= 0 && metrics.form.right <= width + 1, `link form leaves the viewport at ${width}px: ${JSON.stringify(metrics.form)}`);
+      expect(metrics.blockRights.every((right) => right <= width + 1), `a block leaves the viewport at ${width}px: ${JSON.stringify(metrics.blockRights)}`);
+      await shot(shotName);
+    };
+    await page.locator('[data-testid="insert-link"]').click();
+    await page.waitForSelector('[data-testid="link-form"]');
+    await checkLayout(1024, '02b-editor-breadth-1024.png');
+    await checkLayout(1440, '02b-editor-breadth-1440.png');
+    await page.setViewportSize(originalViewport);
+    await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width, 'window did not return to its original width after editor breadth layout checks');
+    await page.locator('[data-testid="link-cancel"]').click();
+    await waitFor(async () => (await page.locator('[data-testid="link-form"]').count()) === 0, 'link form did not close after layout checks');
+    await shot('02b-editor-breadth.png');
+
+    breadth = { quoteId: quote.id, codeId: code.id, dividerId: divider.id, linkBlockId: linkBlock.id, codeText, pagesBefore, todayBefore, trashBefore, entitiesBefore, originalViewport };
+    return {
+      pageId: breadthPageId,
+      quoteId: quote.id,
+      codeId: code.id,
+      dividerId: divider.id,
+      linkBlockId: linkBlock.id,
+      storedLinkText: expectedSuffixText,
+      codeText,
+      anchor: { text: 'Endpaper docs', href: 'https://example.com/docs', target: '_blank' },
+      layoutWidths: [1024, 1440],
+      reloadKept: ['quote', 'code, newline and divider', 'link anchor and mention token'],
+    };
+  });
+
+  await step('criterion 2c: block selection deletes several blocks in one saved transaction; drag handles reorder a subtree across levels and persist', async () => {
+    expect(Boolean(breadthPageId && breadth), 'editor breadth page from criterion 2b is missing');
+    expect((await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Editor breadth', 'block selection check should start on the editor breadth page');
+    const pageId = breadthPageId;
+    const startingBlocks = nb.getPage(pageId).blocks;
+    expect(
+      JSON.stringify(startingBlocks.map((block) => block.kind)) === JSON.stringify(['quote', 'code', 'divider', 'paragraph']),
+      `unexpected editor breadth page blocks: ${JSON.stringify(startingBlocks.map((block) => block.kind))}`,
+    );
+    for (const id of [breadth.quoteId, breadth.codeId, breadth.dividerId, breadth.linkBlockId]) {
+      expect((await page.locator(`[data-testid="block-select-${id}"]`).count()) === 1, `block selection checkbox missing for ${id}`);
+      expect((await page.locator(`[data-testid="drag-handle-${id}"]`).count()) === 1, `drag handle missing for ${id}`);
+    }
+
+    // Add a plain block and a query block, then select both through the gutter checkboxes.
+    await page.locator('[data-testid="add-block"]').click();
+    await waitFor(async () => (await page.locator('.endpaper-editor.ProseMirror-focused').count()) === 1, 'editor did not focus after Add block for Delete me');
+    await page.waitForTimeout(150);
+    await typeSlow('Delete me');
+    const deleteMe = await waitFor(
+      () => nb.getPage(pageId).blocks.find((block) => block.text === 'Delete me'),
+      'temporary Delete me block was not saved',
+    );
+    await page.locator('[data-testid="add-query"]').click();
+    const queryBlock = await waitFor(
+      () => nb.getPage(pageId).blocks.find((block) => block.kind === 'query'),
+      'temporary query block was not saved before the selection check',
+    );
+    await page.waitForSelector(`[data-testid="block-${queryBlock.id}"]`);
+    expect(nb.getPage(pageId).blocks.length === 6, `expected 6 blocks before selection, got ${nb.getPage(pageId).blocks.length}`);
+
+    const deleteSelect = page.locator(`[data-testid="block-select-${deleteMe.id}"]`);
+    const querySelect = page.locator(`[data-testid="block-select-${queryBlock.id}"]`);
+    await deleteSelect.check();
+    await querySelect.check();
+    await page.locator('[data-testid="block-selection-bar"]').waitFor();
+    await waitFor(
+      async () => (await page.locator('[data-testid="block-selection-count"]').textContent())?.trim() === '2 selected',
+      'block selection bar did not show the selected count',
+    );
+    expect((await deleteSelect.isChecked()) && (await querySelect.isChecked()), 'selected gutter checkboxes should stay checked');
+    await shot('02c-block-selection.png');
+
+    const checkSelectionLayout = async (width, shotName) => {
+      await page.setViewportSize({ width, height: 900 });
+      await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === width, `window did not resize to ${width}px for block selection`);
+      await page.waitForTimeout(150);
+      const metrics = await page.evaluate(() => {
+        const wrap = document.querySelector('.doc-wrap');
+        const bar = document.querySelector('[data-testid="block-selection-bar"]');
+        const box = bar ? bar.getBoundingClientRect() : null;
+        return {
+          innerWidth: window.innerWidth,
+          docScroll: document.documentElement.scrollWidth,
+          wrapScroll: wrap.scrollWidth,
+          wrapClient: wrap.clientWidth,
+          bar: box ? { left: box.left, right: box.right } : null,
+        };
+      });
+      expect(metrics.docScroll <= width + 1, `block selection page scrolls sideways at ${width}px: ${JSON.stringify(metrics)}`);
+      expect(metrics.wrapScroll <= metrics.wrapClient + 1, `block selection content overflows at ${width}px: ${JSON.stringify(metrics)}`);
+      expect(metrics.bar && metrics.bar.left >= 0 && metrics.bar.right <= width + 1, `block selection bar leaves the viewport at ${width}px: ${JSON.stringify(metrics.bar)}`);
+      await shot(shotName);
+    };
+    await checkSelectionLayout(1024, '02c-block-selection-1024.png');
+    await checkSelectionLayout(1440, '02c-block-selection-1440.png');
+    await page.setViewportSize(breadth.originalViewport);
+    await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === breadth.originalViewport.width, 'window did not return to its original width after block selection layout checks');
+
+    await page.locator('[data-testid="clear-block-selection"]').click();
+    await waitFor(async () => (await page.locator('[data-testid="block-selection-bar"]').count()) === 0, 'Clear selection did not hide the selection bar');
+    expect(!(await deleteSelect.isChecked()), 'Clear selection did not uncheck the selected block');
+
+    await deleteSelect.check();
+    await querySelect.check();
+    await waitFor(
+      async () => (await page.locator('[data-testid="block-selection-count"]').textContent())?.trim() === '2 selected',
+      'block selection count did not return before Delete selected',
+    );
+    await page.locator('[data-testid="delete-selected-blocks"]').click();
+    await waitFor(() => nb.getPage(pageId).blocks.length === 4, 'Delete selected did not remove both selected blocks from the database');
+    const afterDelete = nb.getPage(pageId).blocks;
+    expect(
+      JSON.stringify(afterDelete.map(({ id, kind, depth }) => ({ id, kind, depth }))) ===
+        JSON.stringify([
+          { id: breadth.quoteId, kind: 'quote', depth: 0 },
+          { id: breadth.codeId, kind: 'code', depth: 0 },
+          { id: breadth.dividerId, kind: 'divider', depth: 0 },
+          { id: breadth.linkBlockId, kind: 'paragraph', depth: 0 },
+        ]),
+      `Delete selected changed the other blocks: ${JSON.stringify(afterDelete.map((block) => block.id))}`,
+    );
+    expect(!afterDelete.some((block) => block.kind === 'query' || block.id === deleteMe.id), 'deleted blocks are still in the database');
+    await waitFor(async () => (await page.locator('[data-testid="block-selection-bar"]').count()) === 0, 'selection bar stayed after deleting the selected blocks');
+    await waitFor(async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved', 'Delete selected did not finish saving');
+    expect((await page.locator('.endpaper-editor .blk').count()) === 4, 'the editor did not show four blocks after Delete selected');
+    expect((await page.locator('.endpaper-editor .blk-query').count()) === 0, 'the deleted query block is still in the DOM');
+
+    // Build a parent with one indented child for the drag reorder.
+    await page.locator('[data-testid="add-block"]').click();
+    await waitFor(async () => (await page.locator('.endpaper-editor.ProseMirror-focused').count()) === 1, 'editor did not focus after Add block for the drag parent');
+    await page.waitForTimeout(150);
+    await typeSlow('Drag parent');
+    const dragParent = await waitFor(
+      () => nb.getPage(pageId).blocks.find((block) => block.text === 'Drag parent'),
+      'drag parent block was not saved',
+    );
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(100);
+    await typeSlow('Drag child');
+    await page.keyboard.press('Tab');
+    const dragChild = await waitFor(
+      () => nb.getPage(pageId).blocks.find((block) => block.text === 'Drag child' && block.depth === 1),
+      'drag child block was not saved at depth one',
+    );
+    expect(raw.prepare('SELECT parent_id FROM blocks WHERE id = ?').get(dragChild.id)?.parent_id === dragParent.id, 'drag child is not parented by the drag parent');
+    const quoteId = breadth.quoteId;
+    const codeId = breadth.codeId;
+    const dividerId = breadth.dividerId;
+    const linkId = breadth.linkBlockId;
+    expect(
+      JSON.stringify(nb.getPage(pageId).blocks.map(({ id, depth }) => ({ id, depth }))) ===
+        JSON.stringify([
+          { id: quoteId, depth: 0 },
+          { id: codeId, depth: 0 },
+          { id: dividerId, depth: 0 },
+          { id: linkId, depth: 0 },
+          { id: dragParent.id, depth: 0 },
+          { id: dragChild.id, depth: 1 },
+        ]),
+      'unexpected outline before the drag checks',
+    );
+
+    const order = () => nb.getPage(pageId).blocks.map(({ id, depth }) => ({ id, depth }));
+    const domOrder = () =>
+      page.evaluate(() =>
+        Array.from(document.querySelectorAll('.endpaper-editor .blk')).map((element) => element.getAttribute('data-id')),
+      );
+    const dragStart = async (fromId, targetId, position) => {
+      await page.evaluate(
+        ({ fromId, targetId, position }) => {
+          const handle = document.querySelector(`[data-testid="drag-handle-${fromId}"]`);
+          const target = document.querySelector(`[data-testid="block-${targetId}"]`);
+          if (!handle || !target) throw new Error('drag elements are missing');
+          const rect = target.getBoundingClientRect();
+          const dataTransfer = new DataTransfer();
+          const init = {
+            bubbles: true,
+            cancelable: true,
+            dataTransfer,
+            clientX: rect.left + rect.width / 2,
+            clientY: position === 'before' ? rect.top + Math.min(4, rect.height / 4) : rect.bottom - Math.min(4, rect.height / 4),
+          };
+          window.__epDrag = { handle, target, dataTransfer, init };
+          handle.dispatchEvent(new DragEvent('dragstart', init));
+          target.dispatchEvent(new DragEvent('dragover', init));
+        },
+        { fromId, targetId, position },
+      );
+    };
+    const dragIndicator = () =>
+      page.evaluate(() => document.querySelector('.is-drop-before, .is-drop-after')?.className ?? null);
+    const dragFinish = async () => {
+      await page.evaluate(() => {
+        const drag = window.__epDrag;
+        drag.target.dispatchEvent(new DragEvent('drop', drag.init));
+        drag.handle.dispatchEvent(new DragEvent('dragend', drag.init));
+        delete window.__epDrag;
+      });
+      await page.waitForTimeout(120);
+    };
+
+    // Move the parent and its descendant together before the quote.
+    await dragStart(dragParent.id, quoteId, 'before');
+    expect(((await dragIndicator()) ?? '').includes('is-drop-before'), 'visible drop indicator missing for the before drop');
+    await dragFinish();
+    const afterFirstDrag = [
+      { id: dragParent.id, depth: 0 },
+      { id: dragChild.id, depth: 1 },
+      { id: quoteId, depth: 0 },
+      { id: codeId, depth: 0 },
+      { id: dividerId, depth: 0 },
+      { id: linkId, depth: 0 },
+    ];
+    await waitFor(
+      () => JSON.stringify(order()) === JSON.stringify(afterFirstDrag),
+      'dragging the parent before the quote did not move its subtree',
+    );
+    expect(
+      JSON.stringify(await domOrder()) === JSON.stringify(afterFirstDrag.map((entry) => entry.id)),
+      'DOM order after the subtree drag does not match the saved order',
+    );
+    expect(raw.prepare('SELECT parent_id FROM blocks WHERE id = ?').get(dragChild.id)?.parent_id === dragParent.id, 'the dragged subtree lost its parent link');
+    await shot('02c-drag-subtree.png');
+
+    // A drop inside the dragged block's own subtree is rejected without a visible indicator.
+    const beforeInvalidDrag = order();
+    await dragStart(dragParent.id, dragChild.id, 'after');
+    expect((await dragIndicator()) === null, 'own-subtree drop should not show a drop indicator');
+    await dragFinish();
+    await page.waitForTimeout(250);
+    expect(JSON.stringify(order()) === JSON.stringify(beforeInvalidDrag), 'own-subtree drop changed the block order');
+
+    // Drag the child, now at depth one, after the top-level code block.
+    await dragStart(dragChild.id, codeId, 'after');
+    expect(((await dragIndicator()) ?? '').includes('is-drop-after'), 'visible drop indicator missing for the after drop');
+    await dragFinish();
+    const afterSecondDrag = [
+      { id: dragParent.id, depth: 0 },
+      { id: quoteId, depth: 0 },
+      { id: codeId, depth: 0 },
+      { id: dragChild.id, depth: 0 },
+      { id: dividerId, depth: 0 },
+      { id: linkId, depth: 0 },
+    ];
+    await waitFor(
+      () => JSON.stringify(order()) === JSON.stringify(afterSecondDrag),
+      'dragging the child after the code block did not set the target depth',
+    );
+    expect(raw.prepare('SELECT parent_id FROM blocks WHERE id = ?').get(dragChild.id)?.parent_id === pageId, 'the dragged child did not become a top-level block');
+    expect(
+      JSON.stringify(await domOrder()) === JSON.stringify(afterSecondDrag.map((entry) => entry.id)),
+      'DOM order after the cross-level drag does not match the saved order',
+    );
+    await waitFor(async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved', 'drag reorder did not finish saving');
+    await shot('02c-drag-after.png');
+
+    // Reload and verify the reordered outline, code newline and link persist.
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'drag reload did not return to page-today');
+    await page.locator(`[data-testid="page-${pageId}"]`).click();
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Editor breadth', 'editor breadth page did not reopen after the drag reload');
+    await waitFor(
+      async () => JSON.stringify(await domOrder()) === JSON.stringify(afterSecondDrag.map((entry) => entry.id)),
+      'the reordered block order did not survive reload',
+    );
+    expect(JSON.stringify(order()) === JSON.stringify(afterSecondDrag), 'saved order or depths changed after reload');
+    expect((await page.locator(`[data-testid="block-${linkId}"] a[data-link]`).getAttribute('href')) === 'https://example.com/docs', 'the link was lost after the drag reload');
+    expect(nb.getPage(pageId).blocks.find((block) => block.id === codeId)?.text === breadth.codeText, 'the code block newline was lost after the drag reload');
+    await waitFor(async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved', 'save status did not settle after the drag reload');
+
+    // Clean up the temporary page and put the page list, page-today, entities and trash back.
+    await page.locator(`[data-testid="delete-page-${pageId}"]`).click();
+    await page.locator(`[data-testid="confirm-delete-page-${pageId}"]`).click();
+    await waitFor(() => !nb.listPages().some((candidate) => candidate.id === pageId), 'temporary editor breadth page was not deleted');
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'deleting the temporary editor breadth page did not return to page-today');
+    expect((await page.locator(`[data-testid="page-${pageId}"]`).count()) === 0, 'deleted editor breadth page still shows in the sidebar');
+    if ((await page.locator('[data-testid="trash-panel"]').count()) === 0) {
+      await page.locator('[data-testid="trash-toggle"]').click();
+    }
+    await page.waitForSelector('[data-testid="trash-panel"]');
+    await page.locator(`[data-testid="trash-entry-${pageId}"]`).waitFor();
+    await page.locator(`[data-testid="trash-purge-${pageId}"]`).click();
+    await waitFor(() => !nb.listTrash().some((entry) => entry.pageId === pageId), 'editor breadth trash entry was not purged during cleanup');
+    await waitFor(
+      async () => (await page.locator('[data-testid="trash-count"]').textContent())?.trim() === String(JSON.parse(breadth.trashBefore).length),
+      'trash count was not restored after editor breadth cleanup',
+    );
+    if ((await page.locator('[data-testid="trash-panel"]').count()) > 0) {
+      await page.locator('[data-testid="trash-toggle"]').click();
+    }
+    expect(JSON.stringify(nb.listPages()) === breadth.pagesBefore, 'editor breadth cleanup changed the page list');
+    expect(JSON.stringify(nb.getPage('page-today').blocks) === breadth.todayBefore, 'editor breadth cleanup changed page-today content');
+    expect(JSON.stringify(nb.listEntities({ limit: 100000 })) === breadth.entitiesBefore, 'editor breadth cleanup changed entities');
+    await waitFor(() => JSON.stringify(nb.listTrash()) === breadth.trashBefore, 'editor breadth cleanup did not restore the trash baseline');
+    await waitFor(async () => (await page.locator('.endpaper-editor .blk').count()) === 15, 'page-today editor did not return to its baseline blocks after editor breadth checks');
+    await waitFor(async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved', 'save status did not settle after editor breadth cleanup');
+    await page.setViewportSize(breadth.originalViewport);
+    await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === breadth.originalViewport.width, 'window did not return to its original width after editor breadth checks');
+    await shot('02c-editor-breadth-clean.png');
+
+    return {
+      pageId,
+      deletedIds: [deleteMe.id, queryBlock.id],
+      dragParentId: dragParent.id,
+      dragChildId: dragChild.id,
+      dirtyOrder: afterSecondDrag,
+      invalidDropRejected: true,
+      reloadKeptOrderAndDepths: true,
+      layoutWidths: [1024, 1440],
+      cleanup: 'temporary page and trash entry purged; page list, page-today blocks, entities and trash restored',
+    };
   });
 
   await step('criterion 3a: typing #tag at the end of a block creates an entity with typed fields', async () => {

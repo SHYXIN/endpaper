@@ -5,6 +5,7 @@ import { useI18n } from '../i18n';
 import { InlineQueryBlock } from './InlineQueryBlock';
 import { AttachmentBlock } from './AttachmentBlock';
 import { tagAppearance } from '../tagAppearance';
+import { BlockGutterControls } from './BlockChrome';
 
 function stars(value: unknown): string {
   const n = Math.max(0, Math.min(5, Number(value) || 0));
@@ -15,7 +16,39 @@ export function BlockView(props: NodeViewProps) {
   const attrs = props.node.attrs as { kind: string };
   if (attrs.kind === 'query') return <InlineQueryBlock {...props} />;
   if (attrs.kind === 'attachment') return <AttachmentBlock {...props} />;
+  if (attrs.kind === 'divider') return <DividerBlockView {...props} />;
   return <TextBlockView {...props} />;
+}
+
+function DividerBlockView({ node, updateAttributes }: NodeViewProps) {
+  const { t } = useI18n();
+  const attrs = node.attrs as { id: string; depth: number; folded: boolean };
+  const depth = Number(attrs.depth) || 0;
+  return (
+    <NodeViewWrapper
+      className={`blk blk-divider${attrs.folded ? ' is-folded' : ''}`}
+      style={{ marginLeft: `${depth * 24}px` }}
+      data-id={attrs.id}
+      data-depth={depth}
+      data-testid={`block-${attrs.id}`}
+    >
+      <div className="blk-gutter" contentEditable={false}>
+        <BlockGutterControls
+          id={attrs.id}
+          folded={Boolean(attrs.folded)}
+          onToggleFold={() => updateAttributes({ folded: !attrs.folded })}
+        />
+      </div>
+      <div className="blk-main">
+        <div className="blk-line divider-line" contentEditable={false}>
+          <hr className="block-divider" data-testid={`divider-${attrs.id}`} aria-label={t('Divider')} />
+        </div>
+        <div className="divider-source" contentEditable={false} aria-hidden="true">
+          <NodeViewContent className="divider-source-content" />
+        </div>
+      </div>
+    </NodeViewWrapper>
+  );
 }
 
 function TextBlockView({ node, updateAttributes }: NodeViewProps) {
@@ -44,18 +77,11 @@ function TextBlockView({ node, updateAttributes }: NodeViewProps) {
       data-testid={`block-${attrs.id}`}
     >
       <div className="blk-gutter" contentEditable={false}>
-        <button
-          type="button"
-          className="fold"
-          aria-expanded={!attrs.folded}
-          aria-label={t('Fold block')}
-          onClick={(event) => {
-            event.stopPropagation();
-            updateAttributes({ folded: !attrs.folded });
-          }}
-        >
-          ›
-        </button>
+        <BlockGutterControls
+          id={attrs.id}
+          folded={Boolean(attrs.folded)}
+          onToggleFold={() => updateAttributes({ folded: !attrs.folded })}
+        />
       </div>
       <div className="blk-main">
         <div className="blk-line">

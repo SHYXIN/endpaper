@@ -6,6 +6,7 @@ import { EditorContext } from './EditorContext';
 import { useI18n } from '../i18n';
 import { removeInlineQuery, updateInlineQuery } from './inlineQuery';
 import { tagAppearance } from '../tagAppearance';
+import { BlockGutterControls } from './BlockChrome';
 
 function stars(value: unknown): string {
   const n = Math.max(0, Math.min(5, Number(value) || 0));
@@ -111,19 +112,11 @@ export function InlineQueryBlock({ node, editor, getPos, updateAttributes }: Nod
       data-testid={`block-${attrs.id}`}
     >
       <div className="blk-gutter" contentEditable={false}>
-        <button
-          type="button"
-          className="fold"
-          aria-expanded={!attrs.folded}
-          aria-label={t('Fold block')}
-          contentEditable={false}
-          onClick={(event) => {
-            event.stopPropagation();
-            updateAttributes({ folded: !attrs.folded });
-          }}
-        >
-          ›
-        </button>
+        <BlockGutterControls
+          id={attrs.id}
+          folded={Boolean(attrs.folded)}
+          onToggleFold={() => updateAttributes({ folded: !attrs.folded })}
+        />
       </div>
       <div className="blk-main">
         <div className="inline-query" data-testid={`inline-query-${attrs.id}`} contentEditable={false}>

@@ -43,6 +43,12 @@ export interface OpenAttachmentResult {
   error?: string;
 }
 
+export interface OpenLinkResult {
+  ok: boolean;
+  skipped?: boolean;
+  error?: string;
+}
+
 const api = {
   getState: (): Promise<NotebookState> => ipcRenderer.invoke('endpaper:getState'),
   getPage: (pageId: string): Promise<PagePayload> => ipcRenderer.invoke('endpaper:getPage', pageId),
@@ -99,6 +105,7 @@ const api = {
     ipcRenderer.invoke('endpaper:exportNotebook'),
   openAttachment: (payload: OpenAttachmentPayload): Promise<OpenAttachmentResult> =>
     ipcRenderer.invoke('endpaper:openAttachment', payload),
+  openLink: (url: string): Promise<OpenLinkResult> => ipcRenderer.invoke('endpaper:openLink', url),
   getRevision: (): Promise<number> => ipcRenderer.invoke('endpaper:getRevision'),
   getInfo: (): Promise<AppInfo> => ipcRenderer.invoke('endpaper:getInfo'),
 };

@@ -10,6 +10,7 @@ export interface EditorContextValue {
   onOpenTag: (tag: string) => void;
   onToggleTask: (entityId: string) => void;
   onOpenMention: (kind: 'page' | 'entity', id: string) => void;
+  onOpenLink: (href: string) => void;
 }
 
 export const EditorContext = createContext<EditorContextValue>({
@@ -21,4 +22,5 @@ export const EditorContext = createContext<EditorContextValue>({
   onOpenTag: () => {},
   onToggleTask: () => {},
   onOpenMention: () => {},
+  onOpenLink: () => {},
 });

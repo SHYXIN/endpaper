@@ -5,6 +5,7 @@ import path from 'node:path';
 import { app, BrowserWindow, ipcMain, Menu, shell } from 'electron';
 import {
   Notebook,
+  normalizeLinkUrl,
   parseAttachment,
   type BlockInput,
   type ConnectionPolicy,
@@ -72,6 +73,25 @@ async function openAttachment(payload: AttachmentOpenPayload): Promise<Attachmen
     const error = await shell.openPath(filePath);
     if (error) return { ok: false, path: filePath, error };
     return { ok: true, path: filePath };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+interface LinkOpenResult {
+  ok: boolean;
+  skipped?: boolean;
+  error?: string;
+}
+
+/** Open an http or https link in the system browser, never in the app window. */
+async function openLink(payload: unknown): Promise<LinkOpenResult> {
+  const url = normalizeLinkUrl(payload);
+  if (!url) return { ok: false, error: 'Only http and https links can be opened.' };
+  if (process.env.ENDPAPER_DISABLE_EXTERNAL_OPEN === '1') return { ok: true, skipped: true };
+  try {
+    await shell.openExternal(url);
+    return { ok: true };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
@@ -181,6 +201,7 @@ function registerIpc(): void {
   });
   ipcMain.handle('endpaper:getRevision', () => nb().getRevision());
   ipcMain.handle('endpaper:openAttachment', (_event, payload: AttachmentOpenPayload) => openAttachment(payload));
+  ipcMain.handle('endpaper:openLink', (_event, url: unknown) => openLink(url));
   ipcMain.handle('endpaper:getInfo', () => {
     const root = path.resolve(__dirname, '../../../..');
     const mcpCliPath = path.join(root, 'packages', 'mcp', 'dist', 'cli.js');

@@ -79,8 +79,27 @@ export interface AttachmentSpec {
   data: string;
 }
 
-export type BlockKind = 'page' | 'paragraph' | 'heading' | 'bullet' | 'task' | 'query' | 'attachment';
+export type BlockKind =
+  | 'page'
+  | 'paragraph'
+  | 'heading'
+  | 'bullet'
+  | 'task'
+  | 'query'
+  | 'attachment'
+  | 'code'
+  | 'quote'
+  | 'divider';
 export type ContentBlockKind = Exclude<BlockKind, 'page'>;
+
+export interface TextLink {
+  label: string;
+  url: string;
+}
+
+export type TextLinkPart =
+  | { type: 'text'; text: string }
+  | ({ type: 'link' } & TextLink);
 
 export interface EditorBlock {
   id: string;

@@ -11,9 +11,11 @@ import {
   type MentionKind,
   type MentionRef,
 } from '@endpaper/core/mentions';
+import { isHttpLinkUrl, linkMarkdown, splitLinks } from '@endpaper/core/links';
 import { useI18n } from '../i18n';
 import { tagAppearance } from '../tagAppearance';
 import { EditorContext } from './EditorContext';
+import { TEXT_LINK_MARK } from './LinkExtension';
 
 export interface MentionQuery {
   query: string;
@@ -132,20 +134,69 @@ export const MentionNode = Node.create({
 
 export function blockText(node: any): string {
   let text = '';
+  let buffer = '';
+  let bufferHref: string | null = null;
+  const flush = () => {
+    if (!buffer) return;
+    text += bufferHref === null ? buffer : linkMarkdown(buffer, bufferHref);
+    buffer = '';
+    bufferHref = null;
+  };
   node.forEach((child: any) => {
-    if (child.type.name === 'mention') text += mentionToken(child.attrs.kind, child.attrs.id);
-    else if (child.isText) text += child.text ?? '';
-    else text += child.textContent ?? '';
+    if (child.type.name === 'mention') {
+      flush();
+      text += mentionToken(child.attrs.kind, child.attrs.id);
+    } else if (child.isText) {
+      const link = child.marks?.find((mark: any) => mark.type.name === TEXT_LINK_MARK);
+      const rawHref: unknown = link ? link.attrs.href : null;
+      const href = typeof rawHref === 'string' && isHttpLinkUrl(rawHref) ? rawHref : null;
+      if (href !== bufferHref) {
+        flush();
+        bufferHref = href;
+      }
+      buffer += child.text ?? '';
+    } else {
+      flush();
+      text += child.textContent ?? '';
+    }
   });
+  flush();
   return text;
 }
 
+/**
+ * Stored block text holds mention tokens and Markdown links. Mentions split
+ * first, so a token is never read as a link label. Escaped brackets in link
+ * labels keep mention-like label text out of the mention parser.
+ */
+export function inlineRichContent(text: string): any[] {
+  const content: any[] = [];
+  for (const part of splitMentions(text)) {
+    if (part.type === 'mention') {
+      content.push({ type: 'mention', attrs: { kind: part.kind, id: part.id } });
+      continue;
+    }
+    for (const piece of splitLinks(part.text)) {
+      if (piece.type === 'text') {
+        if (piece.text) content.push({ type: 'text', text: piece.text });
+      } else if (piece.label) {
+        content.push({
+          type: 'text',
+          text: piece.label,
+          marks: [{ type: TEXT_LINK_MARK, attrs: { href: piece.url } }],
+        });
+      }
+    }
+  }
+  return content;
+}
+
 export function inlineMentionContent(text: string): any[] {
-  return splitMentions(text).map((part) =>
-    part.type === 'text'
-      ? { type: 'text', text: part.text }
-      : { type: 'mention', attrs: { kind: part.kind, id: part.id } },
-  );
+  return inlineRichContent(text);
+}
+
+export function plainTextContent(text: string): any[] {
+  return text ? [{ type: 'text', text }] : [];
 }
 
 /**
@@ -158,7 +209,7 @@ export function detectMentionQuery(state: EditorState): MentionQuery | null {
   if (!selection.empty) return null;
   const $from = selection.$from;
   if ($from.depth !== 1 || $from.parent.type.name !== 'block') return null;
-  if ($from.parent.attrs.kind === 'query' || $from.parent.attrs.kind === 'attachment') return null;
+  if (['query', 'attachment', 'code', 'divider'].includes($from.parent.attrs.kind)) return null;
   const limit = $from.parentOffset;
   const segments: Array<{ type: 'text'; text: string; start: number } | { type: 'other' }> = [];
   $from.parent.forEach((child, offset) => {

@@ -758,7 +758,7 @@ export class Notebook {
     const outgoing: OutgoingLink[] = [];
     const seen = new Set<string>();
     walk(pageId, (row) => {
-      if (row.kind === 'query' || row.kind === 'page' || row.kind === 'attachment') return;
+      if (row.kind === 'query' || row.kind === 'page' || row.kind === 'attachment' || row.kind === 'code' || row.kind === 'divider') return;
       for (const ref of parseMentions(row.text)) {
         const key = `${ref.kind}:${ref.id}`;
         if (seen.has(key)) continue;
@@ -771,7 +771,7 @@ export class Notebook {
     const backlinks: Backlink[] = [];
     for (const page of pages) {
       walk(page.id, (row) => {
-        if (row.kind === 'query' || row.kind === 'page' || row.kind === 'attachment') return;
+        if (row.kind === 'query' || row.kind === 'page' || row.kind === 'attachment' || row.kind === 'code' || row.kind === 'divider') return;
         const mentionsPage = parseMentions(row.text).some((ref) => ref.kind === 'page' && ref.id === pageId);
         if (!mentionsPage) return;
         const readable = renderMentions(row.text, labelFor);
@@ -834,7 +834,7 @@ export class Notebook {
     const blockHits: SearchHit[] = [];
     const walk = (page: PageInfo, parentId: string) => {
       for (const row of children.get(parentId) ?? []) {
-        const entity = row.kind === 'attachment' ? undefined : entityRows.get(row.id);
+        const entity = row.kind === 'attachment' || row.kind === 'divider' ? undefined : entityRows.get(row.id);
         if (entity) {
           const fields = parseJson<Record<string, unknown>>(entity.fields_json) ?? {};
           const nameMatch = row.text.toLowerCase().includes(lower);
@@ -863,6 +863,7 @@ export class Notebook {
           row.kind !== 'page' &&
           row.kind !== 'query' &&
           row.kind !== 'attachment' &&
+          row.kind !== 'divider' &&
           row.text.toLowerCase().includes(lower)
         ) {
           blockHits.push({
@@ -871,7 +872,7 @@ export class Notebook {
             pageId: page.id,
             pageTitle: page.title,
             text: row.text,
-            snippet: snippetAround(readableMentions(row.text), needle),
+            snippet: snippetAround(row.kind === 'code' ? row.text : readableMentions(row.text), needle),
           });
         }
         walk(page, row.id);
@@ -1115,6 +1116,15 @@ export class Notebook {
         const spec = parseAttachment(String(raw.text ?? ''));
         if (!spec) throw new Error(`Invalid attachment in block ${id}`);
         return { id, kind, text: attachmentText(spec), tag: null, depth };
+      }
+      if (kind === 'code' || kind === 'quote') {
+        if (tag) throw new Error(`${kind === 'code' ? 'Code' : 'Quote'} block ${id} cannot have a tag`);
+        return { id, kind, text: String(raw.text ?? ''), tag: null, depth };
+      }
+      if (kind === 'divider') {
+        if (tag) throw new Error(`Divider block ${id} cannot have a tag`);
+        if (String(raw.text ?? '') !== '') throw new Error(`Divider block ${id} must be empty`);
+        return { id, kind, text: '', tag: null, depth };
       }
       return { id, kind, text: String(raw.text ?? ''), tag, depth };
     });
