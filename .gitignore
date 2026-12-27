@@ -11,3 +11,4 @@ playwright-report/
 apps/desktop/e2e-artifacts/
 
 apps/desktop/release/
+.audit/

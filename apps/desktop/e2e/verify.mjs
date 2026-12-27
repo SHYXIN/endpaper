@@ -209,6 +209,127 @@ try {
     };
   });
 
+  await step('criterion 1c: global search finds page titles, block text, and entity values and navigates to the page and block', async () => {
+    const searchInput = page.locator('[data-testid="global-search"]');
+    const searchResults = page.locator('[data-testid="search-results"]');
+    const viewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+    expect((await searchInput.count()) === 1, 'global search input missing');
+    expect((await searchInput.getAttribute('aria-hidden')) === null, 'global search input should be interactive, not aria-hidden');
+
+    // An entity matches by its block text. Its block is not repeated as a plain block hit.
+    await searchInput.fill('Hobbit');
+    await searchResults.waitFor();
+    const entityHit = page.locator('[data-testid="search-hit-entity-book-hobbit"]');
+    await entityHit.waitFor();
+    const entityHitText = (await entityHit.textContent()) ?? '';
+    expect(entityHitText.includes('The Hobbit'), `entity text hit missing its title: ${entityHitText}`);
+    expect(entityHitText.includes('#book'), `entity text hit missing its tag: ${entityHitText}`);
+    expect((await page.locator('[data-testid="search-hit-block-book-hobbit"]').count()) === 0, 'entity block should not also be returned as a block hit');
+    expect((await page.locator('[data-testid="search-hit-block-b-evening-text"]').count()) === 1, 'block text hit for The Hobbit paragraph missing');
+    await shot('01c-search-hobbit.png');
+
+    // Escape clears the query and dismisses the panel.
+    await searchInput.press('Escape');
+    await waitFor(async () => (await searchResults.count()) === 0, 'Escape did not close the search results');
+    expect((await searchInput.inputValue()) === '', 'Escape did not clear the search input');
+
+    // An entity matches by a field value and shows readable label context, not JSON.
+    await page.locator('[data-testid="view-table"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await searchInput.fill('Tolkien');
+    await searchResults.waitFor();
+    const fieldHit = page.locator('[data-testid="search-hit-entity-book-hobbit"]');
+    await fieldHit.waitFor();
+    const fieldHitText = (await fieldHit.textContent()) ?? '';
+    expect(fieldHitText.includes('The Hobbit'), `field hit missing entity name: ${fieldHitText}`);
+    expect(fieldHitText.includes('Author') && fieldHitText.includes('Tolkien'), `field hit missing readable field context: ${fieldHitText}`);
+    expect(!fieldHitText.includes('{') && !fieldHitText.includes('fields_json'), `field hit exposed raw JSON: ${fieldHitText}`);
+    await shot('01c-search-field.png');
+    await fieldHit.click();
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'clicking the entity hit did not open page-today');
+    await waitFor(async () => (await page.locator('[data-testid="document-view"]').count()) === 1, 'clicking the entity hit did not switch to document view');
+    const hobbitBlock = page.locator('[data-testid="block-book-hobbit"]');
+    await hobbitBlock.waitFor();
+    await waitFor(async () => {
+      const box = await hobbitBlock.boundingBox();
+      return Boolean(box && box.y >= 0 && box.y + box.height <= viewport.height);
+    }, 'the entity block is not visible in the viewport after opening the hit');
+    expect((await searchInput.inputValue()) === '', 'search input should be cleared after opening a hit');
+    expect((await searchResults.count()) === 0, 'search results should close after opening a hit');
+
+    // A block hit opens its page and scrolls the matched block into view.
+    await searchInput.fill('maples');
+    await searchResults.waitFor();
+    const blockHit = page.locator('[data-testid="search-hit-block-b-evening-text"]');
+    await blockHit.waitFor();
+    const blockHitText = (await blockHit.textContent()) ?? '';
+    expect(blockHitText.includes('maples'), `block hit snippet missing the match: ${blockHitText}`);
+    await blockHit.click();
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'clicking the block hit did not open page-today');
+    const block = page.locator('[data-testid="block-b-evening-text"]');
+    await block.waitFor();
+    await waitFor(async () => {
+      const box = await block.boundingBox();
+      return Boolean(box && box.y >= 0 && box.y + box.height <= viewport.height);
+    }, 'clicking the block hit did not scroll the block into view');
+
+    // A page-title hit opens that page in document view.
+    await searchInput.fill('Reading list');
+    await searchResults.waitFor();
+    const pageHit = page.locator('[data-testid="search-hit-page-page-reading"]');
+    await pageHit.waitFor();
+    await pageHit.click();
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Reading list', 'clicking the page title hit did not open page-reading');
+    await waitFor(async () => (await page.locator('[data-testid="document-view"]').count()) === 1, 'the page title hit did not open document view');
+    expect((await searchInput.inputValue()) === '', 'search input should be cleared after opening a page hit');
+
+    // A nonsense query shows a clear no-results message; clearing the input dismisses it.
+    await searchInput.fill('zzzz-no-such-note');
+    await searchResults.waitFor();
+    const empty = page.locator('[data-testid="search-empty"]');
+    await empty.waitFor();
+    expect(((await empty.textContent()) ?? '').includes('No matches'), 'no-results message missing');
+    expect((await page.locator('[data-testid^="search-hit-"]').count()) === 0, 'nonsense query should not show any search hits');
+    await searchInput.fill('');
+    await waitFor(async () => (await searchResults.count()) === 0, 'clearing the search input did not dismiss the results');
+
+    // Arrow keys move the active result and Enter opens it.
+    await searchInput.fill('Hobbit');
+    await searchResults.waitFor();
+    await entityHit.waitFor();
+    expect((await entityHit.getAttribute('aria-selected')) === 'true', 'first search result should start active');
+    await searchInput.press('ArrowDown');
+    await waitFor(async () => (await page.locator('[data-testid="search-hit-block-b-evening-text"]').getAttribute('aria-selected')) === 'true', 'ArrowDown did not move to the block result');
+    await searchInput.press('ArrowUp');
+    await waitFor(async () => (await entityHit.getAttribute('aria-selected')) === 'true', 'ArrowUp did not move back to the entity result');
+    await searchInput.press('ArrowDown');
+    await waitFor(async () => (await page.locator('[data-testid="search-hit-block-b-evening-text"]').getAttribute('aria-selected')) === 'true', 'ArrowDown did not move to the block result again');
+    await searchInput.press('Enter');
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'Enter did not open the active result');
+    await waitFor(async () => {
+      const box = await block.boundingBox();
+      return Boolean(box && box.y >= 0 && box.y + box.height <= viewport.height);
+    }, 'Enter did not scroll the active block hit into view');
+    expect((await searchInput.inputValue()) === '', 'Enter should clear the search input');
+    expect((await searchResults.count()) === 0, 'Enter should close the search results');
+
+    // Leave the app on page-today in document view with search cleared for the next steps.
+    await page.locator('[data-testid="page-page-today"]').click();
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'could not return to page-today after search checks');
+    await waitFor(async () => (await page.locator('[data-testid="document-view"]').count()) === 1, 'document view is not active after search checks');
+    expect((await searchInput.inputValue()) === '', 'search input should be empty before the next criterion');
+    expect((await searchResults.count()) === 0, 'search results should be closed before the next criterion');
+    await shot('01c-search-cleared.png');
+    return {
+      entityTextHit: true,
+      fieldHit: 'Author: J. R. R. Tolkien',
+      pageHit: 'Reading list',
+      blockHit: 'b-evening-text',
+      noMatches: true,
+      keyboard: 'ArrowDown, ArrowUp, Enter',
+    };
+  });
+
   let outlineId = null;
   let childId = null;
   let duneId = null;

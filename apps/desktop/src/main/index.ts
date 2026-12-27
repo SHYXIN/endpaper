@@ -23,6 +23,7 @@ function nb(): Notebook {
 function registerIpc(): void {
   ipcMain.handle('endpaper:getState', () => nb().getState());
   ipcMain.handle('endpaper:getPage', (_event, pageId: string) => nb().getPage(pageId));
+  ipcMain.handle('endpaper:search', (_event, query: string, limit?: number) => nb().search(query, limit));
   ipcMain.handle('endpaper:savePage', (_event, pageId: string, blocks: BlockInput[]) => {
     nb().savePage(pageId, blocks);
     return { state: nb().getState(), page: nb().getPage(pageId) };

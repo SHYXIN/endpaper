@@ -1,0 +1,68 @@
+# Fennick parity checklist
+
+This file is the working definition of "full Fennick replacement" for Endpaper. It records the gaps found in the parity review. Re-check the Fennick reference before making a public parity claim; its vendor site was not reachable for a new audit on 2026-12-27.
+
+## Completion rule
+
+An item is complete only when:
+
+- the capability works in the real Electron app, not only in core code;
+- a named automated test covers it, and an E2E step exercises it when it touches the UI;
+- the README describes it and this checklist is updated;
+- `pnpm typecheck`, `pnpm test`, and `pnpm test:e2e` still pass.
+
+A decorative control does not count. The old sidebar Search was a non-interactive label.
+
+## Baseline
+
+Captured on 2026-12-27 at commit `a995ba0` before starting the parity work:
+
+- `pnpm typecheck`: pass
+- `pnpm test`: 37 tests passed
+- `pnpm test:e2e`: 12 checks passed, 0 console errors
+- packaged alpha.1 smoke: pass, including bundled MCP and language switch
+
+## Work order
+
+1. Daily core: search, inline queries, saved views, links and mentions, attachments, page and tag management, editor breadth.
+2. Database depth: relations, formulas, rollups, calendar and gallery views, imports.
+3. Collaboration and platform: accounts, invitations, sharing, comments, real-time editing, web and mobile.
+4. Maturity: version history, undo edges, sync pruning, MCP breadth, packaging for other platforms, localization depth.
+
+## Checklist
+
+### P0: daily core
+
+- [x] **P0-01 Global search.** A real input searches page titles, block text, entity names, and field values across the notebook. Results navigate to the page and block. Keyboard users can choose a result and dismiss the panel. Evidence: `packages/core/test/core.test.ts` search cases, E2E criterion 1c, README What works. Verified 2026-12-27 with `pnpm typecheck`, 45 unit tests, 13 E2E checks, 0 console errors.
+- [ ] **P0-02 Inline queries.** A document block embeds a filtered view of entities. Editing an entity updates the embedded result. Users can insert, edit, and delete the block.
+- [ ] **P0-03 Saved views.** A tag can keep more than one table or board view with its own filter, sort, and visible columns. The view list survives restart.
+- [ ] **P0-04 Links, mentions, backlinks.** Pages can link to other pages. Typing `@` mentions a page or entity. Linked pages show what points to them.
+- [ ] **P0-05 Attachments.** Image and file blocks can be inserted, previewed, renamed, and opened from the local notebook.
+- [ ] **P0-06 Page hierarchy.** Pages can be reordered and nested. Deleting a page keeps a recoverable trash entry beyond one undo click.
+- [ ] **P0-07 Tag management.** Tags can be renamed and deleted, and their icon and color can be edited.
+- [ ] **P0-08 Editor breadth.** Code blocks, quotes, dividers, text links, multi-block selection, and drag reorder exist.
+- [ ] **P0-09 Block metadata.** Tagged blocks keep field values when a tag changes where the new schema allows it, instead of always resetting to defaults.
+
+### P1: database depth
+
+- [ ] **P1-01 Relation fields.** An entity field can point to another entity and render as a link.
+- [ ] **P1-02 Formula and rollup fields.** Entities can derive values from their own fields or linked entities.
+- [ ] **P1-03 More views.** Calendar and gallery layouts exist alongside table and board.
+- [ ] **P1-04 Import.** Markdown and CSV notebooks can be imported without losing typed entities or stopping on malformed rows.
+- [ ] **P1-05 Bulk editing.** Users can select many entities, change a field, tag, or delete them as one undoable action.
+
+### P2: collaboration and platform
+
+- [ ] **P2-01 Accounts and permissions.** The sync server has users, invitations, and per-notebook roles with a UI.
+- [ ] **P2-02 Sharing.** A notebook can be shared through a link with read-only or edit access.
+- [ ] **P2-03 Comments and live collaboration.** Comments and real-time multi-user editing exist without exposing plaintext to the server.
+- [ ] **P2-04 Web and mobile clients.** The notebook is reachable outside the Windows desktop app.
+
+### P3: maturity
+
+- [ ] **P3-01 History depth.** Redo, named version snapshots, and restore points exist. Undo edge cases in the README are closed.
+- [ ] **P3-02 Sync depth.** Old server snapshots can be pruned. Same-field, delete-versus-edit, and older op-log conflicts have guided resolution.
+- [ ] **P3-03 MCP breadth and isolation.** Agents can read pages and change schemas through scoped tools. Each connection can have its own token.
+- [ ] **P3-04 Platform release.** Builds exist for macOS and Linux. Windows signing, a custom icon, auto-update, and installer-wizard automation are in place.
+- [ ] **P3-05 Localization depth.** The UI follows the system locale, the language setting lives in the settings dialog, and core messages can be shown in every supported language.
+- [ ] **P3-06 Scale and external changes.** Search and views stay responsive on a large notebook, and edits made by another process are picked up without restart.

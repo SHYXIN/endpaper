@@ -21,6 +21,16 @@ export interface PageInfo {
   position: number;
 }
 
+export interface SearchHit {
+  kind: 'page' | 'entity' | 'block';
+  id: string;
+  pageId: string;
+  pageTitle: string;
+  tag?: string;
+  text: string;
+  snippet: string;
+}
+
 export type BlockKind = 'page' | 'paragraph' | 'heading' | 'bullet' | 'task';
 export type ContentBlockKind = Exclude<BlockKind, 'page'>;
 

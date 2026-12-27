@@ -30,6 +30,7 @@ import type {
   OpRecord,
   OpStatus,
   PageInfo,
+  SearchHit,
   SyncConfigInput,
   SyncConfigView,
   SyncResult,
@@ -157,6 +158,49 @@ function formatValue(value: unknown): string {
   if (typeof value === 'string') return `"${truncate(value, 40)}"`;
   if (value === null || value === undefined) return 'empty';
   return String(value);
+}
+
+const SEARCH_DEFAULT_LIMIT = 20;
+const SEARCH_MAX_LIMIT = 50;
+const SEARCH_SNIPPET_LENGTH = 150;
+
+function flattenSnippetText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function snippetAround(text: string, needle: string, maxLength = SEARCH_SNIPPET_LENGTH): string {
+  const flat = flattenSnippetText(text);
+  if (flat.length <= maxLength) return flat;
+  const index = flat.toLowerCase().indexOf(needle.toLowerCase());
+  if (index < 0) return `${flat.slice(0, maxLength - 1)}…`;
+  const room = Math.max(0, maxLength - Math.min(needle.length, maxLength));
+  let start = Math.max(0, index - Math.floor(room / 2));
+  const end = Math.min(flat.length, start + maxLength);
+  start = Math.max(0, end - maxLength);
+  const slice = flat.slice(start, end);
+  return `${start > 0 ? '…' : ''}${slice}${end < flat.length ? '…' : ''}`;
+}
+
+function searchFieldEntries(
+  fields: Record<string, unknown>,
+  schema: TagSchema | undefined,
+): Array<{ label: string; value: string }> {
+  const keys: string[] = [];
+  const labels = new Map<string, string>();
+  for (const def of schema?.fields ?? []) {
+    keys.push(def.key);
+    labels.set(def.key, def.label);
+  }
+  for (const key of Object.keys(fields)) {
+    if (!labels.has(key)) keys.push(key);
+  }
+  const entries: Array<{ label: string; value: string }> = [];
+  for (const key of keys) {
+    const raw = fields[key];
+    if (raw === undefined || raw === null) continue;
+    entries.push({ label: labels.get(key) ?? key, value: String(raw) });
+  }
+  return entries;
 }
 
 export class Notebook {
@@ -464,6 +508,88 @@ export class Notebook {
     };
     walk(pageId, 0);
     return { page: { id: pageId, title: pageRow.text, position: pageRow.position }, blocks };
+  }
+
+  /**
+   * Case-insensitive literal substring search over page titles, entity text and
+   * field values, and other block text. Results come back as pages, then
+   * entities, then blocks, each in notebook order.
+   */
+  search(query: string, limit?: number): SearchHit[] {
+    const needle = String(query ?? '').trim();
+    if (!needle) return [];
+    const numericLimit = limit === undefined || limit === null ? Number.NaN : Number(limit);
+    const maxResults = Number.isFinite(numericLimit)
+      ? Math.min(SEARCH_MAX_LIMIT, Math.max(1, Math.floor(numericLimit)))
+      : SEARCH_DEFAULT_LIMIT;
+    const lower = needle.toLowerCase();
+    const pages = this.listPages();
+    const all = this.loadAllBlocks();
+    const children = this.childrenMap(all);
+    const tagMap = new Map(this.listTags().map((tag) => [tag.name, tag]));
+    const entityRows = new Map<string, EntityRow>();
+    for (const row of this.db.prepare('SELECT id, tag, fields_json FROM entities').all() as unknown as EntityRow[]) {
+      entityRows.set(row.id, row);
+    }
+
+    const pageHits: SearchHit[] = [];
+    for (const page of pages) {
+      if (!page.title.toLowerCase().includes(lower)) continue;
+      pageHits.push({
+        kind: 'page',
+        id: page.id,
+        pageId: page.id,
+        pageTitle: page.title,
+        text: page.title,
+        snippet: page.title,
+      });
+    }
+
+    const entityHits: SearchHit[] = [];
+    const blockHits: SearchHit[] = [];
+    const walk = (page: PageInfo, parentId: string) => {
+      for (const row of children.get(parentId) ?? []) {
+        const entity = entityRows.get(row.id);
+        if (entity) {
+          const fields = parseJson<Record<string, unknown>>(entity.fields_json) ?? {};
+          const nameMatch = row.text.toLowerCase().includes(lower);
+          let fieldMatch: { label: string; value: string } | null = null;
+          for (const entry of searchFieldEntries(fields, tagMap.get(entity.tag))) {
+            if (entry.value.toLowerCase().includes(lower)) {
+              fieldMatch = entry;
+              break;
+            }
+          }
+          if (nameMatch || fieldMatch) {
+            const snippet = nameMatch
+              ? snippetAround(row.text, needle)
+              : snippetAround(`${fieldMatch!.label}: ${fieldMatch!.value}`, needle);
+            entityHits.push({
+              kind: 'entity',
+              id: row.id,
+              pageId: page.id,
+              pageTitle: page.title,
+              tag: entity.tag,
+              text: row.text,
+              snippet,
+            });
+          }
+        } else if (row.kind !== 'page' && row.text.toLowerCase().includes(lower)) {
+          blockHits.push({
+            kind: 'block',
+            id: row.id,
+            pageId: page.id,
+            pageTitle: page.title,
+            text: row.text,
+            snippet: snippetAround(row.text, needle),
+          });
+        }
+        walk(page, row.id);
+      }
+    };
+    for (const page of pages) walk(page, page.id);
+
+    return [...pageHits, ...entityHits, ...blockHits].slice(0, maxResults);
   }
 
   createPage(title: string): PageInfo {

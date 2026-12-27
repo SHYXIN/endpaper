@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { BlockInput, ConnectionPolicy, EditorBlock, NotebookState, SyncConfigInput, SyncConfigView, SyncResult, TagSchema } from '@endpaper/core';
+import type { BlockInput, ConnectionPolicy, EditorBlock, NotebookState, SearchHit, SyncConfigInput, SyncConfigView, SyncResult, TagSchema } from '@endpaper/core';
 import type { AppInfo, PagePayload } from '../preload/index';
 import { BoardView } from './components/BoardView';
 import { ConnectionsDrawer } from './components/ConnectionsDrawer';
 import { FieldDialog } from './components/FieldDialog';
+import { GlobalSearch } from './components/GlobalSearch';
 import { HistoryDrawer } from './components/HistoryDrawer';
 import { TableView } from './components/TableView';
 import { TagSettingsDialog } from './components/TagSettingsDialog';
@@ -69,6 +70,7 @@ export function App() {
   const syncInFlightRef = useRef(false);
   const autoSyncBlockedRef = useRef(false);
   const conflictNotifiedRef = useRef<string | null>(null);
+  const scrollRequestRef = useRef(0);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -197,6 +199,33 @@ export function App() {
     setEditorReload((n) => n + 1);
     setView('doc');
   }, []);
+
+  const handleSearchHit = useCallback(
+    async (hit: SearchHit) => {
+      const request = ++scrollRequestRef.current;
+      try {
+        await openPage(hit.pageId);
+      } catch (error) {
+        showToast(t('Could not open search result: {error}', { error: errorText(error) }));
+        return;
+      }
+      if (hit.kind === 'page') return;
+      const started = Date.now();
+      const revealBlock = () => {
+        if (scrollRequestRef.current !== request || activePageIdRef.current !== hit.pageId) return;
+        const target = document.querySelector<HTMLElement>(`[data-testid="${CSS.escape(`block-${hit.id}`)}"]`);
+        if (target) {
+          target.scrollIntoView({ block: 'center', inline: 'nearest' });
+          target.classList.add('search-target');
+          window.setTimeout(() => target.classList.remove('search-target'), 2200);
+          return;
+        }
+        if (Date.now() - started < 2500) requestAnimationFrame(revealBlock);
+      };
+      requestAnimationFrame(revealBlock);
+    },
+    [openPage, showToast, t],
+  );
 
   const handleNewPage = useCallback(async () => {
     try {
@@ -536,13 +565,7 @@ export function App() {
           <span className="brand-name">Endpaper</span>
           <span className="alpha-chip">alpha</span>
         </div>
-        <div className="search" aria-hidden="true">
-          <svg viewBox="0 0 24 24">
-            <circle cx="11" cy="11" r="6.2" fill="none" stroke="currentColor" strokeWidth="1.7" />
-            <path d="m15.7 15.7 4 4" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
-          </svg>
-          <span>{t('Search')}</span>
-        </div>
+        <GlobalSearch onOpenHit={(hit) => void handleSearchHit(hit)} />
         <nav className="nav" aria-label={t('Views')}>
           <button type="button" className={`nav-item${view === 'doc' ? ' is-active' : ''}`} data-testid="nav-document" onClick={() => setView('doc')}>
             <span aria-hidden="true">☀</span> {t('Today')}

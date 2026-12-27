@@ -353,6 +353,144 @@ describe('tag schema editing', () => {
   });
 });
 
+describe('global search', () => {
+  it('finds a page title and uses the page title for text and snippet', () => {
+    const hits = nb.search('reading');
+    expect(hits[0]).toEqual({
+      kind: 'page',
+      id: 'page-reading',
+      pageId: 'page-reading',
+      pageTitle: 'Reading list',
+      text: 'Reading list',
+      snippet: 'Reading list',
+    });
+    expect(hits.some((hit) => hit.kind === 'block' && hit.id === 'b-reading')).toBe(true);
+  });
+
+  it('finds block text with owning page, nested blocks, and a short snippet around the match', () => {
+    const hits = nb.search('riddle');
+    expect(hits).toHaveLength(1);
+    const hit = hits[0];
+    expect(hit).toMatchObject({
+      kind: 'block',
+      id: 'b-hobbit-note',
+      pageId: 'page-today',
+      pageTitle: 'Thursday, October 22',
+    });
+    expect(hit.tag).toBeUndefined();
+    expect(hit.text).toContain('riddle game');
+    expect(hit.snippet.toLowerCase()).toContain('riddle');
+    expect(hit.snippet.length).toBeLessThanOrEqual(160);
+    expect(nb.getPage('page-today').blocks.find((block) => block.id === 'b-hobbit-note')?.depth).toBe(1);
+
+    const page = nb.createPage('Snippet page');
+    const longText = `${'Before the match. '.repeat(9)}The quiet silver needle sits in the middle of a long paragraph. ${'After the match. '.repeat(9)}`;
+    nb.savePage(page.id, [{ id: 'b-long-snippet', kind: 'paragraph', text: longText, tag: null, depth: 0 }]);
+    const longHit = nb.search('silver needle').find((candidate) => candidate.id === 'b-long-snippet');
+    expect(longHit).toBeTruthy();
+    expect(longHit!.kind).toBe('block');
+    expect(longHit!.text).toBe(longText);
+    expect(longHit!.snippet.toLowerCase()).toContain('silver needle');
+    expect(longHit!.snippet.length).toBeGreaterThanOrEqual(120);
+    expect(longHit!.snippet.length).toBeLessThanOrEqual(160);
+  });
+
+  it('finds entity field values with readable label context', () => {
+    const hits = nb.search('tolkien');
+    expect(hits).toHaveLength(1);
+    const hit = hits[0];
+    expect(hit).toMatchObject({
+      kind: 'entity',
+      id: 'book-hobbit',
+      pageId: 'page-today',
+      pageTitle: 'Thursday, October 22',
+      tag: 'book',
+      text: 'The Hobbit',
+    });
+    expect(hit.snippet).toContain('Author');
+    expect(hit.snippet).toContain('J. R. R. Tolkien');
+    expect(hit.snippet).not.toContain('{');
+    expect(hit.snippet).not.toContain('fields_json');
+  });
+
+  it('returns an entity block only once, as an entity hit', () => {
+    const hits = nb.search('hobbit');
+    const matching = hits.filter((hit) => hit.id === 'book-hobbit');
+    expect(matching).toHaveLength(1);
+    expect(matching[0].kind).toBe('entity');
+    expect(hits.some((hit) => hit.kind === 'block' && hit.id === 'book-hobbit')).toBe(false);
+    expect(hits.some((hit) => hit.kind === 'block' && hit.id === 'b-evening-text')).toBe(true);
+    expect(hits.some((hit) => hit.kind === 'entity' && hit.id === 'book-hobbit' && hit.tag === 'book')).toBe(true);
+  });
+
+  it('treats percent and underscore as literal characters', () => {
+    const blocks = nb.getPage('page-today').blocks.map(({ id, kind, text, tag, depth }) => ({ id, kind, text, tag, depth }));
+    blocks.push(
+      { id: 'b-percent', kind: 'paragraph', text: 'Save 50% on the tea order', tag: null, depth: 0 },
+      { id: 'b-underscore', kind: 'paragraph', text: 'file_name lives here', tag: null, depth: 0 },
+      { id: 'b-plain', kind: 'paragraph', text: 'plain words have no wildcard', tag: null, depth: 0 },
+    );
+    nb.savePage('page-today', blocks);
+    expect(nb.search('%').map((hit) => hit.id)).toEqual(['b-percent']);
+    expect(nb.search('50%').map((hit) => hit.id)).toEqual(['b-percent']);
+    expect(nb.search('_').map((hit) => hit.id)).toEqual(['b-underscore']);
+    expect(nb.search('file_name').map((hit) => hit.id)).toEqual(['b-underscore']);
+    expect(nb.search('Save 50% on the tea order').map((hit) => hit.id)).toEqual(['b-percent']);
+  });
+
+  it('returns no hits for empty, whitespace, or non-matching queries and trims surrounding spaces', () => {
+    expect(nb.search('')).toEqual([]);
+    expect(nb.search('   ')).toEqual([]);
+    expect(nb.search('\t\n ')).toEqual([]);
+    expect(nb.search('no-such-notebook-term')).toEqual([]);
+    expect(nb.search('  tolkieN  ').map((hit) => hit.id)).toEqual(['book-hobbit']);
+  });
+
+  it('defaults to 20 results and clamps the limit to 1..50', () => {
+    const blocks = nb.getPage('page-today').blocks.map(({ id, kind, text, tag, depth }) => ({ id, kind, text, tag, depth }));
+    for (let index = 0; index < 60; index += 1) {
+      blocks.push({ id: `b-needle-${index}`, kind: 'paragraph', text: `Needle number ${index}`, tag: null, depth: 0 });
+    }
+    nb.savePage('page-today', blocks);
+    expect(nb.search('needle')).toHaveLength(20);
+    expect(nb.search('needle')[0].id).toBe('b-needle-0');
+    expect(nb.search('needle', 7)).toHaveLength(7);
+    expect(nb.search('needle', 100)).toHaveLength(50);
+    expect(nb.search('needle', 50)).toHaveLength(50);
+    expect(nb.search('needle', 0)).toHaveLength(1);
+    expect(nb.search('needle', -4)).toHaveLength(1);
+    expect(nb.search('needle', 3.9)).toHaveLength(3);
+    expect(nb.search('needle', Number.NaN)).toHaveLength(20);
+  });
+
+  it('orders page, entity, and block hits by notebook order within each kind', () => {
+    const logPage = nb.createPage('Hobbit log');
+    nb.savePage(logPage.id, [
+      { id: 'b-log-hobbit', kind: 'paragraph', text: 'Hobbit on the new page', tag: null, depth: 0 },
+      { id: 'book-log-study', kind: 'bullet', text: 'Hobbit study', tag: 'book', depth: 0 },
+    ]);
+    const readingBlocks = nb.getPage('page-reading').blocks.map(({ id, kind, text, tag, depth }) => ({ id, kind, text, tag, depth }));
+    readingBlocks.push({ id: 'b-reading-hobbit', kind: 'paragraph', text: 'Hobbit reference', tag: null, depth: 0 });
+    nb.savePage('page-reading', readingBlocks);
+
+    const first = nb.search('hobbit');
+    expect(first.map((hit) => `${hit.kind}:${hit.id}`)).toEqual([
+      `page:${logPage.id}`,
+      'entity:book-hobbit',
+      'entity:book-log-study',
+      'block:b-evening-text',
+      'block:b-reading-hobbit',
+      'block:b-log-hobbit',
+    ]);
+    expect(nb.search('hobbit')).toEqual(first);
+    expect(first.find((hit) => hit.id === 'book-log-study')).toMatchObject({
+      pageId: logPage.id,
+      pageTitle: 'Hobbit log',
+      tag: 'book',
+    });
+  });
+});
+
 describe('exports', () => {
   it('renders markdown and json and writes both files', () => {
     const md = nb.exportMarkdown();
