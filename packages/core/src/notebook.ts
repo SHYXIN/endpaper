@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -44,6 +44,7 @@ import {
 } from './schema.js';
 import type {
   Actor,
+  AgentTagSchemaWriteResult,
   BlockInput,
   BulkDeleteBlockSnapshot,
   BulkDeleteEntitiesValue,
@@ -53,6 +54,7 @@ import type {
   Comment,
   ConnectionPolicy,
   ConnectionRecord,
+  ConnectionTokenResult,
   ContentBlockKind,
   CsvImportInput,
   EditorBlock,
@@ -66,6 +68,7 @@ import type {
   OpRecord,
   OpStatus,
   PageInfo,
+  PageContentBlock,
   PageSnapshot,
   PageSnapshotBlock,
   PruneRevisionsResult,
@@ -94,6 +97,8 @@ const VERSIONS_KEY = 'versions';
 const MAX_VERSION_NAME_LENGTH = 120;
 const MAX_COMMENT_LENGTH = 2000;
 const MAX_COMMENT_AUTHOR_LENGTH = 80;
+const MIN_CONNECTION_TOKEN_LENGTH = 16;
+const MAX_CONNECTION_TOKEN_LENGTH = 512;
 
 interface BlockRow {
   id: string;
@@ -497,42 +502,128 @@ export class Notebook {
     return schema;
   }
 
+  /**
+   * Validate and normalize a full field-list replacement for an existing tag.
+   * The returned snapshots drive the applied op payload, schema undo, and
+   * pending approval exactly like a human schema edit. Nothing is written here.
+   */
+  private buildTagSchemaChange(
+    tagName: string,
+    fieldsInput: unknown,
+  ):
+    | { changed: false; name: string; existing: TagSchema; nextSchema: TagSchema }
+    | {
+        changed: true;
+        name: string;
+        existing: TagSchema;
+        nextSchema: TagSchema;
+        oldValue: { fields: FieldDef[]; entities: Record<string, Record<string, unknown>> };
+        newValue: { fields: FieldDef[]; entities: Record<string, Record<string, unknown>> };
+      } {
+    const name = normalizeTagName(tagName);
+    const existing = this.getTagOrThrow(name);
+    const nextFields = normalizeTagFields(fieldsInput);
+    const nextSchema: TagSchema = { ...existing, fields: nextFields };
+    if (sameJson(existing.fields, nextFields)) {
+      return { changed: false, name, existing, nextSchema };
+    }
+    const oldEntities: Record<string, Record<string, unknown>> = {};
+    const newEntities: Record<string, Record<string, unknown>> = {};
+    const storedRows = this.db
+      .prepare('SELECT id, fields_json FROM entities WHERE tag = ? ORDER BY id')
+      .all(name) as unknown as Array<{ id: string; fields_json: string }>;
+    for (const row of storedRows) {
+      const stored = parseJson<Record<string, unknown>>(row.fields_json) ?? {};
+      const oldFields = withoutComputedFields(existing, stored);
+      oldEntities[row.id] = oldFields;
+      newEntities[row.id] = fieldsForTagChange(oldFields, existing, nextSchema);
+    }
+    return {
+      changed: true,
+      name,
+      existing,
+      nextSchema,
+      oldValue: { fields: existing.fields, entities: oldEntities },
+      newValue: { fields: nextFields, entities: newEntities },
+    };
+  }
+
   updateTagSchema(tagName: string, fieldsInput: unknown, actor: Actor = HUMAN): TagSchema {
     return this.tx(() => {
-      const name = normalizeTagName(tagName);
-      const existing = this.getTagOrThrow(name);
-      const nextFields = normalizeTagFields(fieldsInput);
-      if (sameJson(existing.fields, nextFields)) return existing;
-      const nextSchema: TagSchema = { ...existing, fields: nextFields };
-      const oldEntities: Record<string, Record<string, unknown>> = {};
-      const newEntities: Record<string, Record<string, unknown>> = {};
-      const storedRows = this.db
-        .prepare('SELECT id, fields_json FROM entities WHERE tag = ? ORDER BY id')
-        .all(name) as unknown as Array<{ id: string; fields_json: string }>;
-      for (const row of storedRows) {
-        const stored = parseJson<Record<string, unknown>>(row.fields_json) ?? {};
-        const oldFields = withoutComputedFields(existing, stored);
-        oldEntities[row.id] = oldFields;
-        newEntities[row.id] = fieldsForTagChange(oldFields, existing, nextSchema);
-      }
-      const oldValue = { fields: existing.fields, entities: oldEntities };
-      const newValue = { fields: nextFields, entities: newEntities };
+      const change = this.buildTagSchemaChange(tagName, fieldsInput);
+      if (!change.changed) return change.existing;
       this.insertOp({
         actor,
         action: 'update_tag_schema',
         targetTable: 'tags',
-        targetId: name,
+        targetId: change.name,
         field: null,
-        oldValue,
-        newValue,
+        oldValue: change.oldValue,
+        newValue: change.newValue,
         status: 'applied',
         batchId: randomUUID(),
       });
       this.applyDirection(
-        { action: 'update_tag_schema', targetTable: 'tags', targetId: name, field: null, oldValue, newValue },
+        {
+          action: 'update_tag_schema',
+          targetTable: 'tags',
+          targetId: change.name,
+          field: null,
+          oldValue: change.oldValue,
+          newValue: change.newValue,
+        },
         'forward',
       );
-      return nextSchema;
+      return change.nextSchema;
+    });
+  }
+
+  /**
+   * Agent-attributed full field-list replacement for an existing tag. Approval
+   * connections queue one pending op and leave the schema and entity fields
+   * unchanged until approveOp. Direct connections apply immediately. Invalid
+   * fields or an unknown tag throw before any op is written.
+   */
+  agentUpdateTagSchema(
+    connectionName: string,
+    tagName: string,
+    fieldsInput: unknown,
+  ): AgentTagSchemaWriteResult {
+    return this.tx(() => {
+      const connection = this.requireConnection(connectionName);
+      const change = this.buildTagSchemaChange(tagName, fieldsInput);
+      const status: 'applied' | 'pending' = connection.policy === 'approval' ? 'pending' : 'applied';
+      if (!change.changed) {
+        return { status, opIds: [], schema: change.existing };
+      }
+      const opId = this.insertOp({
+        actor: { kind: 'agent', name: connection.name },
+        action: 'update_tag_schema',
+        targetTable: 'tags',
+        targetId: change.name,
+        field: null,
+        oldValue: change.oldValue,
+        newValue: change.newValue,
+        status,
+        batchId: randomUUID(),
+      });
+      if (status === 'applied') {
+        this.applyDirection(
+          {
+            action: 'update_tag_schema',
+            targetTable: 'tags',
+            targetId: change.name,
+            field: null,
+            oldValue: change.oldValue,
+            newValue: change.newValue,
+          },
+          'forward',
+        );
+      }
+      if (status === 'pending') {
+        return { status, opIds: [opId], schema: change.existing, pendingSchema: change.nextSchema };
+      }
+      return { status, opIds: [opId], schema: this.getTagOrThrow(change.name) };
     });
   }
 
@@ -849,6 +940,34 @@ export class Notebook {
       }
     };
     walk(pageId, 0);
+    return { page: this.mapPageRow(pageRow), blocks };
+  }
+
+  /**
+   * Read a page's content blocks for scoped agent reads. The page row is not a
+   * block here. Blocks come in tree pre-order with the stored sibling position
+   * and their actual parent id. Nothing is written.
+   */
+  getPageContent(pageId: string): { page: PageInfo; blocks: PageContentBlock[] } {
+    const all = this.loadAllBlocks();
+    const pageRow = all.get(pageId);
+    if (!pageRow || pageRow.kind !== 'page') throw new Error(`Page not found: ${pageId}`);
+    const children = this.childrenMap(all);
+    const blocks: PageContentBlock[] = [];
+    const walk = (parentId: string) => {
+      for (const row of children.get(parentId) ?? []) {
+        blocks.push({
+          id: row.id,
+          parentId: row.parent_id,
+          position: row.position,
+          kind: row.kind,
+          text: row.text,
+          tag: row.tag,
+        });
+        walk(row.id);
+      }
+    };
+    walk(pageId);
     return { page: this.mapPageRow(pageRow), blocks };
   }
 
@@ -1918,21 +2037,32 @@ export class Notebook {
   /* connections and agent writes                                        */
   /* ------------------------------------------------------------------ */
 
-  private mapConnection(row: { name: string; policy: string; created_at: string }): ConnectionRecord {
-    return { name: row.name, policy: row.policy as ConnectionPolicy, createdAt: row.created_at };
+  private mapConnection(row: { name: string; policy: string; created_at: string; has_token: number }): ConnectionRecord {
+    return {
+      name: row.name,
+      policy: row.policy as ConnectionPolicy,
+      createdAt: row.created_at,
+      hasToken: Boolean(row.has_token),
+    };
   }
 
   listConnections(): ConnectionRecord[] {
     const rows = this.db
-      .prepare('SELECT name, policy, created_at FROM connections ORDER BY created_at, name')
-      .all() as unknown as Array<{ name: string; policy: string; created_at: string }>;
+      .prepare(
+        'SELECT name, policy, created_at, token_hash IS NOT NULL AS has_token FROM connections ORDER BY created_at, name',
+      )
+      .all() as unknown as Array<{ name: string; policy: string; created_at: string; has_token: number }>;
     return rows.map((row) => this.mapConnection(row));
   }
 
   getConnection(name: string): ConnectionRecord | null {
     const row = this.db
-      .prepare('SELECT name, policy, created_at FROM connections WHERE name = ?')
-      .get(String(name ?? '').trim()) as unknown as { name: string; policy: string; created_at: string } | undefined;
+      .prepare(
+        'SELECT name, policy, created_at, token_hash IS NOT NULL AS has_token FROM connections WHERE name = ?',
+      )
+      .get(String(name ?? '').trim()) as unknown as
+      | { name: string; policy: string; created_at: string; has_token: number }
+      | undefined;
     return row ? this.mapConnection(row) : null;
   }
 
@@ -1955,7 +2085,7 @@ export class Notebook {
       if (this.getConnection(clean)) throw new Error(`Connection "${clean}" already exists`);
       const createdAt = new Date().toISOString();
       this.db.prepare('INSERT INTO connections (name, policy, created_at) VALUES (?, ?, ?)').run(clean, policy, createdAt);
-      return { name: clean, policy, createdAt };
+      return { name: clean, policy, createdAt, hasToken: false };
     });
   }
 
@@ -1972,6 +2102,104 @@ export class Notebook {
     this.tx(() => {
       this.db.prepare('DELETE FROM connections WHERE name = ?').run(String(name ?? '').trim());
     });
+  }
+
+  private hashConnectionToken(token: string): string {
+    return createHash('sha256').update(token, 'utf8').digest('hex');
+  }
+
+  private assertConnectionTokenAvailable(hash: string, connectionName: string): void {
+    const row = this.db
+      .prepare('SELECT name FROM connections WHERE token_hash = ? AND name <> ?')
+      .get(hash, connectionName) as { name: string } | undefined;
+    if (row) throw new Error('That token is already assigned to another connection. Generate a different token.');
+  }
+
+  /**
+   * Generate a random token when omitted, or store the SHA-256 hash of an
+   * explicit token. Rotation replaces the old hash immediately. The plaintext
+   * is returned once and never stored, logged, synced, or exported.
+   */
+  setConnectionToken(name: string, token?: string): ConnectionTokenResult {
+    return this.tx(() => {
+      const connection = this.requireConnection(name);
+      let plaintext: string;
+      let hash: string;
+      if (token === undefined) {
+        plaintext = '';
+        hash = '';
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const candidate = randomBytes(32).toString('base64url');
+          const candidateHash = this.hashConnectionToken(candidate);
+          const used = this.db.prepare('SELECT name FROM connections WHERE token_hash = ?').get(candidateHash);
+          if (used) continue;
+          plaintext = candidate;
+          hash = candidateHash;
+          break;
+        }
+        if (!plaintext || !hash) throw new Error('Could not generate a unique connection token. Try again.');
+      } else {
+        if (
+          typeof token !== 'string' ||
+          token.length < MIN_CONNECTION_TOKEN_LENGTH ||
+          token.length > MAX_CONNECTION_TOKEN_LENGTH ||
+          !/^[\x21-\x7e]+$/.test(token)
+        ) {
+          throw new Error(
+            `Connection token must be ${MIN_CONNECTION_TOKEN_LENGTH} to ${MAX_CONNECTION_TOKEN_LENGTH} visible characters without whitespace.`,
+          );
+        }
+        plaintext = token;
+        hash = this.hashConnectionToken(plaintext);
+        this.assertConnectionTokenAvailable(hash, connection.name);
+      }
+      this.db.prepare('UPDATE connections SET token_hash = ? WHERE name = ?').run(hash, connection.name);
+      return { token: plaintext, connection: { ...connection, hasToken: true } };
+    });
+  }
+
+  /** Revoke the connection's token. Later MCP calls with the old token are unauthorized. */
+  clearConnectionToken(name: string): ConnectionRecord {
+    return this.tx(() => {
+      const connection = this.requireConnection(name);
+      this.db.prepare('UPDATE connections SET token_hash = NULL WHERE name = ?').run(connection.name);
+      return { ...connection, hasToken: false };
+    });
+  }
+
+  /** Timing-safe token check against the latest stored hash. A missing or empty token never matches. */
+  verifyConnectionToken(name: string, token: string): boolean {
+    if (typeof token !== 'string' || token.length === 0) return false;
+    const row = this.db
+      .prepare('SELECT token_hash FROM connections WHERE name = ?')
+      .get(String(name ?? '').trim()) as { token_hash: string | null } | undefined;
+    if (!row?.token_hash) return false;
+    const expected = Buffer.from(row.token_hash, 'hex');
+    const actual = Buffer.from(this.hashConnectionToken(token), 'hex');
+    return expected.length === actual.length && timingSafeEqual(expected, actual);
+  }
+
+  /** Find the connection whose local token hash matches this plaintext token, or null. */
+  authenticateConnectionToken(token: string): string | null {
+    if (typeof token !== 'string' || token.length === 0) return null;
+    const actual = Buffer.from(this.hashConnectionToken(token), 'hex');
+    const rows = this.db
+      .prepare('SELECT name, token_hash FROM connections WHERE token_hash IS NOT NULL ORDER BY name')
+      .all() as unknown as Array<{ name: string; token_hash: string }>;
+    let matched: string | null = null;
+    for (const row of rows) {
+      const expected = Buffer.from(row.token_hash, 'hex');
+      if (expected.length === actual.length && timingSafeEqual(expected, actual)) matched = row.name;
+    }
+    return matched;
+  }
+
+  /** Local-only token hashes keyed by connection name, used to keep tokens through snapshot replacement. */
+  private localConnectionTokenHashes(): Map<string, string> {
+    const rows = this.db
+      .prepare('SELECT name, token_hash FROM connections WHERE token_hash IS NOT NULL')
+      .all() as unknown as Array<{ name: string; token_hash: string }>;
+    return new Map(rows.map((row) => [row.name, row.token_hash]));
   }
 
   agentUpdateFields(connectionName: string, entityId: string, patch: Record<string, unknown>): WriteResult {
@@ -3120,6 +3348,8 @@ export class Notebook {
     if (![tags, pages, blocks, entities, comments, connections].every((list) => Array.isArray(list))) {
       throw new Error('Invalid version snapshot');
     }
+    // Tokens are device-local. Keep them for connection names that survive this replacement.
+    const localTokens = this.localConnectionTokenHashes();
     this.db.exec('DELETE FROM entities; DELETE FROM comments; DELETE FROM blocks; DELETE FROM tags; DELETE FROM connections;');
     const snapshotTags = new Map<string, TagSchema>();
     const insertTag = this.db.prepare('INSERT INTO tags (name, icon, color, schema_json) VALUES (?, ?, ?, ?)');
@@ -3198,9 +3428,12 @@ export class Notebook {
       }
       insertComment.run(comment.id, comment.pageId, comment.author, comment.body, comment.createdAt);
     }
-    const insertConnection = this.db.prepare('INSERT INTO connections (name, policy, created_at) VALUES (?, ?, ?)');
+    const insertConnection = this.db.prepare(
+      'INSERT INTO connections (name, policy, created_at, token_hash) VALUES (?, ?, ?, ?)',
+    );
     for (const connection of connections as ConnectionRecord[]) {
-      insertConnection.run(String(connection.name), String(connection.policy), String(connection.createdAt));
+      const name = String(connection.name);
+      insertConnection.run(name, String(connection.policy), String(connection.createdAt), localTokens.get(name) ?? null);
     }
   }
 
@@ -3249,7 +3482,7 @@ export class Notebook {
       redoOf: row.redo_of ?? null,
     }));
     const connections = this.listConnections()
-      .map((connection) => ({ ...connection }))
+      .map(({ name, policy, createdAt }) => ({ name, policy, createdAt }))
       .sort((a, b) => a.name.localeCompare(b.name));
     const commentRows = this.db
       .prepare('SELECT id, page_id, author, body, created_at FROM comments ORDER BY id')
@@ -3287,6 +3520,9 @@ export class Notebook {
       throw new Error('Sync snapshot is incomplete.');
     }
     return this.tx(() => {
+      // Tokens are local and never read from the incoming snapshot. Keep the
+      // existing hash when a connection with the same name survives the import.
+      const localTokens = this.localConnectionTokenHashes();
       this.db.exec(
         'DELETE FROM entities; DELETE FROM blocks; DELETE FROM op_log; DELETE FROM connections; DELETE FROM tags; DELETE FROM comments;',
       );
@@ -3361,9 +3597,12 @@ export class Notebook {
           op.redoOf === null || op.redoOf === undefined ? null : Number(op.redoOf),
         );
       }
-      const insertConnection = this.db.prepare('INSERT INTO connections (name, policy, created_at) VALUES (?, ?, ?)');
+      const insertConnection = this.db.prepare(
+        'INSERT INTO connections (name, policy, created_at, token_hash) VALUES (?, ?, ?, ?)',
+      );
       for (const connection of connections as ConnectionRecord[]) {
-        insertConnection.run(String(connection.name), String(connection.policy), String(connection.createdAt));
+        const name = String(connection.name);
+        insertConnection.run(name, String(connection.policy), String(connection.createdAt), localTokens.get(name) ?? null);
       }
       const insertComment = this.db.prepare(
         'INSERT INTO comments (id, page_id, author, body, created_at) VALUES (?, ?, ?, ?, ?)',
@@ -3797,7 +4036,7 @@ export class Notebook {
     return exportJson({
       ...snapshot,
       opLog: this.listOps(5000),
-      connections: this.listConnections(),
+      connections: this.listConnections().map(({ name, policy, createdAt }) => ({ name, policy, createdAt })),
     });
   }
 

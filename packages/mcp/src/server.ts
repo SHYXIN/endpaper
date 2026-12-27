@@ -6,10 +6,10 @@ import {
   type CallToolResult,
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
-import type { Notebook } from '@endpaper/core';
+import { normalizeTagName, type Notebook } from '@endpaper/core';
 
-export async function serveStdio(notebook: Notebook, connectionName: string): Promise<void> {
-  const server = createEndpaperServer(notebook, connectionName);
+export async function serveStdio(notebook: Notebook, connectionName: string, token?: string): Promise<void> {
+  const server = createEndpaperServer(notebook, connectionName, token);
   await server.connect(new StdioServerTransport());
 }
 
@@ -91,6 +91,51 @@ const TOOLS: Tool[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'list_pages',
+    description: 'List every page in the notebook with its title, position and parent page id. Read-only.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'get_page',
+    description:
+      'Read one page and its content blocks in document-tree order, with parent ids, positions, kinds, text and tags. The page row is not a block. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: { pageId: { type: 'string', description: 'Page id, for example page-today' } },
+      required: ['pageId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_tag_schema',
+    description: 'Read one tag definition and its typed fields, including relation, formula and rollup settings. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: { tag: { type: 'string', description: 'Tag name without #, e.g. book' } },
+      required: ['tag'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'update_tag_schema',
+    description:
+      'Replace the complete field list of an existing tag to add, remove or change fields. This never renames or deletes a tag. Writes are attributed to the connection, logged in History and follow its policy: approval queues the schema change and leaves the tag and entities unchanged until approved.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tag: { type: 'string', description: 'Existing tag name without #' },
+        fields: {
+          type: 'array',
+          description:
+            'The complete field list for the tag. Each item has key, label and type, plus type-specific fields such as options, default, targetTag, formula or rollup.',
+          items: { type: 'object', additionalProperties: true },
+        },
+      },
+      required: ['tag', 'fields'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -119,7 +164,7 @@ function optionalLimit(args: Record<string, unknown>, fallback: number, max = 10
   return Math.min(Math.floor(n), max);
 }
 
-export function createEndpaperServer(notebook: Notebook, connectionName: string): Server {
+export function createEndpaperServer(notebook: Notebook, connectionName: string, token?: string): Server {
   const connection = notebook.getConnection(connectionName);
   if (!connection) {
     throw new Error(
@@ -130,6 +175,8 @@ export function createEndpaperServer(notebook: Notebook, connectionName: string)
     { name: 'endpaper', version: '0.2.0-alpha.1' },
     { capabilities: { tools: {} } },
   );
+  const boundName = connection.name;
+  const suppliedToken = typeof token === 'string' ? token : undefined;
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 
@@ -137,6 +184,23 @@ export function createEndpaperServer(notebook: Notebook, connectionName: string)
     const { name, arguments: rawArgs } = request.params;
     const args = asRecord(rawArgs);
     try {
+      // Read the connection and its token hash from SQLite on every call so a
+      // policy change, token rotation or revoke in another process applies now.
+      const current = notebook.getConnection(boundName);
+      if (!current) {
+        throw new Error(`Connection "${boundName}" is no longer registered in this notebook.`);
+      }
+      // A tokenized connection needs its matching token. A connection with no
+      // stored token accepts no-token calls only; a supplied stale token never works.
+      const supplied = suppliedToken ?? '';
+      const authorized = current.hasToken
+        ? notebook.verifyConnectionToken(boundName, supplied)
+        : supplied.length === 0;
+      if (!authorized) {
+        throw new Error(
+          'Unauthorized: this connection needs its matching token, or needs no token when none is set. Pass it with --token or set ENDPAPER_CONNECTION_TOKEN. Tokens are generated per connection in Endpaper under Connections and are local to this device.',
+        );
+      }
       let payload: unknown;
       switch (name) {
         case 'list_tags': {
@@ -144,7 +208,7 @@ export function createEndpaperServer(notebook: Notebook, connectionName: string)
             ...tag,
             count: notebook.listEntities({ tag: tag.name, limit: 100000 }).length,
           }));
-          payload = { connection, tags };
+          payload = { connection: current, tags };
           break;
         }
         case 'search_entities': {
@@ -153,7 +217,7 @@ export function createEndpaperServer(notebook: Notebook, connectionName: string)
             query: optionalString(args, 'query'),
             limit: optionalLimit(args, 20),
           });
-          payload = { connection: connection.name, count: entities.length, entities };
+          payload = { connection: current.name, count: entities.length, entities };
           break;
         }
         case 'get_entity': {
@@ -170,7 +234,7 @@ export function createEndpaperServer(notebook: Notebook, connectionName: string)
           if (args.fields !== undefined && (args.fields === null || typeof args.fields !== 'object' || Array.isArray(args.fields))) {
             throw new Error('Argument "fields" must be an object');
           }
-          const result = notebook.agentCreateEntity(connection.name, { tag, text, fields });
+          const result = notebook.agentCreateEntity(current.name, { tag, text, fields });
           payload = {
             status: result.status,
             opIds: result.opIds,
@@ -187,7 +251,7 @@ export function createEndpaperServer(notebook: Notebook, connectionName: string)
           if (args.fields === null || typeof args.fields !== 'object' || Array.isArray(args.fields)) {
             throw new Error('Argument "fields" must be an object');
           }
-          const result = notebook.agentUpdateFields(connection.name, id, args.fields as Record<string, unknown>);
+          const result = notebook.agentUpdateFields(current.name, id, args.fields as Record<string, unknown>);
           payload = {
             status: result.status,
             opIds: result.opIds,
@@ -209,7 +273,45 @@ export function createEndpaperServer(notebook: Notebook, connectionName: string)
           }
           let changes = notebook.listOps(500);
           if (status) changes = changes.filter((op) => op.status === status);
-          payload = { connection: connection.name, changes: changes.slice(0, limit) };
+          payload = { connection: current.name, changes: changes.slice(0, limit) };
+          break;
+        }
+        case 'list_pages': {
+          payload = { connection: current, pages: notebook.listPages() };
+          break;
+        }
+        case 'get_page': {
+          const pageId = requiredString(args, 'pageId');
+          const content = notebook.getPageContent(pageId);
+          payload = { connection: current, page: content.page, blocks: content.blocks };
+          break;
+        }
+        case 'get_tag_schema': {
+          const normalized = normalizeTagName(requiredString(args, 'tag'));
+          const schema = notebook.getTag(normalized);
+          if (!schema) throw new Error(`Tag not found: #${normalized}`);
+          payload = { connection: current, schema };
+          break;
+        }
+        case 'update_tag_schema': {
+          const tag = requiredString(args, 'tag');
+          if (!Array.isArray(args.fields)) {
+            throw new Error('Argument "fields" must be an array of field definitions');
+          }
+          const result = notebook.agentUpdateTagSchema(current.name, tag, args.fields);
+          payload = {
+            connection: current,
+            status: result.status,
+            opIds: result.opIds,
+            schema: result.schema,
+            ...(result.pendingSchema ? { pendingSchema: result.pendingSchema } : {}),
+            message:
+              result.opIds.length === 0
+                ? 'No schema changes.'
+                : result.status === 'pending'
+                  ? `Queued for approval as change #${result.opIds.join(', #')}. Approve or reject it in Endpaper History.`
+                  : `Updated the fields of #${result.schema.name}.`,
+          };
           break;
         }
         default:

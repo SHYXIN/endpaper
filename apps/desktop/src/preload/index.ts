@@ -120,6 +120,10 @@ const api = {
     ipcRenderer.invoke('endpaper:setConnectionPolicy', name, policy),
   deleteConnection: (name: string): Promise<{ state: NotebookState }> =>
     ipcRenderer.invoke('endpaper:deleteConnection', name),
+  setConnectionToken: (name: string, token?: string): Promise<{ state: NotebookState; token: string }> =>
+    ipcRenderer.invoke('endpaper:setConnectionToken', name, token),
+  clearConnectionToken: (name: string): Promise<{ state: NotebookState }> =>
+    ipcRenderer.invoke('endpaper:clearConnectionToken', name),
   updateTagSchema: (tagName: string, fields: unknown): Promise<{ state: NotebookState }> =>
     ipcRenderer.invoke('endpaper:updateTagSchema', tagName, fields),
   renameTag: (tagName: string, newName: string): Promise<{ state: NotebookState; tag: TagSchema }> =>

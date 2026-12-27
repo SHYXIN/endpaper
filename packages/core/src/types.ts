@@ -66,6 +66,16 @@ export interface PageSnapshot {
   blocks: Array<PageSnapshotBlock & { id: string }>;
 }
 
+/** One content block under a page, in document-tree order. Never a page row. */
+export interface PageContentBlock {
+  id: string;
+  parentId: string | null;
+  position: number;
+  kind: string;
+  text: string;
+  tag: string | null;
+}
+
 export interface TrashEntry {
   pageId: string;
   title: string;
@@ -166,6 +176,14 @@ export interface ConnectionRecord {
   name: string;
   policy: ConnectionPolicy;
   createdAt: string;
+  /** True when this device holds a token hash for the connection. Never travels in sync snapshots. */
+  hasToken?: boolean;
+}
+
+/** Plaintext token is returned once by setConnectionToken. Only its hash is stored. */
+export interface ConnectionTokenResult {
+  token: string;
+  connection: ConnectionRecord;
 }
 
 export type ActorKind = 'human' | 'agent';
@@ -279,6 +297,16 @@ export interface WriteResult {
   status: 'applied' | 'pending';
   opIds: number[];
   entity: EntityRecord | null;
+}
+
+/** Result of an agent-attributed tag schema write. Pending writes leave the current schema in place. */
+export interface AgentTagSchemaWriteResult {
+  status: 'applied' | 'pending';
+  opIds: number[];
+  /** The schema currently stored after this call. */
+  schema: TagSchema;
+  /** The proposed schema while an approval write is pending. */
+  pendingSchema?: TagSchema;
 }
 
 export interface ExportResult {

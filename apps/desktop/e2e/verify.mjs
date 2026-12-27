@@ -97,6 +97,40 @@ async function mcpCall(name, args = {}) {
   return JSON.parse(text);
 }
 
+async function openMcpClient(connection, options = {}) {
+  const cliPath = path.resolve(appRoot, '../../packages/mcp/dist/cli.js');
+  const args = [cliPath, '--notebook', notebookPath, '--connection', connection];
+  if (options.token !== undefined) args.push('--token', options.token);
+  const childEnv = { ...env };
+  delete childEnv.ENDPAPER_CONNECTION_TOKEN;
+  if (options.envToken !== undefined) childEnv.ENDPAPER_CONNECTION_TOKEN = options.envToken;
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args,
+    stderr: 'ignore',
+    env: childEnv,
+  });
+  const client = new Client({ name: 'endpaper-e2e-token-client', version: '1.0.0' });
+  await client.connect(transport);
+  return { client, transport };
+}
+
+async function callMcpRaw(client, name, args = {}) {
+  const response = await client.callTool({ name, arguments: args });
+  const text = response.content?.[0]?.text ?? '';
+  if (response.isError) return { isError: true, text, data: null };
+  return { isError: false, text, data: JSON.parse(text) };
+}
+
+async function closeMcpClient(pair) {
+  try {
+    await pair.client.close();
+  } catch {}
+  try {
+    await pair.transport.close();
+  } catch {}
+}
+
 async function typeSlow(text) {
   await page.keyboard.type(text, { delay: 25 });
 }
@@ -1189,6 +1223,10 @@ try {
     const menuLayout1440 = await checkLayout(1440, '01f-mention-menu-1440.png');
     expect(Boolean(menuLayout1024.menu && menuLayout1440.menu), 'mention menu was missing during layout checks');
     await checkLayout(1024, '01f-mention-menu-1024.png');
+    // Resizes can move a suggestion under the pointer. Hover the first page row
+    // so its hover-active row is the starting point for the keyboard sequence.
+    await firstPageOption.hover();
+    await waitFor(async () => (await firstPageOption.getAttribute('aria-selected')) === 'true', 'hovering the first page suggestion did not make it active');
 
     await page.keyboard.press('ArrowDown');
     await waitFor(async () => (await readingOption.getAttribute('aria-selected')) === 'true', 'ArrowDown did not select the Reading list page suggestion');
@@ -5307,7 +5345,7 @@ try {
     mcpClient = new Client({ name: 'endpaper-e2e', version: '1.0.0' });
     await mcpClient.connect(mcpTransport);
     const tools = await mcpClient.listTools();
-    expect(tools.tools.length === 6, `expected 6 MCP tools, got ${tools.tools.length}`);
+    expect(tools.tools.length === 10, `expected 10 MCP tools, got ${tools.tools.length}`);
     const search = await mcpCall('search_entities', { tag: 'book' });
     expect(search.count === 5, `MCP search_entities should see 5 books, got ${search.count}`);
     const got = await mcpCall('get_entity', { id: 'book-hobbit' });
@@ -7646,6 +7684,520 @@ try {
       async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
       'the reload after the depth check did not show page-today',
     );
+  });
+
+  await step('MCP breadth and connection tokens: scoped page and schema tools and per-connection tokens (P3-03)', async () => {
+    const suffix = Date.now().toString(36);
+    const connectionA = `token-approval-${suffix}`;
+    const connectionB = `token-direct-${suffix}`;
+    const wrongToken = `wrong-${'x'.repeat(36)}-${suffix}`;
+    const originalViewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+    const baselineTags = JSON.stringify(nb.listTags());
+    const baselineConnections = JSON.stringify(nb.listConnections());
+    const baselineSchema = nb.getTag('book');
+    const baselineFields = { ...nb.getEntity('book-hobbit').fields };
+    const clients = [];
+    const trackedOps = [];
+    let tokenA = null;
+    let tokenB = null;
+    let connectionDrawerOpen = false;
+    let historyDrawerOpen = false;
+
+    const openConnections = async () => {
+      if (!connectionDrawerOpen) {
+        await page.locator('[data-testid="connections-button"]').click();
+        await page.waitForSelector('[data-testid="connections-drawer"]');
+        connectionDrawerOpen = true;
+      }
+    };
+    const closeConnections = async () => {
+      if (connectionDrawerOpen) {
+        await page.locator('[data-testid="connections-close"]').click();
+        await page.waitForSelector('[data-testid="connections-drawer"]', { state: 'hidden' });
+        connectionDrawerOpen = false;
+      }
+    };
+    const openHistory = async () => {
+      await page.locator('[data-testid="history-button"]').click();
+      await page.waitForSelector('[data-testid="history-drawer"]');
+      historyDrawerOpen = true;
+    };
+    const closeHistory = async () => {
+      if (historyDrawerOpen) {
+        await page.locator('[data-testid="history-close"]').click();
+        await page.waitForSelector('[data-testid="history-drawer"]', { state: 'hidden' });
+        historyDrawerOpen = false;
+      }
+    };
+    const launch = async (connection, options = {}) => {
+      const pair = await openMcpClient(connection, options);
+      clients.push(pair);
+      return pair;
+    };
+    const assertUnauthorized = async (raw, label) => {
+      expect(raw.isError === true, `${label} should return an MCP tool error`);
+      expect(/^Unauthorized:/.test(raw.text), `${label} should be unauthorized: ${raw.text}`);
+      expect(raw.data === null, `${label} must not return data`);
+    };
+    const schemaKeyList = (schema) => schema.fields.map((field) => field.key).join(',');
+
+    try {
+      expect(
+        nb.listConnections().every((connection) => connection.hasToken === false),
+        'connections should have no tokens before the P3-03 check',
+      );
+      expect(nb.getConnection('claude')?.policy === 'direct', 'the existing claude connection should still be direct');
+      const legacy = await launch('claude');
+      const legacyBefore = await callMcpRaw(legacy.client, 'list_tags');
+      expect(!legacyBefore.isError && legacyBefore.data.connection.name === 'claude', 'the legacy no-token connection should still work');
+      expect(legacyBefore.data.tags.some((tag) => tag.name === 'book'), 'legacy list_tags should still return the book tag');
+
+      // Add two temporary connections through the real drawer. A uses approval, B direct.
+      await openConnections();
+      await page.locator('[data-testid="connection-name-input"]').fill(connectionA);
+      await page.locator('[data-testid="connection-policy-input"]').selectOption('approval');
+      await page.locator('[data-testid="connection-add"]').click();
+      await page.waitForSelector(`[data-testid="connection-${connectionA}"]`);
+      await page.locator('[data-testid="connection-name-input"]').fill(connectionB);
+      await page.locator('[data-testid="connection-policy-input"]').selectOption('direct');
+      await page.locator('[data-testid="connection-add"]').click();
+      await page.waitForSelector(`[data-testid="connection-${connectionB}"]`);
+      expect(nb.getConnection(connectionA)?.policy === 'approval', 'temporary approval connection missing');
+      expect(nb.getConnection(connectionB)?.policy === 'direct', 'temporary direct connection missing');
+      for (const connection of [connectionA, connectionB]) {
+        expect(
+          (await page.locator(`[data-testid="connection-token-status-${connection}"]`).getAttribute('data-state')) === 'none',
+          `new connection ${connection} should start with no token`,
+        );
+        expect(
+          ((await page.locator(`[data-testid="connection-token-status-${connection}"]`).textContent()) ?? '').trim() ===
+            'No token set',
+          `new connection ${connection} should show no-token status`,
+        );
+      }
+
+      // Generate a one-time token for each connection and read it from the field, not the clipboard.
+      await page.locator(`[data-testid="connection-token-generate-${connectionA}"]`).click();
+      await page.waitForSelector(`[data-testid="connection-token-value-${connectionA}"]`);
+      tokenA = await waitFor(
+        async () => {
+          const value = await page.locator(`[data-testid="connection-token-value-${connectionA}"]`).inputValue();
+          return /^[A-Za-z0-9_-]{43}$/.test(value) ? value : null;
+        },
+        'the approval connection did not show its generated token',
+      );
+      await page.locator(`[data-testid="connection-token-generate-${connectionB}"]`).click();
+      await page.waitForSelector(`[data-testid="connection-token-value-${connectionB}"]`);
+      tokenB = await waitFor(
+        async () => {
+          const value = await page.locator(`[data-testid="connection-token-value-${connectionB}"]`).inputValue();
+          return /^[A-Za-z0-9_-]{43}$/.test(value) && value !== tokenA ? value : null;
+        },
+        'the direct connection did not show a distinct generated token',
+      );
+      for (const [connection, token] of [
+        [connectionA, tokenA],
+        [connectionB, tokenB],
+      ]) {
+        expect(
+          (await page.locator(`[data-testid="connection-token-status-${connection}"]`).getAttribute('data-state')) === 'active',
+          `${connection} should show an active token`,
+        );
+        expect(
+          await page.locator(`[data-testid="connection-token-value-${connection}"]`).getAttribute('readonly') !== null,
+          `${connection} token field should be read only`,
+        );
+        expect(
+          ((await page.locator(`[data-testid="connection-token-generate-${connection}"]`).textContent()) ?? '').trim() ===
+            'Rotate token',
+          `${connection} should offer Rotate token after its first token`,
+        );
+        expect(
+          await page.locator(`[data-testid="connection-token-revoke-${connection}"]`).isVisible(),
+          `${connection} should offer Revoke token`,
+        );
+        const help = (await page.locator(`[data-testid="connection-token-help-${connection}"]`).textContent()) ?? '';
+        expect(help.includes('--token') && help.includes('ENDPAPER_CONNECTION_TOKEN'), `${connection} token help is missing CLI guidance`);
+        expect(help.includes(token) === false, `${connection} token help must not embed the actual token`);
+        const command = (await page.locator(`[data-testid="mcp-command-${connection}"]`).textContent()) ?? '';
+        expect(command.includes('--notebook') && command.includes(connection), `${connection} MCP command is missing its arguments`);
+        expect(command.includes(token) === false, `${connection} MCP command must not embed the actual token`);
+      }
+      const drawerText = (await page.locator('[data-testid="connections-drawer"]').textContent()) ?? '';
+      expect(!drawerText.includes(tokenA) && !drawerText.includes(tokenB), 'drawer text must not expose token values');
+
+      // The copy control either copies or falls back to selecting the read-only field.
+      await page.locator(`[data-testid="connection-token-copy-${connectionA}"]`).click();
+      const copyStatus = await waitFor(async () => {
+        const locator = page.locator(`[data-testid="connection-token-copy-status-${connectionA}"]`);
+        if ((await locator.count()) === 0) return null;
+        return (await locator.textContent())?.trim() || null;
+      }, 'the token copy control did not report a result');
+      expect(
+        copyStatus === 'Token copied.' || copyStatus === 'Copy failed. The token is selected; copy it manually.',
+        `unexpected copy status: ${copyStatus}`,
+      );
+      expect(
+        (await page.locator(`[data-testid="connection-token-value-${connectionA}"]`).inputValue()) === tokenA,
+        'the read-only token field changed after copy',
+      );
+
+      // The expanded token controls fit the real drawer at both supported widths.
+      for (const width of [1024, 1440]) {
+        await page.setViewportSize({ width, height: 900 });
+        await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === width, `window did not resize to ${width}px for connections`);
+        await page.waitForTimeout(80);
+        const metrics = await page.evaluate(
+          ({ first, second }) => {
+            const box = (id) => {
+              const element = document.querySelector(`[data-testid="${id}"]`);
+              if (!element) return null;
+              const rect = element.getBoundingClientRect();
+              return { left: rect.left, right: rect.right, width: rect.width, height: rect.height };
+            };
+            const drawer = document.querySelector('[data-testid="connections-drawer"]');
+            const ids = [
+              'connection-name-input',
+              'connection-policy-input',
+              'connection-add',
+              'connections-close',
+              `mcp-command-${first}`,
+              `connection-policy-${first}`,
+              `connection-token-status-${first}`,
+              `connection-token-generate-${first}`,
+              `connection-token-revoke-${first}`,
+              `connection-token-value-${first}`,
+              `connection-token-copy-${first}`,
+              `connection-token-help-${first}`,
+              `mcp-command-${second}`,
+              `connection-token-status-${second}`,
+              `connection-token-generate-${second}`,
+              `connection-token-revoke-${second}`,
+              `connection-token-value-${second}`,
+              `connection-token-copy-${second}`,
+              `connection-token-help-${second}`,
+            ];
+            return {
+              width: window.innerWidth,
+              documentWidth: document.documentElement.scrollWidth,
+              drawer: drawer
+                ? (() => {
+                    const rect = drawer.getBoundingClientRect();
+                    return {
+                      left: rect.left,
+                      right: rect.right,
+                      width: rect.width,
+                      scrollWidth: drawer.scrollWidth,
+                      clientWidth: drawer.clientWidth,
+                    };
+                  })()
+                : null,
+              cards: [first, second].map((name) => box(`connection-${name}`)),
+              controls: ids.map((id) => ({ id, box: box(id) })),
+            };
+          },
+          { first: connectionA, second: connectionB },
+        );
+        expect(metrics.width === width, `connections viewport width ${metrics.width}, expected ${width}`);
+        expect(metrics.documentWidth <= width + 1, `connections drawer scrolls the page sideways at ${width}px: ${JSON.stringify(metrics)}`);
+        expect(
+          metrics.drawer && metrics.drawer.left >= -1 && metrics.drawer.right <= width + 1,
+          `connections drawer leaves the viewport at ${width}px: ${JSON.stringify(metrics.drawer)}`,
+        );
+        expect(
+          metrics.drawer && metrics.drawer.scrollWidth <= metrics.drawer.clientWidth + 1,
+          `connections drawer scrolls sideways at ${width}px: ${JSON.stringify(metrics.drawer)}`,
+        );
+        for (const card of metrics.cards) {
+          expect(card && card.width > 200 && card.left >= -1 && card.right <= width + 1, `connection card leaves the drawer at ${width}px`);
+        }
+        for (const control of metrics.controls) {
+          expect(
+            control.box && control.box.width > 0 && control.box.left >= -1 && control.box.right <= width + 1,
+            `connection control ${control.id} leaves the viewport at ${width}px: ${JSON.stringify(control.box)}`,
+          );
+        }
+        await shot(`35-connections-tokens-${width}.png`);
+      }
+      await page.setViewportSize(originalViewport);
+      await waitFor(
+        async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width,
+        'window did not return to its original width after connection layout checks',
+      );
+
+      // Closing the drawer discards the plaintext fields. Reopening shows active status only.
+      await closeConnections();
+      const stateText = await page.evaluate(async () => JSON.stringify(await window.endpaper.getState()));
+      const storageText = await page.evaluate(() => JSON.stringify({ ...localStorage }));
+      for (const token of [tokenA, tokenB]) {
+        expect(!stateText.includes(token), 'renderer state must not expose a plaintext connection token');
+        expect(!stateText.includes(sha256(token)), 'renderer state must not expose a token hash');
+        expect(!storageText.includes(token), 'localStorage must not contain a plaintext connection token');
+      }
+      await openConnections();
+      for (const connection of [connectionA, connectionB]) {
+        expect(
+          (await page.locator(`[data-testid="connection-token-value-${connection}"]`).count()) === 0,
+          `${connection} plaintext token should be gone after closing the drawer`,
+        );
+        expect(
+          (await page.locator(`[data-testid="connection-token-status-${connection}"]`).getAttribute('data-state')) === 'active',
+          `${connection} token should still be active after reopening the drawer`,
+        );
+      }
+      await closeConnections();
+
+      // SQLite stores only SHA-256 hashes, never the plaintext token.
+      for (const [connection, token] of [
+        [connectionA, tokenA],
+        [connectionB, tokenB],
+      ]) {
+        const row = raw.prepare('SELECT token_hash FROM connections WHERE name = ?').get(connection);
+        expect(row?.token_hash === sha256(token), `${connection} token_hash is not the SHA-256 of its token`);
+        expect(row.token_hash !== token, `${connection} stored the plaintext token`);
+      }
+      const rawBytes = ['', '-wal', '-shm']
+        .filter((suffixPart) => existsSync(`${notebookPath}${suffixPart}`))
+        .map((suffixPart) => readFileSync(`${notebookPath}${suffixPart}`).toString('latin1'))
+        .join('\n');
+      expect(!rawBytes.includes(tokenA) && !rawBytes.includes(tokenB), 'SQLite bytes must not contain a plaintext connection token');
+
+      const clientA = await launch(connectionA, { token: tokenA });
+      const clientB = await launch(connectionB, { token: tokenB });
+      const readA = await callMcpRaw(clientA.client, 'get_tag_schema', { tag: '#BOOK' });
+      expect(!readA.isError && readA.data.connection.name === connectionA, 'authorized get_tag_schema failed');
+      expect(JSON.stringify(readA.data.schema.fields) === JSON.stringify(baselineSchema.fields), 'get_tag_schema should return the seeded #book fields');
+
+      const noTokenA = await launch(connectionA);
+      const wrongA = await launch(connectionA, { token: wrongToken });
+      const crossB = await launch(connectionB, { token: tokenA });
+      const crossA = await launch(connectionA, { token: tokenB });
+      assertUnauthorized(await callMcpRaw(noTokenA.client, 'list_tags'), 'missing token list_tags');
+      assertUnauthorized(await callMcpRaw(wrongA.client, 'list_tags'), 'wrong token list_tags');
+      assertUnauthorized(await callMcpRaw(crossB.client, 'list_tags'), 'connection A token used for connection B');
+      assertUnauthorized(await callMcpRaw(crossA.client, 'list_tags'), 'connection B token used for connection A');
+      const wrongText = (await callMcpRaw(wrongA.client, 'list_tags')).text;
+      expect(!wrongText.includes(tokenA) && !wrongText.includes(tokenB) && !wrongText.includes(wrongToken), 'unauthorized errors must not echo secrets');
+      const deniedRevision = nb.getRevision();
+      const deniedOps = nb.listOps(5000).length;
+      assertUnauthorized(
+        await callMcpRaw(noTokenA.client, 'update_tag_schema', {
+          tag: 'book',
+          fields: [...baselineSchema.fields, { key: 'unauthorizedTemp', label: 'Unauthorized temp', type: 'text' }],
+        }),
+        'missing token update_tag_schema',
+      );
+      assertUnauthorized(
+        await callMcpRaw(noTokenA.client, 'update_entity_fields', { id: 'book-hobbit', fields: { rating: 0 } }),
+        'missing token update_entity_fields',
+      );
+      expect(nb.getRevision() === deniedRevision && nb.listOps(5000).length === deniedOps, 'unauthorized MCP calls must not write ops');
+      expect(JSON.stringify(nb.getTag('book').fields) === JSON.stringify(baselineSchema.fields), 'unauthorized MCP calls must not change the schema');
+      expect(nb.getEntity('book-hobbit').fields.rating === baselineFields.rating, 'unauthorized MCP calls must not change entity fields');
+
+      // Scoped page reads work for an approval connection.
+      const pagesA = await callMcpRaw(clientA.client, 'list_pages');
+      expect(!pagesA.isError && pagesA.data.connection.name === connectionA, 'list_pages should work for the approval connection');
+      expect(JSON.stringify(pagesA.data.pages) === JSON.stringify(nb.listPages()), 'list_pages should return the canonical page order');
+      expect(pagesA.data.pages.some((page) => page.id === 'page-today'), 'list_pages should include page-today');
+      const pageA = await callMcpRaw(clientA.client, 'get_page', { pageId: 'page-today' });
+      expect(!pageA.isError && pageA.data.page.id === 'page-today', 'get_page should return page-today');
+      expect(JSON.stringify(pageA.data.blocks) === JSON.stringify(nb.getPageContent('page-today').blocks), 'get_page blocks differ from core page content');
+      expect(
+        pageA.data.blocks.length === nb.getPageContent('page-today').blocks.length,
+        `get_page should return every page-today content block, got ${pageA.data.blocks.length}`,
+      );
+      expect(pageA.data.blocks.every((block) => block.kind !== 'page' && block.id !== 'page-today'), 'get_page must exclude the page row');
+      expect(
+        pageA.data.blocks.find((block) => block.id === 'b-hobbit-note')?.parentId === 'book-hobbit',
+        'get_page should preserve nested parent ids',
+      );
+      expect(pageA.data.blocks.find((block) => block.text === 'The Hobbit')?.tag === 'book', 'get_page should include block tags');
+
+      // Approval schema write: queue, view in History, approve, then undo from History.
+      const approvalField = 'agentPendingTemp';
+      const approvalFields = [...baselineSchema.fields, { key: approvalField, label: 'Agent pending temp', type: 'text', default: 'queued' }];
+      const queued = await callMcpRaw(clientA.client, 'update_tag_schema', { tag: 'book', fields: approvalFields });
+      expect(!queued.isError && queued.data.status === 'pending', `approval update_tag_schema should be pending: ${queued.text}`);
+      expect(queued.data.connection.name === connectionA, 'pending schema response should include the connection');
+      expect(queued.data.opIds.length === 1, 'queued schema update should return one op id');
+      expect(
+        JSON.stringify(queued.data.schema.fields) === JSON.stringify(baselineSchema.fields),
+        'pending schema response should show the current schema',
+      );
+      expect(schemaKeyList(queued.data.pendingSchema) === schemaKeyList({ fields: approvalFields }), 'pending schema response should show the proposed fields');
+      const approvalOpId = queued.data.opIds[0];
+      trackedOps.push(approvalOpId);
+      expect(
+        nb.getEntity('book-hobbit').fields[approvalField] === undefined &&
+          JSON.stringify(nb.getTag('book').fields) === JSON.stringify(baselineSchema.fields),
+        'a pending schema change must not mutate tags or entities',
+      );
+      await openHistory();
+      await page.waitForSelector(`[data-testid="op-row-${approvalOpId}"]`);
+      const approvalRow = page.locator(`[data-testid="op-row-${approvalOpId}"]`);
+      expect((await approvalRow.getAttribute('data-status')) === 'pending', 'History should show the schema change as pending');
+      const pendingSchemaSummary = (await page.locator(`[data-testid="op-summary-${approvalOpId}"]`).textContent()) ?? '';
+      expect(
+        pendingSchemaSummary.includes(`Agent ${connectionA} updated the fields of #book`),
+        `pending schema History summary should show the agent: ${pendingSchemaSummary}`,
+      );
+      await page.locator(`[data-testid="approve-op-${approvalOpId}"]`).click();
+      await waitFor(
+        () => nb.getTag('book').fields.some((field) => field.key === approvalField),
+        'approving the schema op did not add the field',
+      );
+      await waitFor(async () => (await approvalRow.getAttribute('data-status')) === 'applied', 'the schema op did not become applied');
+      const approvedRead = await callMcpRaw(clientA.client, 'get_tag_schema', { tag: 'book' });
+      expect(
+        approvedRead.data.schema.fields.some((field) => field.key === approvalField),
+        'approved agent schema change is not readable through MCP',
+      );
+      const approvedEntity = await callMcpRaw(clientA.client, 'get_entity', { id: 'book-hobbit' });
+      expect(approvedEntity.data.entity.fields[approvalField] === 'queued', 'approved schema change did not apply the new field default');
+      await page.waitForSelector(`[data-testid="undo-op-${approvalOpId}"]`);
+      await page.locator(`[data-testid="undo-op-${approvalOpId}"]`).click();
+      await waitFor(
+        () => JSON.stringify(nb.getTag('book').fields) === JSON.stringify(baselineSchema.fields),
+        'undoing the approved schema change did not restore the old schema',
+      );
+      await waitFor(
+        () => nb.getEntity('book-hobbit').fields[approvalField] === undefined,
+        'undoing the approved schema change did not remove the temporary field value',
+      );
+      expect(
+        JSON.stringify(nb.getEntity('book-hobbit').fields) === JSON.stringify(baselineFields),
+        'undoing the approved schema change did not restore the old entity field map',
+      );
+      await closeHistory();
+
+      // Direct schema write applies immediately, is attributed, and can be undone.
+      const directField = 'agentDirectTemp';
+      const directFields = [...baselineSchema.fields, { key: directField, label: 'Agent direct temp', type: 'text', default: 'now' }];
+      const applied = await callMcpRaw(clientB.client, 'update_tag_schema', { tag: 'book', fields: directFields });
+      expect(!applied.isError && applied.data.status === 'applied', `direct update_tag_schema should apply: ${applied.text}`);
+      expect(applied.data.pendingSchema === undefined, 'a direct schema write should not return a pending schema');
+      expect(applied.data.connection.name === connectionB, 'direct schema response should include the connection');
+      expect(applied.data.opIds.length === 1, 'direct schema write should return one op id');
+      const directOpId = applied.data.opIds[0];
+      trackedOps.push(directOpId);
+      expect(nb.getTag('book').fields.some((field) => field.key === directField), 'direct schema write did not apply the field');
+      expect(nb.getEntity('book-hobbit').fields[directField] === 'now', 'direct schema write did not apply the new field default');
+      const directRead = await callMcpRaw(clientB.client, 'get_tag_schema', { tag: 'book' });
+      expect(directRead.data.schema.fields.some((field) => field.key === directField), 'direct schema write is not readable through MCP');
+      const directRecent = await callMcpRaw(clientB.client, 'get_recent_changes', { limit: 50 });
+      const directOp = directRecent.data.changes.find((op) => op.id === directOpId);
+      expect(
+        directOp && directOp.action === 'update_tag_schema' && directOp.actorKind === 'agent' && directOp.actorName === connectionB && directOp.status === 'applied',
+        'History should attribute the direct schema op to the direct connection',
+      );
+      nb.undoOp(directOpId);
+      await waitFor(
+        () => JSON.stringify(nb.getTag('book').fields) === JSON.stringify(baselineSchema.fields),
+        'undoing the direct schema op did not restore the old schema',
+      );
+      expect(JSON.stringify(nb.getEntity('book-hobbit').fields) === JSON.stringify(baselineFields), 'direct schema undo did not restore the old fields');
+      const afterUndoRead = await callMcpRaw(clientA.client, 'get_tag_schema', { tag: 'book' });
+      expect(
+        JSON.stringify(afterUndoRead.data.schema.fields) === JSON.stringify(baselineSchema.fields),
+        'MCP get_tag_schema did not pick up the undone schema without reconnecting',
+      );
+
+      // Rotate B's token from the drawer. The old token fails at once; the new token works through the env fallback.
+      await openConnections();
+      await page.locator(`[data-testid="connection-token-generate-${connectionB}"]`).click();
+      await page.waitForSelector(`[data-testid="connection-token-value-${connectionB}"]`);
+      const rotatedTokenB = await waitFor(
+        async () => {
+          const value = await page.locator(`[data-testid="connection-token-value-${connectionB}"]`).inputValue();
+          return /^[A-Za-z0-9_-]{43}$/.test(value) && value !== tokenB ? value : null;
+        },
+        'rotating the direct connection token did not show a new token',
+      );
+      expect(nb.verifyConnectionToken(connectionB, tokenB) === false, 'the old token should stop verifying after rotation');
+      expect(nb.verifyConnectionToken(connectionB, rotatedTokenB) === true, 'the new token should verify after rotation');
+      assertUnauthorized(await callMcpRaw(clientB.client, 'list_tags'), 'rotated-out token');
+      const rotatedB = await launch(connectionB, { envToken: rotatedTokenB });
+      const rotatedTags = await callMcpRaw(rotatedB.client, 'list_tags');
+      expect(!rotatedTags.isError && rotatedTags.data.connection.name === connectionB, 'the ENVIRONMENT token fallback should authorize the rotated token');
+      tokenB = rotatedTokenB;
+
+      // Revoke both tokens from the drawer, verify immediate rejection, then delete the temporary connections.
+      await page.locator(`[data-testid="connection-token-revoke-${connectionA}"]`).click();
+      await waitFor(
+        async () => (await page.locator(`[data-testid="connection-token-status-${connectionA}"]`).getAttribute('data-state')) === 'none',
+        'revoking token A did not update the drawer status',
+      );
+      expect(nb.getConnection(connectionA).hasToken === false, 'revoking token A did not clear the local hash');
+      assertUnauthorized(await callMcpRaw(clientA.client, 'list_tags'), 'revoked token A');
+      expect((await page.locator(`[data-testid="connection-token-value-${connectionA}"]`).count()) === 0, 'revoked token A should not remain displayed');
+      await page.locator(`[data-testid="connection-token-revoke-${connectionB}"]`).click();
+      await waitFor(
+        async () => (await page.locator(`[data-testid="connection-token-status-${connectionB}"]`).getAttribute('data-state')) === 'none',
+        'revoking token B did not update the drawer status',
+      );
+      expect(nb.getConnection(connectionB).hasToken === false, 'revoking token B did not clear the local hash');
+      expect((await page.locator(`[data-testid="connection-token-value-${connectionB}"]`).count()) === 0, 'revoked token B should not remain displayed');
+      assertUnauthorized(await callMcpRaw(rotatedB.client, 'list_tags'), 'revoked rotated token B');
+      for (const connection of [connectionA, connectionB]) {
+        expect(
+          (await page.locator(`[data-testid="connection-token-revoke-${connection}"]`).count()) === 0,
+          `${connection} should hide Revoke token after revocation`,
+        );
+        await page.locator(`[data-testid="connection-delete-${connection}"]`).click();
+        await page.waitForSelector(`[data-testid="connection-${connection}"]`, { state: 'hidden' });
+        expect(nb.getConnection(connection) === null, `${connection} was not deleted through the UI`);
+      }
+      await closeConnections();
+
+      expect(JSON.stringify(nb.listConnections()) === baselineConnections, 'cleanup did not restore the original connection list and token state');
+      expect(JSON.stringify(nb.listTags()) === baselineTags, 'cleanup did not restore the seeded tag schemas');
+      expect(JSON.stringify(nb.getEntity('book-hobbit').fields) === JSON.stringify(baselineFields), 'cleanup did not restore the seeded entity fields');
+      const legacyAfter = await callMcpRaw(legacy.client, 'list_tags');
+      expect(!legacyAfter.isError && legacyAfter.data.tags.some((tag) => tag.name === 'book'), 'the no-token legacy connection should still work after cleanup');
+
+      return {
+        connections: { approval: connectionA, direct: connectionB },
+        tokenLength: tokenA.length,
+        tokenStorage: 'sqlite sha256 only, not in state, localStorage, sync snapshots or drawer after close',
+        pages: { count: pagesA.data.pages.length, pageTodayBlocks: pageA.data.blocks.length },
+        approvalSchema: { opId: approvalOpId, queued: 'pending', approved: 'applied', undone: 'restored' },
+        directSchema: { opId: directOpId, status: 'applied', undone: true, field: directField },
+        rotation: { oldTokenRejected: true, envFallbackAuthorized: true },
+        revokedAndDeleted: true,
+        layoutWidths: [1024, 1440],
+        cleanup: 'temporary connections, tokens and schema fields removed; seeded tags, fields and original connections restored',
+      };
+    } finally {
+      for (const pair of clients) await closeMcpClient(pair);
+      try {
+        await page.setViewportSize(originalViewport);
+      } catch {}
+      try {
+        await closeHistory();
+      } catch {}
+      try {
+        await closeConnections();
+      } catch {}
+      try {
+        for (const opId of [...trackedOps].reverse()) {
+          const op = nb.getOp(opId);
+          if (!op) continue;
+          if (op.status === 'pending') nb.rejectOp(opId);
+          else if (op.status === 'applied' && op.actorKind === 'agent') nb.undoOp(opId);
+        }
+      } catch {}
+      try {
+        if (JSON.stringify(nb.getTag('book')?.fields) !== JSON.stringify(baselineSchema.fields)) {
+          nb.updateTagSchema('book', baselineSchema.fields);
+        }
+      } catch {}
+      for (const connection of [connectionA, connectionB]) {
+        try {
+          if (nb.getConnection(connection)) nb.deleteConnection(connection);
+        } catch {}
+      }
+    }
   });
 
   const failed = results.filter((r) => !r.ok);

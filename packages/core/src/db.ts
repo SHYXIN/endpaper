@@ -6,7 +6,7 @@ export const README_ROWS: Array<[string, string]> = [
   ['blocks', 'Every editable block and page. kind = page rows are pages with parent_id NULL; page_parent_id nests pages among other pages. All other rows form a tree through parent_id, and position orders siblings.'],
   ['entities', 'One row per tagged block. id equals the owning block id. fields_json stores the typed field values.'],
   ['op_log', 'Append-only change log for humans and agents. status = applied | pending | rejected | reverted. Undo writes a new op that points back through revert_of; redo writes a new op that points to its undo row through redo_of. restore_version ops store the content before and after a restore.'],
-  ['connections', 'Agent connections allowed to use the MCP server. policy = approval (writes wait for review) or direct (writes apply immediately).'],
+  ['connections', 'Agent connections allowed to use the MCP server. policy = approval (writes wait for review) or direct (writes apply immediately). token_hash is a local-only SHA-256 hash of the connection token and is never synced or exported.'],
   ['sync_state', 'Local-only sync settings (server URL, notebook id, token, derived key, base remote revision, last snapshot hash), the local-only page trash under trash.pages, and local-only named versions and restore points under versions. Never included in sync snapshots.'],
   ['comments', 'Page-level comments. id is a random UUID; page_id names the owning page; body is plain text; created_at is ISO time. Comments sync inside the encrypted snapshot.'],
 ];
@@ -77,7 +77,8 @@ export function migrate(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS connections (
       name TEXT PRIMARY KEY,
       policy TEXT NOT NULL DEFAULT 'approval',
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      token_hash TEXT
     );
 
     CREATE TABLE IF NOT EXISTS sync_state (
@@ -105,6 +106,14 @@ export function migrate(db: DatabaseSync): void {
   if (!opColumns.some((column) => column.name === 'redo_of')) {
     db.exec('ALTER TABLE op_log ADD COLUMN redo_of INTEGER');
   }
+
+  const connectionColumns = db.prepare('PRAGMA table_info(connections)').all() as unknown as Array<{ name: string }>;
+  if (!connectionColumns.some((column) => column.name === 'token_hash')) {
+    db.exec('ALTER TABLE connections ADD COLUMN token_hash TEXT');
+  }
+  db.exec(
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_connections_token_hash ON connections(token_hash) WHERE token_hash IS NOT NULL',
+  );
 
   const insertReadme = db.prepare(
     'INSERT INTO readme (table_name, description) VALUES (?, ?) ON CONFLICT(table_name) DO UPDATE SET description = excluded.description',

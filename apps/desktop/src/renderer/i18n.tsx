@@ -164,10 +164,27 @@ const zh: Record<string, string> = {
   'Approval required': '需要批准',
   Remove: '移除',
   'MCP client config': 'MCP 客户端配置',
-  'Register the command above as a stdio MCP server in your agent client. Tools: list_tags, search_entities, get_entity, create_entity, update_entity_fields, get_recent_changes.':
-    '在代理客户端中，将上面的命令注册为 stdio MCP 服务器。工具：list_tags、search_entities、get_entity、create_entity、update_entity_fields、get_recent_changes。',
+  'Register the command above as a stdio MCP server in your agent client. Tools: list_tags, search_entities, get_entity, create_entity, update_entity_fields, get_recent_changes, list_pages, get_page, get_tag_schema, update_tag_schema.':
+    '在代理客户端中，将上面的命令注册为 stdio MCP 服务器。工具：list_tags、search_entities、get_entity、create_entity、update_entity_fields、get_recent_changes、list_pages、get_page、get_tag_schema、update_tag_schema。',
   'MCP CLI not built yet. Run: pnpm --filter @endpaper/mcp build':
     'MCP CLI 尚未构建。请运行：pnpm --filter @endpaper/mcp build',
+  'Token active': '令牌已启用',
+  'No token set': '未设置令牌',
+  'Generate token': '生成令牌',
+  'Rotate token': '轮换令牌',
+  'Generating…': '正在生成…',
+  'Revoke token': '撤销令牌',
+  'Revoking…': '正在撤销…',
+  'One-time connection token': '一次性连接令牌',
+  'Copy token': '复制令牌',
+  'Token copied.': '令牌已复制。',
+  'Copy failed. The token is selected; copy it manually.': '复制失败。已选中令牌，请手动复制。',
+  'This token is shown only in this Connections session. Close or reload to hide it. Store it somewhere safe; it cannot be recovered.':
+    '此令牌仅在本次连接面板会话中显示，关闭或重新加载后将隐藏。请妥善保存；遗失后无法找回。',
+  'Use --token "<your token>" or ENDPAPER_CONNECTION_TOKEN in the MCP command. Tokens are local to this device, stored only as a SHA-256 hash, and never synced or exported.':
+    '在 MCP 命令中使用 --token "<your token>" 或设置 ENDPAPER_CONNECTION_TOKEN。令牌仅保存在本机，以 SHA-256 哈希存储，不会同步或导出。',
+  'Generate a token to require it on every MCP tool call. Tokens are local to this device, stored only as a SHA-256 hash, and never synced or exported. Connections without a token accept unauthenticated local MCP calls.':
+    '生成令牌后，每次 MCP 工具调用都需要提供它。令牌仅保存在本机，以 SHA-256 哈希存储，不会同步或导出。未设置令牌的连接接受未经身份验证的本地 MCP 调用。',
 
   // Field dialog
   '#{tag} · block fields': '#{tag} · 块字段',

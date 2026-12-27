@@ -810,6 +810,23 @@ export function App() {
     [applyState],
   );
 
+  const handleGenerateConnectionToken = useCallback(
+    async (name: string): Promise<string> => {
+      const res = await window.endpaper.setConnectionToken(name);
+      applyState(res.state);
+      return res.token;
+    },
+    [applyState],
+  );
+
+  const handleRevokeConnectionToken = useCallback(
+    async (name: string) => {
+      const res = await window.endpaper.clearConnectionToken(name);
+      applyState(res.state);
+    },
+    [applyState],
+  );
+
   const handleExport = useCallback(async () => {
     try {
       const res = await window.endpaper.exportNotebook();
@@ -1631,6 +1648,8 @@ export function App() {
           onCreate={handleCreateConnection}
           onSetPolicy={handleSetConnectionPolicy}
           onDelete={handleDeleteConnection}
+          onGenerateToken={handleGenerateConnectionToken}
+          onRevokeToken={handleRevokeConnectionToken}
         />
       ) : null}
 

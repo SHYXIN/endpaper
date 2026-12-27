@@ -263,6 +263,17 @@ function registerIpc(): void {
     nb().deleteConnection(name);
     return { state: nb().getState() };
   });
+  ipcMain.handle('endpaper:setConnectionToken', (_event, name: string, token?: string) => {
+    if (typeof name !== 'string') throw new Error('Invalid connection name.');
+    if (token !== undefined && typeof token !== 'string') throw new Error('Invalid connection token.');
+    const result = nb().setConnectionToken(name, token);
+    return { state: nb().getState(), token: result.token };
+  });
+  ipcMain.handle('endpaper:clearConnectionToken', (_event, name: string) => {
+    if (typeof name !== 'string') throw new Error('Invalid connection name.');
+    nb().clearConnectionToken(name);
+    return { state: nb().getState() };
+  });
   ipcMain.handle('endpaper:updateTagSchema', (_event, tagName: string, fields: unknown) => {
     nb().updateTagSchema(tagName, fields);
     return { state: nb().getState() };

@@ -54,7 +54,7 @@ try {
   await client.connect(transport);
   const tools = await client.listTools();
   console.log(JSON.stringify({ mcpConnected: true, tools: tools.tools.map((tool) => tool.name) }));
-  assert.equal(tools.tools.length, 6);
+  assert.equal(tools.tools.length, 10);
   const tags = await client.callTool({ name: 'list_tags', arguments: {} });
   const tagsText = tags.content.find((item) => item.type === 'text')?.text ?? '';
   assert.ok(tagsText.includes('book'));

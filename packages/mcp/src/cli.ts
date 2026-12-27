@@ -6,27 +6,34 @@ import { createEndpaperServer } from './server.js';
 interface CliOptions {
   notebook: string;
   connection: string;
+  token?: string;
 }
 
 function usage(): string {
   return [
-    'Usage: endpaper-mcp --notebook <path-to-sqlite> --connection <connection-name>',
+    'Usage: endpaper-mcp --notebook <path-to-sqlite> --connection <connection-name> [--token <token>]',
     '',
-    'Environment fallbacks: ENDPAPER_NOTEBOOK, ENDPAPER_CONNECTION',
+    'Options:',
+    '  --token, --connection-token <token>  Token generated for this connection. Required when the connection has one.',
+    '',
+    'Environment fallbacks: ENDPAPER_NOTEBOOK, ENDPAPER_CONNECTION, ENDPAPER_CONNECTION_TOKEN',
+    'Tokens are local to this device, stored only as a hash in the notebook file, and never printed.',
   ].join('\n');
 }
 
 function parseArgs(argv: string[]): CliOptions | null {
   let notebook = process.env.ENDPAPER_NOTEBOOK ?? '';
   let connection = process.env.ENDPAPER_CONNECTION ?? '';
+  let token = process.env.ENDPAPER_CONNECTION_TOKEN || undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') return null;
-    if (arg === '--notebook' || arg === '--connection') {
+    if (arg === '--notebook' || arg === '--connection' || arg === '--token' || arg === '--connection-token') {
       const value = argv[i + 1];
       if (!value || value.startsWith('--')) throw new Error(`${arg} needs a value`);
       if (arg === '--notebook') notebook = value;
-      else connection = value;
+      else if (arg === '--connection') connection = value;
+      else token = value;
       i++;
       continue;
     }
@@ -38,11 +45,17 @@ function parseArgs(argv: string[]): CliOptions | null {
       connection = arg.slice('--connection='.length);
       continue;
     }
+    if (arg.startsWith('--token=') || arg.startsWith('--connection-token=')) {
+      const value = arg.slice(arg.indexOf('=') + 1);
+      if (!value) throw new Error(`${arg.slice(0, arg.indexOf('='))} needs a value`);
+      token = value;
+      continue;
+    }
     throw new Error(`Unknown argument: ${arg}`);
   }
   if (!notebook) throw new Error('Missing --notebook <path-to-sqlite>');
   if (!connection) throw new Error('Missing --connection <connection-name>');
-  return { notebook, connection };
+  return { notebook, connection, token };
 }
 
 async function main(): Promise<void> {
@@ -68,7 +81,7 @@ async function main(): Promise<void> {
     return;
   }
   try {
-    const server = createEndpaperServer(notebook, options.connection);
+    const server = createEndpaperServer(notebook, options.connection, options.token);
     const transport = new StdioServerTransport();
     await server.connect(transport);
     const shutdown = () => {
