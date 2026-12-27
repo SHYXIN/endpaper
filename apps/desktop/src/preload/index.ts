@@ -11,9 +11,11 @@ import type {
   OpRecord,
   PageInfo,
   PageLinks,
+  PruneRevisionsResult,
   SearchHit,
   SyncConfigInput,
   SyncConfigView,
+  SyncNowOptions,
   SyncResult,
   SyncWatchStatus,
   SyncWatchTarget,
@@ -130,8 +132,10 @@ const api = {
   configureSync: (input: SyncConfigInput): Promise<{ config: SyncConfigView; state: NotebookState }> =>
     ipcRenderer.invoke('endpaper:configureSync', input),
   disableSync: (): Promise<{ config: SyncConfigView; state: NotebookState }> => ipcRenderer.invoke('endpaper:disableSync'),
-  syncNow: (options?: { force?: 'push' | 'pull' }): Promise<{ result: SyncResult; config: SyncConfigView; state: NotebookState }> =>
+  syncNow: (options?: SyncNowOptions): Promise<{ result: SyncResult; config: SyncConfigView; state: NotebookState }> =>
     ipcRenderer.invoke('endpaper:syncNow', options),
+  pruneSyncRevisions: (keep: number): Promise<{ ok: boolean; result: PruneRevisionsResult }> =>
+    ipcRenderer.invoke('endpaper:pruneSyncRevisions', keep),
   setSyncAutoSync: (enabled: boolean): Promise<{ config: SyncConfigView }> =>
     ipcRenderer.invoke('endpaper:setSyncAutoSync', enabled),
   startSyncWatch: (target?: SyncWatchTarget): Promise<{ started: boolean }> =>

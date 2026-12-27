@@ -250,6 +250,44 @@ const zh: Record<string, string> = {
   'Disable sync on this device': '在此设备上停用同步',
   '{value} ms': '{value} 毫秒',
   '{value} s': '{value} 秒',
+  'Same field': '同一字段',
+  'Delete vs edit': '删除与编辑冲突',
+  'Older change log': '较早的变更日志',
+  'Other conflict': '其他冲突',
+  'Deleted on this side': '此方已删除',
+  '(empty)': '（空）',
+  'Choose a side for every conflict before applying.': '应用前请先为每个冲突选择一方。',
+  'Kept the newest {kept} server revisions. Pruned {pruned}. Latest revision: {latest}; oldest kept: {oldest}.':
+    '已保留最新的 {kept} 个服务器修订，清理了 {pruned} 个。最新修订：{latest}；最早保留：{oldest}。',
+  'Enter a whole number from 1 to 1000.': '请输入 1 到 1000 的整数。',
+  'Use the same server URL, notebook id, and passphrase on another device to join. The first sync on a new device reports a conflict until you choose a whole-notebook side or start from remote.':
+    '在另一台设备上使用相同的服务器 URL、笔记本 ID 和口令短语即可加入。新设备首次同步时会报告冲突，直到你选择整本笔记本的一方或从远程开始。',
+  'Whole-notebook quick fixes': '整本笔记本快捷处理',
+  'Use all remote (replace local)': '全部使用远程（替换本地）',
+  'Use all local (overwrite remote)': '全部使用本地（覆盖远程）',
+  'These two actions replace the whole notebook and discard the other side. Apply chosen sides merges only the conflicts you selected.':
+    '这两个操作会替换整本笔记本并丢弃另一方。应用所选只会合并你选择的冲突。',
+  'Pending conflict': '待解决冲突',
+  'Choose what to keep for each conflict, then apply. Unrelated changes from both sides are kept.':
+    '为每个冲突选择要保留的一方，然后应用。双方不相关的更改都会保留。',
+  'This conflict can only be settled with Use all local or Use all remote.':
+    '此冲突只能通过“全部使用本地”或“全部使用远程”解决。',
+  Local: '本地',
+  Remote: '远程',
+  'For an older change log conflict, the chosen side keeps its history. Newer ops from the other side may be lost.':
+    '对于较早的变更日志冲突，所选的一方会保留其历史。另一方较新的操作可能会丢失。',
+  'Applying…': '正在应用…',
+  'Apply chosen sides': '应用所选',
+  'Sync now pushes when only local files changed, pulls when only the server changed, and merges edits to different fields and pages. When it stops on a conflict, choose a side for each conflict and apply. Local edits made before a forced pull are replaced by the remote snapshot.':
+    '“立即同步”在只有本地更改时推送，在只有服务器更改时拉取，并合并对不同字段和页面的编辑。遇到冲突时，请为每个冲突选择一方并应用。强制拉取前所做的本地编辑会被远程快照替换。',
+  'Server snapshot history': '服务器快照历史',
+  'Pruning deletes older encrypted snapshots from the server. It cannot be undone. The latest revision is always kept.':
+    '清理会从服务器删除较旧的加密快照，且无法撤销。始终保留最新修订。',
+  'Keep newest revisions': '保留最新的修订数',
+  'The newest revision and this many revisions in total stay on the server.':
+    '最新修订以及总共这么多最新修订会保留在服务器上。',
+  'Pruning…': '正在清理…',
+  'Prune old snapshots': '清理旧快照',
 
   // Tag settings
   'Field {number} needs a label': '字段 {number} 需要一个标签',

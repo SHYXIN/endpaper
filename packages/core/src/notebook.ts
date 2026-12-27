@@ -18,7 +18,15 @@ import {
 import { parseInlineQuery } from './inline-query.js';
 import { deriveComputedFields, isComputedField } from './computed.js';
 import { parseMentions, renderMentions, type Backlink, type MentionRef, type OutgoingLink, type PageLinks } from './mentions.js';
-import { configureSync, disableSync, getSyncConfigView, setSyncAutoSync, syncNow } from './sync.js';
+import {
+  configureSync,
+  disableSync,
+  getSyncConfigView,
+  pruneRemoteRevisions,
+  setSyncAutoSync,
+  syncNow,
+  type SyncNowOptions,
+} from './sync.js';
 import {
   BLOCK_KINDS,
   DEFAULT_TAGS,
@@ -60,6 +68,7 @@ import type {
   PageInfo,
   PageSnapshot,
   PageSnapshotBlock,
+  PruneRevisionsResult,
   RestoreVersionResult,
   RestoreVersionValue,
   SearchHit,
@@ -3392,8 +3401,12 @@ export class Notebook {
     return setSyncAutoSync(this, Boolean(enabled));
   }
 
-  syncNow(options: { force?: 'push' | 'pull' } = {}): Promise<SyncResult> {
+  syncNow(options: SyncNowOptions = {}): Promise<SyncResult> {
     return syncNow(this, options);
+  }
+
+  pruneRemoteRevisions(keep: number): Promise<PruneRevisionsResult> {
+    return pruneRemoteRevisions(this, keep);
   }
 
   getState(): NotebookState {

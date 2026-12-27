@@ -39,6 +39,7 @@ interface SnapshotRow {
 
 const NOTEBOOK_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const MAX_BODY = 8 * 1024 * 1024;
+const PRUNE_MAX_KEEP = 1000;
 
 function openStore(dataFile: string, accounts: boolean): DatabaseSync {
   if (dataFile !== ':memory:') mkdirSync(path.dirname(path.resolve(dataFile)), { recursive: true });
@@ -341,8 +342,44 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
   const insertStmt = db.prepare(
     'INSERT INTO snapshots (notebook_id, revision, device_id, updated_at, envelope_json) VALUES (?, ?, ?, ?, ?)',
   );
+  const revisionsStmt = db.prepare('SELECT revision FROM snapshots WHERE notebook_id = ? ORDER BY revision DESC');
+  const deleteRevisionStmt = db.prepare('DELETE FROM snapshots WHERE notebook_id = ? AND revision = ?');
   const latestRow = (id: string): SnapshotRow | undefined =>
     latestStmt.get(id) as unknown as SnapshotRow | undefined;
+  // Deletes older revisions in one SQL transaction. The newest revision and the
+  // newest `keep` revisions in total always survive.
+  const pruneSnapshots = (id: string, keep: number) => {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const revisions = (revisionsStmt.all(id) as unknown as Array<{ revision: number }>).map((row) => row.revision);
+      if (revisions.length === 0) {
+        db.exec('COMMIT');
+        return null;
+      }
+      const keepCount = Math.min(keep, revisions.length);
+      const keptRevisions = revisions.slice(0, keepCount);
+      const prunedRevisions = revisions.slice(keepCount).sort((a, b) => a - b);
+      let pruned = 0;
+      for (const revision of prunedRevisions) {
+        pruned += Number(deleteRevisionStmt.run(id, revision).changes);
+      }
+      db.exec('COMMIT');
+      return {
+        kept: keptRevisions.length,
+        pruned,
+        latestRevision: revisions[0],
+        oldestKeptRevision: keptRevisions[keptRevisions.length - 1],
+        prunedRevisions,
+      };
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // The original error is more useful than a rollback failure.
+      }
+      throw error;
+    }
+  };
   const eventClients = new Map<string, Set<ServerResponse>>();
   const heartbeatTimers = new Map<ServerResponse, ReturnType<typeof setInterval>>();
 
@@ -468,12 +505,13 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
       return;
     }
 
-    const match = pathname.match(/^\/v1\/notebooks\/([^/]+)(?:\/(latest|events)|\/revisions\/(\d+))?$/);
+    const match = pathname.match(/^\/v1\/notebooks\/([^/]+)(?:\/(latest|events|prune)|\/revisions\/(\d+))?$/);
     if (!match) {
       sendJson(res, 404, { error: 'not_found' });
       return;
     }
     const notebookId = notebookIdFromSegment(match[1]);
+    const wantsPrune = match[2] === 'prune';
 
     if (accountsEnabled) {
       const bearer = readBearer(req);
@@ -500,6 +538,10 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
             sendJson(res, 403, { error: 'forbidden', message: 'Share link is not valid for this notebook' });
             return;
           }
+          if (wantsPrune) {
+            sendJson(res, 403, { error: 'forbidden', message: 'Only a notebook owner can prune snapshot history' });
+            return;
+          }
           if (method === 'PUT' && share.role === 'viewer') {
             sendJson(res, 403, { error: 'forbidden', message: 'Viewers can read this notebook but cannot upload snapshots' });
             return;
@@ -513,6 +555,10 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
           const membership = accounts ? accounts.getMembership(notebookId, user.id) : null;
           if (!membership) {
             sendJson(res, 403, { error: 'forbidden', message: 'You are not a member of this notebook' });
+            return;
+          }
+          if (wantsPrune && membership.role !== 'owner') {
+            sendJson(res, 403, { error: 'forbidden', message: 'Only a notebook owner can prune snapshot history' });
             return;
           }
           if (method === 'PUT' && membership.role === 'viewer') {
@@ -540,6 +586,25 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
 
     const wantsLatest = match[2] === 'latest';
     const revisionParam = match[3] ? Number(match[3]) : null;
+
+    if (wantsPrune) {
+      if (method !== 'POST') {
+        sendMethodNotAllowed(res, ['POST']);
+        return;
+      }
+      const body = requireObjectBody(await readJson(req));
+      const keep = body.keep;
+      if (typeof keep !== 'number' || !Number.isInteger(keep) || keep < 1 || keep > PRUNE_MAX_KEEP) {
+        throw new HttpError(400, `keep must be an integer from 1 to ${PRUNE_MAX_KEEP}`);
+      }
+      const pruned = pruneSnapshots(notebookId, keep);
+      if (!pruned) {
+        sendJson(res, 404, { error: 'not_found', message: 'No snapshots stored for this notebook' });
+        return;
+      }
+      sendJson(res, 200, { ok: true, ...pruned });
+      return;
+    }
 
     if (match[2] === 'events') {
       if (method !== 'GET') {

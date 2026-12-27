@@ -34,8 +34,16 @@ export { isIsoDate } from './date.js';
 export type { CalendarMonthGrid } from './calendar.js';
 export type { IsoDateParts } from './date.js';
 export { openDatabase, migrate, README_ROWS } from './db.js';
-export { deriveSyncKey, snapshotHash, encryptSnapshot, decryptSnapshot } from './sync.js';
-export { mergeSnapshots, type SnapshotMergeResult } from './sync-merge.js';
+export {
+  deriveSyncKey,
+  snapshotHash,
+  encryptSnapshot,
+  decryptSnapshot,
+  pruneRemoteRevisions,
+  MAX_PRUNE_KEEP,
+  type SyncNowOptions,
+} from './sync.js';
+export { mergeSnapshots, type SnapshotMergeResult, type MergeSnapshotOptions } from './sync-merge.js';
 export { SseParser, watchSyncRevisions } from './sync-watch.js';
 export type {
   SseEvent,

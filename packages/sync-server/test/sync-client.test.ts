@@ -234,4 +234,270 @@ describe('core sync client with real server', () => {
       .map((candidate) => readFileSync(candidate));
     expect(Buffer.concat(serverBytes).toString('latin1')).not.toContain(secret);
   });
+
+  it('resolves same-field conflicts with chosen sides, pushes the merged snapshot and imports it', async () => {
+    const a = device('device-a');
+    configure(a);
+    await a.syncNow();
+    const b = device('device-b');
+    configure(b);
+    await b.syncNow({ force: 'pull' });
+
+    a.updateEntityFields('book-hobbit', { status: 'Reading', author: 'Author From A' });
+    expect((await a.syncNow()).remoteRevision).toBe(2);
+    b.updateEntityFields('book-hobbit', { status: 'Finished', rating: 1 });
+
+    const latestJson = async () =>
+      (await (
+        await fetch(`${handle.url}/v1/notebooks/${NOTEBOOK_ID}/latest`, { headers: { authorization: `Bearer ${TOKEN}` } })
+      ).json()) as { revision: number };
+
+    const localRevisionBefore = b.getRevision();
+    const unresolved = await b.syncNow();
+    expect(unresolved.action).toBe('conflict');
+    expect(unresolved.conflict?.details).toHaveLength(1);
+    expect(unresolved.conflict?.details[0]).toMatchObject({
+      id: 'entity:book-hobbit.status',
+      kind: 'same-field',
+      field: 'status',
+      localValue: 'Finished',
+      remoteValue: 'Reading',
+      choices: ['local', 'remote'],
+    });
+    expect(unresolved.conflict).toMatchObject({ localRevision: localRevisionBefore, remoteRevision: 2 });
+    expect(unresolved.message).toContain('status');
+    expect((await latestJson()).revision).toBe(2);
+    expect(b.getEntity('book-hobbit')?.fields.status).toBe('Finished');
+
+    // No choice, a missing choice, or an invalid choice must not push or import.
+    for (const resolutions of [undefined, {}, { 'entity:book-hobbit.status': 'both' as unknown as 'local' }]) {
+      const retry = await b.syncNow(resolutions ? { resolutions } : {});
+      expect(retry.action).toBe('conflict');
+      expect(retry.conflict?.details.map((detail) => detail.id)).toEqual(['entity:book-hobbit.status']);
+      expect((await latestJson()).revision).toBe(2);
+      expect(b.getEntity('book-hobbit')?.fields.status).toBe('Finished');
+    }
+
+    const resolved = await b.syncNow({ resolutions: { 'entity:book-hobbit.status': 'remote' } });
+    expect(resolved).toMatchObject({ action: 'pushed', remoteRevision: 3, merged: true });
+    expect(resolved.localRevision).toBe(b.getRevision());
+    expect(b.getEntity('book-hobbit')?.fields).toMatchObject({ status: 'Reading', author: 'Author From A', rating: 1 });
+    expect(b.getSyncConfig().baseRemoteRevision).toBe(3);
+    expect((await latestJson()).revision).toBe(3);
+    expect((await a.syncNow()).action).toBe('pulled');
+    expect(a.getEntity('book-hobbit')?.fields).toMatchObject({ status: 'Reading', author: 'Author From A', rating: 1 });
+    expect(hashOf(a)).toBe(hashOf(b));
+    expect((await b.syncNow()).action).toBe('up_to_date');
+  });
+
+  it('resolves delete-versus-edit through syncNow and pushes the restored item', async () => {
+    const a = device('device-a');
+    configure(a);
+    await a.syncNow();
+    const b = device('device-b');
+    configure(b);
+    await b.syncNow({ force: 'pull' });
+
+    const blockInput = (notebook: Notebook) =>
+      notebook.getPage('page-today').blocks.map(({ id, kind, text, tag, depth }) => ({ id, kind, text, tag, depth }));
+    const edited = blockInput(a);
+    edited.push({ id: 'paragraph-sync-delete', kind: 'paragraph', text: 'Delete me or edit me', tag: null, depth: 0 });
+    a.savePage('page-today', edited);
+    expect((await a.syncNow()).remoteRevision).toBe(2);
+    expect((await b.syncNow()).action).toBe('pulled');
+
+    const deleted = blockInput(b).filter((block) => block.id !== 'paragraph-sync-delete');
+    b.savePage('page-today', deleted);
+    const remoteEdited = blockInput(a).map((block) =>
+      block.id === 'paragraph-sync-delete' ? { ...block, text: 'Edited on device A' } : block,
+    );
+    a.savePage('page-today', remoteEdited);
+    expect((await a.syncNow()).remoteRevision).toBe(3);
+
+    const conflict = await b.syncNow();
+    expect(conflict.action).toBe('conflict');
+    expect(conflict.conflict?.details).toHaveLength(1);
+    expect(conflict.conflict?.details[0]).toMatchObject({
+      id: 'delete:block:paragraph-sync-delete',
+      kind: 'delete-vs-edit',
+      localExists: false,
+      remoteExists: true,
+      remoteValue: 'Edited on device A',
+      choices: ['local', 'remote'],
+    });
+    expect(conflict.conflict?.details[0].summary).toContain('deleted locally');
+
+    const resolved = await b.syncNow({ resolutions: { 'delete:block:paragraph-sync-delete': 'remote' } });
+    expect(resolved).toMatchObject({ action: 'pushed', remoteRevision: 4, merged: true });
+    expect(b.getPage('page-today').blocks.find((block) => block.id === 'paragraph-sync-delete')?.text).toBe('Edited on device A');
+    expect((await a.syncNow()).action).toBe('pulled');
+    expect(a.getPage('page-today').blocks.find((block) => block.id === 'paragraph-sync-delete')?.text).toBe('Edited on device A');
+    expect(hashOf(a)).toBe(hashOf(b));
+  });
+
+  it('prunes old revisions from the client and falls back to guided whole-notebook choices when the base was pruned', async () => {
+    const a = device('device-a');
+    configure(a);
+    await a.syncNow();
+    const b = device('device-b');
+    configure(b);
+    await b.syncNow({ force: 'pull' });
+
+    a.updateEntityFields('book-hobbit', { rating: 5 });
+    expect((await a.syncNow()).remoteRevision).toBe(2);
+    a.updateEntityFields('book-hobbit', { rating: 4 });
+    expect((await a.syncNow()).remoteRevision).toBe(3);
+    const opsBefore = a.listOps(10000).length;
+
+    await expect(a.pruneRemoteRevisions(0)).rejects.toThrow(/1 to 1000/);
+    await expect(a.pruneRemoteRevisions(1001)).rejects.toThrow(/1 to 1000/);
+    await expect(a.pruneRemoteRevisions(1.5)).rejects.toThrow(/1 to 1000/);
+    const pruned = await a.pruneRemoteRevisions(2);
+    expect(pruned).toEqual({
+      ok: true,
+      kept: 2,
+      pruned: 1,
+      latestRevision: 3,
+      oldestKeptRevision: 2,
+      prunedRevisions: [1],
+    });
+    expect(a.listOps(10000).length).toBe(opsBefore);
+    const prunedGet = await fetch(`${handle.url}/v1/notebooks/${NOTEBOOK_ID}/revisions/1`, {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    expect(prunedGet.status).toBe(404);
+    const latestRev = async () =>
+      Number(
+        ((await (
+          await fetch(`${handle.url}/v1/notebooks/${NOTEBOOK_ID}/latest`, { headers: { authorization: `Bearer ${TOKEN}` } })
+        ).json()) as { revision: number }).revision,
+      );
+    expect(await latestRev()).toBe(3);
+
+    // B still has its locally stored base snapshot, so a guided merge works even
+    // though that base revision no longer exists on the server.
+    a.updateEntityFields('book-hobbit', { status: 'Reading' });
+    expect((await a.syncNow()).remoteRevision).toBe(4);
+    b.updateEntityFields('book-hobbit', { status: 'Finished' });
+    const guided = await b.syncNow();
+    expect(guided.action).toBe('conflict');
+    expect(guided.conflict?.details.map((detail) => detail.id)).toEqual(['entity:book-hobbit.status']);
+    expect(await latestRev()).toBe(4);
+    const guidedResolved = await b.syncNow({ resolutions: { 'entity:book-hobbit.status': 'remote' } });
+    expect(guidedResolved).toMatchObject({ action: 'pushed', remoteRevision: 5, merged: true });
+    expect(b.getEntity('book-hobbit')?.fields.status).toBe('Reading');
+    expect((await a.syncNow()).action).toBe('pulled');
+    expect(hashOf(a)).toBe(hashOf(b));
+
+    // With no stored base and its revision pruned, syncNow reports a conflict
+    // instead of crashing. The choices are whole-notebook local or remote.
+    a.updateEntityFields('book-hobbit', { status: 'Finished' });
+    expect((await a.syncNow()).remoteRevision).toBe(6);
+    const prunedBase = await a.pruneRemoteRevisions(1);
+    expect(prunedBase).toMatchObject({
+      kept: 1,
+      pruned: 4,
+      latestRevision: 6,
+      oldestKeptRevision: 6,
+      prunedRevisions: [2, 3, 4, 5],
+    });
+    b.setSyncStateValues({ baseSnapshot: null });
+    b.updateEntityFields('book-hobbit', { status: 'Up next' });
+    const missing = await b.syncNow();
+    expect(missing.action).toBe('conflict');
+    expect(missing.message).toContain('local edits and remote revision 6 both exist');
+    expect(missing.conflict?.details).toHaveLength(1);
+    expect(missing.conflict?.details[0]).toMatchObject({
+      id: 'missing-base',
+      kind: 'other',
+      choices: ['local', 'remote'],
+    });
+    expect(await latestRev()).toBe(6);
+    expect(b.getEntity('book-hobbit')?.fields.status).toBe('Up next');
+    const invalidMissing = await b.syncNow({ resolutions: { 'missing-base': 'both' as unknown as 'local' } });
+    expect(invalidMissing.action).toBe('conflict');
+    expect(await latestRev()).toBe(6);
+
+    const pulledWhole = await b.syncNow({ resolutions: { 'missing-base': 'remote' } });
+    expect(pulledWhole.action).toBe('pulled');
+    expect(pulledWhole.remoteRevision).toBe(6);
+    expect(b.getEntity('book-hobbit')?.fields.status).toBe('Finished');
+    expect(b.getSyncConfig().baseRemoteRevision).toBe(6);
+    expect((await b.syncNow()).action).toBe('up_to_date');
+
+    // A whole-notebook local choice force-pushes local state over the remote.
+    a.updateEntityFields('book-hobbit', { author: 'Will be replaced by device B' });
+    expect((await a.syncNow()).remoteRevision).toBe(7);
+    await a.pruneRemoteRevisions(1);
+    b.setSyncStateValues({ baseSnapshot: null });
+    b.updateEntityFields('book-hobbit', { status: 'Reading' });
+    const localMissing = await b.syncNow();
+    expect(localMissing.action).toBe('conflict');
+    expect(localMissing.conflict?.details[0].id).toBe('missing-base');
+    const pushedWhole = await b.syncNow({ resolutions: { 'missing-base': 'local' } });
+    expect(pushedWhole.action).toBe('pushed');
+    expect(pushedWhole.remoteRevision).toBe(8);
+    expect(b.getEntity('book-hobbit')?.fields.status).toBe('Reading');
+    expect((await a.syncNow()).action).toBe('pulled');
+    expect(a.getEntity('book-hobbit')?.fields.status).toBe('Reading');
+    expect(a.getEntity('book-hobbit')?.fields.author).not.toBe('Will be replaced by device B');
+    expect(hashOf(a)).toBe(hashOf(b));
+
+    const fresh = device('device-unconfigured');
+    await expect(fresh.pruneRemoteRevisions(1)).rejects.toThrow(/not configured/);
+  });
+
+  it('resolves an older-op-log conflict through syncNow and keeps the chosen side history', async () => {
+    const a = device('device-a');
+    configure(a);
+    await a.syncNow();
+    const b = device('device-b');
+    configure(b);
+    await b.syncNow({ force: 'pull' });
+
+    a.updateEntityFields('book-hobbit', { status: 'Finished' });
+    expect((await a.syncNow()).remoteRevision).toBe(2);
+    expect((await b.syncNow()).action).toBe('pulled');
+
+    const oldOp = a.listOps(5000).slice(-1)[0];
+    expect(oldOp).toBeTruthy();
+    const ra = new DatabaseSync(path.join(dir, 'device-a.sqlite'));
+    const rb = new DatabaseSync(path.join(dir, 'device-b.sqlite'));
+    try {
+      ra.prepare('UPDATE op_log SET actor_name = ? WHERE id = ?').run('local rewrote old history', oldOp.id);
+      rb.prepare('UPDATE op_log SET actor_name = ? WHERE id = ?').run('remote rewrote old history', oldOp.id);
+    } finally {
+      ra.close();
+      rb.close();
+    }
+    const added = b.updateEntityFields('book-hobbit', { author: 'Remote Author' });
+    const addedId = added.opIds[0];
+    const bPush = await b.syncNow();
+    expect(bPush.action).toBe('pushed');
+    expect(bPush.remoteRevision).toBe(3);
+
+    const conflict = await a.syncNow();
+    expect(conflict.action).toBe('conflict');
+    expect(conflict.conflict?.details).toHaveLength(1);
+    expect(conflict.conflict?.details[0]).toMatchObject({ id: 'oplog', kind: 'older-op-log', choices: ['local', 'remote'] });
+    expect((await a.syncNow()).action).toBe('conflict');
+    expect(a.getSyncConfig().baseRemoteRevision).toBe(2);
+
+    const resolved = await a.syncNow({ resolutions: { oplog: 'local' } });
+    expect(resolved).toMatchObject({ action: 'pushed', remoteRevision: 4, merged: true });
+    let ops = a.listOps(5000);
+    expect(ops.some((op) => op.id === oldOp.id && op.actorName === 'local rewrote old history')).toBe(true);
+    expect(ops.some((op) => op.actorName === 'remote rewrote old history')).toBe(false);
+    expect(ops.some((op) => op.id === addedId)).toBe(false);
+    expect(a.getEntity('book-hobbit')?.fields.author).toBe('Remote Author');
+
+    const pulled = await b.syncNow();
+    expect(pulled).toMatchObject({ action: 'pulled', remoteRevision: 4 });
+    ops = b.listOps(5000);
+    expect(ops.some((op) => op.id === oldOp.id && op.actorName === 'local rewrote old history')).toBe(true);
+    expect(ops.some((op) => op.actorName === 'remote rewrote old history')).toBe(false);
+    expect(ops.some((op) => op.id === addedId)).toBe(false);
+    expect(b.getEntity('book-hobbit')?.fields.author).toBe('Remote Author');
+    expect(hashOf(a)).toBe(hashOf(b));
+  });
 });

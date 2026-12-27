@@ -426,11 +426,46 @@ export interface RestoreVersionResult {
 
 export type SyncAction = 'pushed' | 'pulled' | 'up_to_date' | 'conflict';
 
+export type MergeConflictKind = 'same-field' | 'delete-vs-edit' | 'older-op-log' | 'other';
+export type MergeConflictChoice = 'local' | 'remote';
+
+/** One unresolved conflict reported by the three-way snapshot merge. */
+export interface MergeConflictDetail {
+  /** Stable identifier used to attach a resolution choice. */
+  id: string;
+  kind: MergeConflictKind;
+  summary: string;
+  label?: string;
+  field?: string;
+  localValue?: unknown;
+  remoteValue?: unknown;
+  localExists?: boolean;
+  remoteExists?: boolean;
+  choices: MergeConflictChoice[];
+}
+
+export interface SyncConflict {
+  localRevision: number;
+  remoteRevision: number;
+  summary: string;
+  details: MergeConflictDetail[];
+}
+
 export interface SyncResult {
   action: SyncAction;
   remoteRevision: number;
   localRevision: number;
   message: string;
-  conflict?: { localRevision: number; remoteRevision: number };
+  conflict?: SyncConflict;
   merged?: boolean;
+}
+
+/** Server-side pruning response. `keep` counts the newest retained revisions. */
+export interface PruneRevisionsResult {
+  ok: true;
+  kept: number;
+  pruned: number;
+  latestRevision: number;
+  oldestKeptRevision: number;
+  prunedRevisions: number[];
 }

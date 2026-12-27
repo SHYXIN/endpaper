@@ -1,11 +1,25 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, scryptSync } from 'node:crypto';
 import { deflateSync, inflateSync } from 'node:zlib';
 import type { Notebook } from './notebook.js';
-import type { SyncConfigInput, SyncConfigView, SyncResult, SyncSnapshotData } from './types.js';
+import type {
+  MergeConflictChoice,
+  PruneRevisionsResult,
+  SyncConfigInput,
+  SyncConfigView,
+  SyncResult,
+  SyncSnapshotData,
+} from './types.js';
 import { mergeSnapshots } from './sync-merge.js';
 
 const NOTEBOOK_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const SCRYPT_OPTIONS = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+export const MAX_PRUNE_KEEP = 1000;
+
+export interface SyncNowOptions {
+  force?: 'push' | 'pull';
+  /** Chosen side per unresolved conflict id from a previous conflict result. */
+  resolutions?: Record<string, MergeConflictChoice>;
+}
 
 export interface SyncEnvelope {
   v: 1;
@@ -237,7 +251,7 @@ async function pushSnapshot(
   return { revision };
 }
 
-export async function syncNow(notebook: Notebook, options: { force?: 'push' | 'pull' } = {}): Promise<SyncResult> {
+export async function syncNow(notebook: Notebook, options: SyncNowOptions = {}): Promise<SyncResult> {
   const state = notebook.getSyncStateValues();
   if (!isConfigured(state)) throw new Error('Sync is not configured. Set the server URL, notebook id, and passphrase first.');
   const { serverUrl, notebookId, key } = state;
@@ -299,6 +313,7 @@ export async function syncNow(notebook: Notebook, options: { force?: 'push' | 'p
   }
   if (!localDirty && remoteDirty) return doPull();
   if (localDirty && !remoteDirty) return doPush(remoteRevision, false);
+  let baseUnavailable = false;
   // Both sides changed. Try a three-way merge against the last synced snapshot.
   if (baseRemoteRevision > 0) {
     let baseSnapshot: SyncSnapshotData | null = null;
@@ -314,6 +329,7 @@ export async function syncNow(notebook: Notebook, options: { force?: 'push' | 'p
         baseSnapshot = await loadSnapshotAt(baseUrl, notebookId, baseRemoteRevision, token, key);
       } catch {
         baseSnapshot = null;
+        baseUnavailable = true;
       }
     }
     const latestResponse = await requestJson(
@@ -325,7 +341,7 @@ export async function syncNow(notebook: Notebook, options: { force?: 'push' | 'p
     const latestRevision = Number(latestResponse.body?.revision);
     const remoteSnapshot = decryptSnapshot(latestResponse.body?.envelope, key, notebookId);
     if (baseSnapshot) {
-      const merge = mergeSnapshots(baseSnapshot, localSnapshot, remoteSnapshot);
+      const merge = mergeSnapshots(baseSnapshot, localSnapshot, remoteSnapshot, { resolutions: options.resolutions });
       if (merge.ok) {
         const mergedRevision = await pushSnapshot(
           baseUrl,
@@ -353,16 +369,71 @@ export async function syncNow(notebook: Notebook, options: { force?: 'push' | 'p
         action: 'conflict',
         remoteRevision,
         localRevision,
-        message: `Conflict: ${merge.conflicts.slice(0, 3).join('; ')}. Choose Push local or Pull remote.`,
-        conflict: { localRevision, remoteRevision },
+        message: `Conflict: ${merge.conflicts.slice(0, 3).join('; ')}. Choose a side for each conflict, or Push local or Pull remote.`,
+        conflict: { localRevision, remoteRevision, summary: merge.conflicts.join('; '), details: merge.details },
       };
     }
   }
+  // No usable common base (a new device, or the old revision was pruned).
+  // The only truthful guidance is a whole-notebook choice.
+  const missingBaseDetail = {
+    id: 'missing-base',
+    kind: 'other' as const,
+    summary: baseUnavailable
+      ? `The last synced base snapshot (revision ${baseRemoteRevision}) is no longer on the server, so fields cannot be merged safely. Choosing local keeps all local content; choosing remote replaces local with the whole remote notebook.`
+      : 'This device has no common base snapshot with the server yet, so fields cannot be merged safely. Choosing local keeps all local content; choosing remote replaces local with the whole remote notebook.',
+    label: 'Whole notebook',
+    localValue: `Local notebook (revision ${localRevision})`,
+    remoteValue: `Remote revision ${remoteRevision}`,
+    choices: ['local' as const, 'remote' as const],
+  };
+  const missingBaseChoice = options.resolutions?.[missingBaseDetail.id];
+  if (missingBaseChoice === 'local') return doPush(remoteRevision, true);
+  if (missingBaseChoice === 'remote') return doPull();
   return {
     action: 'conflict',
     remoteRevision,
     localRevision,
     message: `Conflict: local edits and remote revision ${remoteRevision} both exist. Choose Push local or Pull remote.`,
-    conflict: { localRevision, remoteRevision },
+    conflict: {
+      localRevision,
+      remoteRevision,
+      summary: 'local edits and remote revision both exist',
+      details: [missingBaseDetail],
+    },
   };
+}
+
+/**
+ * Ask the sync server to delete old snapshot revisions. `keep` is the number
+ * of newest revisions to retain, including the latest. This only touches
+ * server snapshots, never the local notebook or its local change log.
+ */
+export async function pruneRemoteRevisions(notebook: Notebook, keep: number): Promise<PruneRevisionsResult> {
+  if (typeof keep !== 'number' || !Number.isInteger(keep) || keep < 1 || keep > MAX_PRUNE_KEEP) {
+    throw new Error(`keep must be an integer from 1 to ${MAX_PRUNE_KEEP}.`);
+  }
+  const state = notebook.getSyncStateValues();
+  if (!isConfigured(state)) throw new Error('Sync is not configured. Set the server URL, notebook id, and passphrase first.');
+  const { serverUrl, notebookId } = state;
+  const token = state.token || undefined;
+  const baseUrl = serverUrl.replace(/\/+$/, '');
+  const response = await requestJson(
+    `${baseUrl}/v1/notebooks/${encodeURIComponent(notebookId)}/prune`,
+    { method: 'POST', body: JSON.stringify({ keep }) },
+    token,
+  );
+  if (response.status !== 200) throw httpError(response.status, response.body);
+  const body = response.body;
+  const kept = Number(body?.kept);
+  const pruned = Number(body?.pruned);
+  const latestRevision = Number(body?.latestRevision);
+  const oldestKeptRevision = Number(body?.oldestKeptRevision);
+  if (![kept, pruned, latestRevision, oldestKeptRevision].every(Number.isFinite)) {
+    throw new Error('Sync server returned an invalid prune result.');
+  }
+  const prunedRevisions = Array.isArray(body?.prunedRevisions)
+    ? body.prunedRevisions.map((value) => Number(value)).filter((value) => Number.isFinite(value))
+    : [];
+  return { ok: true, kept, pruned, latestRevision, oldestKeptRevision, prunedRevisions };
 }

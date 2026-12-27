@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Backlink, BlockInput, ConnectionPolicy, EditorBlock, ImportResult, NotebookState, PageInfo, SearchHit, SyncConfigInput, SyncConfigView, SyncResult, SyncWatchStatus, TagMeta, TagSchema, TrashEntry, VersionInfo } from '@endpaper/core';
+import type { Backlink, BlockInput, ConnectionPolicy, EditorBlock, ImportResult, MergeConflictChoice, NotebookState, PageInfo, SearchHit, SyncConfigInput, SyncConfigView, SyncConflict, SyncResult, SyncWatchStatus, TagMeta, TagSchema, TrashEntry, VersionInfo } from '@endpaper/core';
 import type { AppInfo, PagePayload } from '../preload/index';
 import { BoardView } from './components/BoardView';
 import { CalendarView } from './components/CalendarView';
@@ -25,6 +25,23 @@ type SaveStatus = 'saved' | 'saving' | 'error';
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+interface PendingSyncConflict {
+  message: string;
+  conflict: SyncConflict;
+}
+
+function pendingSyncConflict(result: SyncResult): PendingSyncConflict | null {
+  if (result.action !== 'conflict') return null;
+  const conflict =
+    result.conflict ?? {
+      localRevision: result.localRevision,
+      remoteRevision: result.remoteRevision,
+      summary: result.message,
+      details: [],
+    };
+  return { message: result.message, conflict };
 }
 
 function firstPageToOpen(pages: PageInfo[]): PageInfo | undefined {
@@ -156,7 +173,7 @@ export function App() {
   const [syncConfig, setSyncConfig] = useState<SyncConfigView | null>(null);
   const [watchStatus, setWatchStatus] = useState<SyncWatchStatus | null>(null);
   const [syncWatchEpoch, setSyncWatchEpoch] = useState(0);
-  const [syncConflict, setSyncConflict] = useState<string | null>(null);
+  const [syncConflict, setSyncConflict] = useState<PendingSyncConflict | null>(null);
   const [tagSettingsTag, setTagSettingsTag] = useState<string | null>(null);
   const [commentsOpen, setCommentsOpen] = useState(false);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
@@ -855,18 +872,22 @@ export function App() {
   );
 
   const handleSyncNow = useCallback(
-    async (force?: 'push' | 'pull'): Promise<SyncResult> => {
+    async (force?: 'push' | 'pull', resolutions?: Record<string, MergeConflictChoice>): Promise<SyncResult> => {
       if (pendingSaveRef.current || saveTimerRef.current) {
         await new Promise((resolve) => setTimeout(resolve, 450));
       }
       syncInFlightRef.current = true;
       try {
-        const res = await window.endpaper.syncNow(force ? { force } : {});
+        const res = await window.endpaper.syncNow({
+          ...(force ? { force } : {}),
+          ...(resolutions ? { resolutions } : {}),
+        });
         setSyncConfig(res.config);
-        if (res.result.action === 'conflict') {
+        const pending = pendingSyncConflict(res.result);
+        if (pending) {
           autoSyncBlockedRef.current = true;
           conflictNotifiedRef.current = res.result.message;
-          setSyncConflict(res.result.message);
+          setSyncConflict(pending);
         } else {
           autoSyncBlockedRef.current = false;
           conflictNotifiedRef.current = null;
@@ -889,6 +910,11 @@ export function App() {
     setSyncConfig(res.config);
     if (enabled) autoSyncBlockedRef.current = false;
     else liveSyncPendingRef.current = false;
+  }, []);
+
+  const handlePruneRemoteRevisions = useCallback(async (keep: number) => {
+    const res = await window.endpaper.pruneSyncRevisions(keep);
+    return res.result;
   }, []);
 
   const activeSchema: TagSchema | null = useMemo(() => {
@@ -958,10 +984,11 @@ export function App() {
     try {
       const res = await window.endpaper.syncNow({});
       setSyncConfig(res.config);
-      if (res.result.action === 'conflict') {
+      const pending = pendingSyncConflict(res.result);
+      if (pending) {
         autoSyncBlockedRef.current = true;
         liveSyncPendingRef.current = false;
-        setSyncConflict(res.result.message);
+        setSyncConflict(pending);
         if (conflictNotifiedRef.current !== res.result.message) {
           conflictNotifiedRef.current = res.result.message;
           showToast(t('Sync conflict: {message}', { message: res.result.message }));
@@ -1453,7 +1480,7 @@ export function App() {
 
         {syncConflict ? (
           <div className="sync-banner" role="alert" data-testid="sync-conflict-banner">
-            <span>{t('Sync needs attention: {message}', { message: syncConflict })}</span>
+            <span>{t('Sync needs attention: {message}', { message: syncConflict.message })}</span>
             <span className="sync-banner-actions">
               <button type="button" className="btn-small primary" data-testid="sync-banner-open" onClick={() => setSyncOpen(true)}>
                 {t('Open Sync')}
@@ -1612,10 +1639,13 @@ export function App() {
           config={syncConfig}
           syncIntervalMs={info?.syncIntervalMs ?? 15000}
           liveStatus={watchStatus}
+          conflict={syncConflict?.conflict ?? null}
           onClose={() => setSyncOpen(false)}
           onConfigure={handleConfigureSync}
           onDisable={handleDisableSync}
           onSync={handleSyncNow}
+          onResolve={async (resolutions) => handleSyncNow(undefined, resolutions)}
+          onPrune={handlePruneRemoteRevisions}
           onSetAutoSync={handleSetAutoSync}
         />
       ) : null}

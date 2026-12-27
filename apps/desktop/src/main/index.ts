@@ -11,7 +11,9 @@ import {
   type BlockInput,
   type ConnectionPolicy,
   type CsvImportInput,
+  type MergeConflictChoice,
   type SyncConfigInput,
+  type SyncNowOptions,
   type SyncWatchHandle,
   type SyncWatchStatus,
   type SyncWatchTarget,
@@ -21,6 +23,29 @@ import {
 let notebook: Notebook | null = null;
 let mainWindow: BrowserWindow | null = null;
 let syncWatcher: SyncWatchHandle | null = null;
+
+function parseSyncOptions(value: unknown): SyncNowOptions {
+  if (value === undefined || value === null) return {};
+  if (typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid sync options.');
+  const record = value as Record<string, unknown>;
+  const options: SyncNowOptions = {};
+  if (record.force !== undefined) {
+    if (record.force !== 'push' && record.force !== 'pull') throw new Error('Invalid sync force option.');
+    options.force = record.force;
+  }
+  if (record.resolutions !== undefined) {
+    if (record.resolutions === null || typeof record.resolutions !== 'object' || Array.isArray(record.resolutions)) {
+      throw new Error('Invalid sync resolutions.');
+    }
+    const resolutions: Record<string, MergeConflictChoice> = {};
+    for (const [key, choice] of Object.entries(record.resolutions as Record<string, unknown>)) {
+      if (choice !== 'local' && choice !== 'remote') throw new Error('Invalid sync resolution choice.');
+      resolutions[key] = choice;
+    }
+    options.resolutions = resolutions;
+  }
+  return options;
+}
 
 function stopSyncWatcher(): void {
   if (!syncWatcher) return;
@@ -294,9 +319,14 @@ function registerIpc(): void {
   ipcMain.handle('endpaper:stopSyncWatch', () => {
     stopSyncWatcher();
   });
-  ipcMain.handle('endpaper:syncNow', async (_event, options?: { force?: 'push' | 'pull' }) => {
-    const result = await nb().syncNow(options);
+  ipcMain.handle('endpaper:syncNow', async (_event, options?: unknown) => {
+    const result = await nb().syncNow(parseSyncOptions(options));
     return { result, config: nb().getSyncConfig(), state: nb().getState() };
+  });
+  ipcMain.handle('endpaper:pruneSyncRevisions', async (_event, keep: unknown) => {
+    if (typeof keep !== 'number') throw new Error('Invalid prune request.');
+    const result = await nb().pruneRemoteRevisions(keep);
+    return { ok: true, result };
   });
   ipcMain.handle('endpaper:setSyncAutoSync', (_event, enabled: boolean) => {
     return { config: nb().setSyncAutoSync(enabled) };

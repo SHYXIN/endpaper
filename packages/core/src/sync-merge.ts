@@ -1,6 +1,8 @@
 import type {
   Comment,
   ConnectionRecord,
+  MergeConflictChoice,
+  MergeConflictDetail,
   SyncSnapshotBlock,
   SyncSnapshotData,
   SyncSnapshotOp,
@@ -10,14 +12,78 @@ import type {
 
 export type SnapshotMergeResult =
   | { ok: true; snapshot: SyncSnapshotData; mergedDetails: string[] }
-  | { ok: false; conflicts: string[] };
+  | { ok: false; conflicts: string[]; details: MergeConflictDetail[] };
+
+export interface MergeSnapshotOptions {
+  /** Chosen side for each conflict id. Missing or invalid choices leave the conflict unresolved. */
+  resolutions?: Record<string, MergeConflictChoice>;
+}
 
 type Plain = Record<string, unknown>;
+
+const MAX_PREVIEW = 240;
 
 const eq = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 const clone = <T>(value: T): T => (value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T));
 
-function mergeFields(base: Plain, local: Plain, remote: Plain, label: string, conflicts: string[]): Plain {
+function clip(value: string, max = MAX_PREVIEW): string {
+  return value.length > max ? `${value.slice(0, max - 3)}...` : value;
+}
+
+/** Small, JSON-safe value kept for a conflict preview. Long text and objects are clipped. */
+function previewValue(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  if (typeof value === 'string') return clip(value);
+  if (value === null || typeof value === 'number' || typeof value === 'boolean') return value;
+  try {
+    const text = JSON.stringify(value);
+    return text === undefined ? String(value) : clip(text);
+  } catch {
+    return clip(String(value));
+  }
+}
+
+function formatValue(value: unknown): string {
+  if (value === undefined) return 'missing';
+  if (typeof value === 'string') return value === '' ? 'empty' : `"${clip(value, 80)}"`;
+  if (value === null) return 'null';
+  const preview = previewValue(value);
+  return typeof preview === 'string' ? preview : String(preview);
+}
+
+interface MergeState {
+  conflicts: string[];
+  details: MergeConflictDetail[];
+  resolutions: Record<string, MergeConflictChoice>;
+  seen: Set<string>;
+}
+
+interface MergeScope {
+  /** Conflict id prefix, for example `entity:book-hobbit`. */
+  idPrefix: string;
+  /** Readable label for conflict cards. */
+  label: string;
+  /** Existing machine-readable conflict prefix, for example `entity book-hobbit`. */
+  message: string;
+}
+
+/**
+ * Record an unresolved conflict, or return the valid chosen side. Resolved
+ * conflicts are not included in the failure payload. An invalid or missing
+ * choice always keeps the conflict unresolved.
+ */
+function resolveConflict(state: MergeState, message: string, detail: MergeConflictDetail): MergeConflictChoice | null {
+  const chosen = state.resolutions[detail.id];
+  if ((chosen === 'local' || chosen === 'remote') && detail.choices.includes(chosen)) return chosen;
+  state.conflicts.push(message);
+  if (!state.seen.has(detail.id)) {
+    state.seen.add(detail.id);
+    state.details.push(detail);
+  }
+  return null;
+}
+
+function mergeFields(base: Plain, local: Plain, remote: Plain, scope: MergeScope, state: MergeState): Plain {
   const out: Plain = {};
   const keys = new Set([...Object.keys(base), ...Object.keys(local), ...Object.keys(remote)]);
   for (const key of keys) {
@@ -31,26 +97,41 @@ function mergeFields(base: Plain, local: Plain, remote: Plain, label: string, co
     else if (!remoteChanged) value = l;
     else if (eq(l, r)) value = l;
     else {
-      conflicts.push(`${label}.${key}`);
-      value = r;
+      const choice = resolveConflict(state, `${scope.message}.${key}`, {
+        id: `${scope.idPrefix}.${key}`,
+        kind: 'same-field',
+        summary: `${scope.label}: ${key} differs (local ${formatValue(l)}, remote ${formatValue(r)})`,
+        label: scope.label,
+        field: key,
+        localValue: previewValue(l),
+        remoteValue: previewValue(r),
+        choices: ['local', 'remote'],
+      });
+      value = choice === 'local' ? l : r;
     }
     if (value !== undefined) out[key] = clone(value);
   }
   return out;
 }
 
-function mergeByKey<T>(
-  base: T[],
-  local: T[],
-  remote: T[],
-  keyOf: (item: T) => string,
-  kind: string,
-  mergeItem: (baseItem: T, localItem: T, remoteItem: T, key: string, conflicts: string[]) => T | null,
-  conflicts: string[],
-): T[] {
-  const baseMap = new Map(base.map((item) => [keyOf(item), item]));
-  const localMap = new Map(local.map((item) => [keyOf(item), item]));
-  const remoteMap = new Map(remote.map((item) => [keyOf(item), item]));
+function mergeRecord<T>(base: T, local: T, remote: T, scope: MergeScope, state: MergeState): T {
+  return mergeFields(base as unknown as Plain, local as unknown as Plain, remote as unknown as Plain, scope, state) as unknown as T;
+}
+
+interface ByKeyConfig<T> {
+  kind: string;
+  keyOf: (item: T) => string;
+  /** Readable label for a conflict card. */
+  label: (item: T | undefined, key: string) => string;
+  /** Short preview of an existing item for delete-versus-edit conflicts. */
+  preview: (item: T) => unknown;
+  mergeItem: (baseItem: T, localItem: T, remoteItem: T, key: string, state: MergeState) => T | null;
+}
+
+function mergeByKey<T>(base: T[], local: T[], remote: T[], config: ByKeyConfig<T>, state: MergeState): T[] {
+  const baseMap = new Map(base.map((item) => [config.keyOf(item), item]));
+  const localMap = new Map(local.map((item) => [config.keyOf(item), item]));
+  const remoteMap = new Map(remote.map((item) => [config.keyOf(item), item]));
   const keys = new Set([...baseMap.keys(), ...localMap.keys(), ...remoteMap.keys()]);
   const out: T[] = [];
   for (const key of keys) {
@@ -62,7 +143,22 @@ function mergeByKey<T>(
       else if (r && !l) out.push(clone(r));
       else if (l && r) {
         if (eq(l, r)) out.push(clone(l));
-        else conflicts.push(`${kind} ${key} was added on both sides with different data`);
+        else {
+          const label = config.label(l, key);
+          const choice = resolveConflict(state, `${config.kind} ${key} was added on both sides with different data`, {
+            id: `both-added:${config.kind}:${key}`,
+            kind: 'other',
+            summary: `${label} was added on both sides with different data. Choose which side to keep for this item.`,
+            label,
+            localValue: config.preview(l),
+            remoteValue: config.preview(r),
+            localExists: true,
+            remoteExists: true,
+            choices: ['local', 'remote'],
+          });
+          if (choice === 'local') out.push(clone(l));
+          else if (choice === 'remote') out.push(clone(r));
+        }
       }
       continue;
     }
@@ -70,24 +166,43 @@ function mergeByKey<T>(
     if (!l || !r) {
       const remaining = (l ?? r)!;
       if (eq(remaining, b)) continue;
-      conflicts.push(`${kind} ${key} was deleted on one side and changed on the other`);
+      // Name the item by its base form so the card shows what was deleted
+      // next to the remaining side's edited preview.
+      const label = config.label(b, key);
+      const localDeleted = !l;
+      const choice = resolveConflict(state, `${config.kind} ${key} was deleted on one side and changed on the other`, {
+        id: `delete:${config.kind}:${key}`,
+        kind: 'delete-vs-edit',
+        summary: localDeleted
+          ? `${label} was deleted locally and changed remotely.`
+          : `${label} was changed locally and deleted remotely.`,
+        label,
+        localExists: Boolean(l),
+        remoteExists: Boolean(r),
+        localValue: l ? config.preview(l) : undefined,
+        remoteValue: r ? config.preview(r) : undefined,
+        choices: ['local', 'remote'],
+      });
+      if (choice === 'local' && l) out.push(clone(l));
+      else if (choice === 'remote' && r) out.push(clone(r));
       continue;
     }
-    const merged = mergeItem(b, l, r, key, conflicts);
+    const merged = config.mergeItem(b, l, r, key, state);
     if (merged) out.push(merged);
   }
   return out;
 }
 
-function mergeRecord<T>(base: T, local: T, remote: T, label: string, conflicts: string[]): T {
-  return mergeFields(base as unknown as Plain, local as unknown as Plain, remote as unknown as Plain, label, conflicts) as unknown as T;
-}
-
+/**
+ * Older change-log conflicts. Resolving one picks that side's whole op log,
+ * because older rows are not append-only enough to mix safely with the other
+ * side's new rows.
+ */
 function mergeOpLog(
   baseIn: SyncSnapshotOp[],
   localIn: SyncSnapshotOp[],
   remoteIn: SyncSnapshotOp[],
-): { ops: SyncSnapshotOp[] } | { conflict: string } {
+): { ok: true; ops: SyncSnapshotOp[] } | { ok: false; message: string; detail: MergeConflictDetail } {
   // Older snapshots predate redoOf. Treat a missing field as null so the same
   // older rows compare equal and merge output has one canonical shape.
   const normalize = (op: SyncSnapshotOp): SyncSnapshotOp => ({ ...op, redoOf: op.redoOf ?? null });
@@ -106,13 +221,40 @@ function mergeOpLog(
     }
     return true;
   };
-  if (!sameBase(local) || !sameBase(remote)) return { conflict: 'op_log has changes to older entries on both sides' };
+  const olderChanged = !sameBase(local) || !sameBase(remote);
+  const colliding = new Set<number>();
+  for (const list of [local, remote]) {
+    const byId = new Map(list.map((op) => [op.id, op]));
+    for (const [id, baseOp] of baseMap) {
+      const candidate = byId.get(id);
+      if (candidate && !eq(candidate, baseOp) && (candidate.action !== baseOp.action || candidate.targetId !== baseOp.targetId)) {
+        colliding.add(id);
+      }
+    }
+  }
+  if (olderChanged || colliding.size > 0) {
+    const collisionList = [...colliding].sort((a, b) => a - b);
+    const message = collisionList.length > 0 ? 'op_log has colliding ids' : 'op_log has changes to older entries on both sides';
+    return {
+      ok: false,
+      message,
+      detail: {
+        id: 'oplog',
+        kind: 'older-op-log',
+        summary:
+          collisionList.length > 0
+            ? `Change log ids collide (${collisionList.map((id) => `#${id}`).join(', ')}). Choosing a side keeps that side's history; newer ops from the other side may be lost.`
+            : "Change log has changes to older entries on both sides. Choosing a side keeps that side's history; newer ops from the other side may be lost.",
+        label: 'Change log',
+        field: 'opLog',
+        localValue: `${local.length} history entries; newest #${local.length ? local[local.length - 1].id : 'none'}`,
+        remoteValue: `${remote.length} history entries; newest #${remote.length ? remote[remote.length - 1].id : 'none'}`,
+        choices: ['local', 'remote'],
+      },
+    };
+  }
   const localNew = local.filter((op) => !baseMap.has(op.id));
   const remoteNew = remote.filter((op) => !baseMap.has(op.id));
-  const baseIds = new Set(base.map((op) => op.id));
-  if ([...localNew, ...remoteNew].some((op) => baseIds.has(op.id))) {
-    return { conflict: 'op_log has colliding ids' };
-  }
   const maxId = Math.max(0, ...base.map((op) => op.id), ...local.map((op) => op.id));
   let next = maxId + 1;
   const remap = new Map<number, number>();
@@ -128,117 +270,254 @@ function mergeOpLog(
       redoOf: op.redoOf === null || op.redoOf === undefined ? null : remap.has(op.redoOf) ? remap.get(op.redoOf)! : op.redoOf,
     })),
   ].sort((a, b) => a.id - b.id);
-  return { ops: merged };
+  return { ok: true, ops: merged };
+}
+
+function validComment(comment: Comment | undefined): comment is Comment {
+  return Boolean(
+    comment &&
+      typeof comment.id === 'string' &&
+      typeof comment.pageId === 'string' &&
+      typeof comment.author === 'string' &&
+      typeof comment.body === 'string' &&
+      typeof comment.createdAt === 'string',
+  );
 }
 
 /**
  * Comments are append-mostly records. Union by id keeps comments added on
  * either side and never drops a comment that one side no longer lists (for
- * example an older snapshot without comments). The same id with different
- * content is a real conflict rather than a silent pick.
+ * example an older snapshot without comments). A differing value across
+ * snapshots is a real conflict that can keep local or remote content.
  */
-function mergeComments(base: Comment[], local: Comment[], remote: Comment[], conflicts: string[]): Comment[] {
+function mergeComments(base: Comment[], local: Comment[], remote: Comment[], state: MergeState): Comment[] {
+  const lists: Array<[name: string, list: Comment[]]> = [
+    ['base', base],
+    ['local', local],
+    ['remote', remote],
+  ];
   const byId = new Map<string, Comment>();
-  for (const list of [base, local, remote]) {
+  let invalidIndex = 0;
+  for (const [, list] of lists) {
     for (const comment of list) {
-      if (
-        !comment ||
-        typeof comment.id !== 'string' ||
-        typeof comment.pageId !== 'string' ||
-        typeof comment.author !== 'string' ||
-        typeof comment.body !== 'string' ||
-        typeof comment.createdAt !== 'string'
-      ) {
-        conflicts.push('comment has an invalid shape');
+      if (!validComment(comment)) {
+        resolveConflict(state, 'comment has an invalid shape', {
+          id: `other:comment-invalid:${invalidIndex++}`,
+          kind: 'other',
+          summary: 'A comment has an invalid shape and cannot be merged automatically.',
+          label: 'Comment',
+          choices: [],
+        });
         continue;
       }
-      const existing = byId.get(comment.id);
-      if (!existing) byId.set(comment.id, clone(comment));
-      else if (!eq(existing, comment)) conflicts.push(`comment ${comment.id} has different data across snapshots`);
+      if (!byId.has(comment.id)) byId.set(comment.id, clone(comment));
     }
+  }
+  const maps = new Map<string, Map<string, Comment>>();
+  for (const [name, list] of lists) {
+    maps.set(name, new Map(list.filter(validComment).map((comment) => [comment.id, comment])));
+  }
+  const baseMap = maps.get('base')!;
+  const localMap = maps.get('local')!;
+  const remoteMap = maps.get('remote')!;
+  for (const id of [...byId.keys()].sort()) {
+    const candidates = [baseMap.get(id), localMap.get(id), remoteMap.get(id)].filter((item): item is Comment => Boolean(item));
+    if (new Set(candidates.map((comment) => JSON.stringify(comment))).size <= 1) continue;
+    const lc = localMap.get(id);
+    const rc = remoteMap.get(id);
+    const readable = lc ?? rc ?? baseMap.get(id) ?? byId.get(id)!;
+    const choice = resolveConflict(state, `comment ${id} has different data across snapshots`, {
+      id: `comment:${id}`,
+      kind: 'same-field',
+      summary: `Comment by ${readable.author} differs across snapshots (local ${formatValue(lc?.body)}, remote ${formatValue(rc?.body)})`,
+      label: `Comment by ${readable.author}`,
+      field: 'body',
+      localValue: lc ? previewValue(lc.body) : undefined,
+      remoteValue: rc ? previewValue(rc.body) : undefined,
+      localExists: Boolean(lc),
+      remoteExists: Boolean(rc),
+      choices: ['local', 'remote'],
+    });
+    if (choice === 'local' && lc) byId.set(id, clone(lc));
+    else if (choice === 'remote' && rc) byId.set(id, clone(rc));
   }
   return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
 
-export function mergeSnapshots(base: SyncSnapshotData, local: SyncSnapshotData, remote: SyncSnapshotData): SnapshotMergeResult {
-  const conflicts: string[] = [];
+export function mergeSnapshots(
+  base: SyncSnapshotData,
+  local: SyncSnapshotData,
+  remote: SyncSnapshotData,
+  options: MergeSnapshotOptions = {},
+): SnapshotMergeResult {
+  const state: MergeState = {
+    conflicts: [],
+    details: [],
+    resolutions: { ...(options.resolutions ?? {}) },
+    seen: new Set<string>(),
+  };
   if (base.notebookId !== local.notebookId || base.notebookId !== remote.notebookId) {
-    return { ok: false, conflicts: ['snapshot notebook id mismatch'] };
+    return {
+      ok: false,
+      conflicts: ['snapshot notebook id mismatch'],
+      details: [
+        {
+          id: 'other:notebook-id',
+          kind: 'other',
+          summary: 'The snapshots belong to different notebooks.',
+          label: 'Notebook',
+          choices: [],
+        },
+      ],
+    };
   }
 
   const tags = mergeByKey<TagSchema>(
     base.tags,
     local.tags,
     remote.tags,
-    (tag) => tag.name,
-    'tag',
-    (b, l, r, key, list) => ({ ...mergeRecord<TagSchema>(b, l, r, `tag #${key}`, list), name: key }),
-    conflicts,
+    {
+      kind: 'tag',
+      keyOf: (tag) => tag.name,
+      label: (_tag, key) => `Tag #${key}`,
+      preview: (tag) => `#${tag.name} · ${tag.icon}/${tag.color} · ${Array.isArray(tag.fields) ? tag.fields.length : 0} fields`,
+      mergeItem: (b, l, r, key, next) => ({
+        ...mergeRecord<TagSchema>(b, l, r, { idPrefix: `tag:${key}`, label: `Tag #${key}`, message: `tag #${key}` }, next),
+        name: key,
+      }),
+    },
+    state,
   ).sort((a, b) => a.name.localeCompare(b.name));
 
   const pages = mergeByKey<SyncSnapshotPage>(
     base.pages,
     local.pages,
     remote.pages,
-    (page) => page.id,
-    'page',
-    (b, l, r, key, list) => {
-      const merged = mergeRecord(b, l, r, `page ${key}`, list);
-      return { ...merged, id: key, parentId: merged.parentId ?? null };
+    {
+      kind: 'page',
+      keyOf: (page) => page.id,
+      label: (page, key) => `Page "${clip(String(page?.title ?? key).trim() || key, 60)}"`,
+      preview: (page) => `${page.title} (position ${page.position}, parent ${page.parentId ?? 'top level'})`,
+      mergeItem: (b, l, r, key, next) => {
+        const label = `Page "${clip(String(b.title ?? key).trim() || key, 60)}"`;
+        const merged = mergeRecord(b, l, r, { idPrefix: `page:${key}`, label, message: `page ${key}` }, next);
+        return { ...merged, id: key, parentId: merged.parentId ?? null };
+      },
     },
-    conflicts,
+    state,
   ).sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
 
   const blocks = mergeByKey<SyncSnapshotBlock>(
     base.blocks,
     local.blocks,
     remote.blocks,
-    (block) => block.id,
-    'block',
-    (b, l, r, key, list) => ({ ...mergeRecord(b, l, r, `block ${key}`, list), id: key }),
-    conflicts,
+    {
+      kind: 'block',
+      keyOf: (block) => block.id,
+      label: (block, key) => `Block "${clip(String(block?.text ?? '').replace(/\s+/g, ' ').trim() || key, 60)}"`,
+      preview: (block) => previewValue(block.text),
+      mergeItem: (b, l, r, key, next) => {
+        const label = `Block "${clip(String(b.text ?? '').replace(/\s+/g, ' ').trim() || key, 60)}"`;
+        return { ...mergeRecord(b, l, r, { idPrefix: `block:${key}`, label, message: `block ${key}` }, next), id: key };
+      },
+    },
+    state,
   ).sort((a, b) => a.id.localeCompare(b.id));
 
   const mergedBlockMap = new Map(blocks.map((block) => [block.id, block]));
+  const blockName = (id: string): string => {
+    const text = String(mergedBlockMap.get(id)?.text ?? '').replace(/\s+/g, ' ').trim();
+    return text || id;
+  };
+  const entityLabel = (id: string): string => `Entity "${clip(blockName(id), 60)}"`;
+  const entityPreview = (entity: { tag: string; fields: Record<string, unknown> }): string => {
+    const fields = Object.entries(entity.fields ?? {})
+      .map(([key, value]) => `${key}=${formatValue(value)}`)
+      .join(', ');
+    return clip(`${entity.tag}: ${fields}`);
+  };
   const entities = mergeByKey(
     base.entities,
     local.entities,
     remote.entities,
-    (entity) => entity.id,
-    'entity',
-    (b, l, r, key, list) => {
-      const block = mergedBlockMap.get(key);
-      if (!block || !block.tag) {
-        if (!eq(l, b) || !eq(r, b)) list.push(`entity ${key} has edits but no tagged block after merge`);
-        return null;
-      }
-      const fields = mergeFields(b.fields, l.fields, r.fields, `entity ${key}`, list);
-      return { id: key, tag: block.tag, fields };
+    {
+      kind: 'entity',
+      keyOf: (entity) => entity.id,
+      label: (entity, key) => entityLabel(entity?.id ?? key),
+      preview: entityPreview,
+      mergeItem: (b, l, r, key, next) => {
+        const block = mergedBlockMap.get(key);
+        if (!block || !block.tag) {
+          if (!eq(l, b) || !eq(r, b)) {
+            resolveConflict(next, `entity ${key} has edits but no tagged block after merge`, {
+              id: `other:entity:${key}:untagged`,
+              kind: 'other',
+              summary: `${entityLabel(key)} has edits but no tagged block after merge.`,
+              label: entityLabel(key),
+              localValue: entityPreview(l),
+              remoteValue: entityPreview(r),
+              choices: [],
+            });
+          }
+          return null;
+        }
+        const fields = mergeFields(
+          b.fields,
+          l.fields,
+          r.fields,
+          { idPrefix: `entity:${key}`, label: entityLabel(key), message: `entity ${key}` },
+          next,
+        );
+        return { id: key, tag: block.tag, fields };
+      },
     },
-    conflicts,
+    state,
   ).sort((a, b) => a.id.localeCompare(b.id));
 
   const connections = mergeByKey<ConnectionRecord>(
     base.connections,
     local.connections,
     remote.connections,
-    (connection) => connection.name,
-    'connection',
-    (b, l, r, key, list) => ({ ...mergeRecord(b, l, r, `connection ${key}`, list), name: key }),
-    conflicts,
+    {
+      kind: 'connection',
+      keyOf: (connection) => connection.name,
+      label: (connection, key) => `Connection ${connection?.name ?? key}`,
+      preview: (connection) => `${connection.name} · ${connection.policy}`,
+      mergeItem: (b, l, r, key, next) => ({
+        ...mergeRecord<ConnectionRecord>(
+          b,
+          l,
+          r,
+          { idPrefix: `connection:${key}`, label: `Connection ${key}`, message: `connection ${key}` },
+          next,
+        ),
+        name: key,
+      }),
+    },
+    state,
   ).sort((a, b) => a.name.localeCompare(b.name));
 
   const baseComments = base.comments ?? [];
   const localComments = local.comments ?? [];
   const remoteComments = remote.comments ?? [];
-  const comments = mergeComments(baseComments, localComments, remoteComments, conflicts);
+  const comments = mergeComments(baseComments, localComments, remoteComments, state);
 
+  let mergedOpLog: SyncSnapshotOp[] | null = null;
   const opLogResult = mergeOpLog(base.opLog, local.opLog, remote.opLog);
-  if ('conflict' in opLogResult) {
-    conflicts.push(opLogResult.conflict);
-    return { ok: false, conflicts };
+  if (opLogResult.ok) mergedOpLog = opLogResult.ops;
+  else {
+    const choice = resolveConflict(state, opLogResult.message, opLogResult.detail);
+    if (choice === 'local' || choice === 'remote') {
+      const chosen = choice === 'local' ? local.opLog : remote.opLog;
+      mergedOpLog = chosen
+        .map((op) => ({ ...op, redoOf: op.redoOf ?? null }))
+        .sort((a, b) => a.id - b.id)
+        .map((op) => clone(op));
+    }
   }
-  if (conflicts.length > 0) return { ok: false, conflicts: [...new Set(conflicts)] };
+  if (state.conflicts.length > 0 || state.details.length > 0 || !mergedOpLog) {
+    return { ok: false, conflicts: [...new Set(state.conflicts)], details: state.details };
+  }
 
   const snapshot: SyncSnapshotData = {
     format: 'endpaper-sync-snapshot',
@@ -248,7 +527,7 @@ export function mergeSnapshots(base: SyncSnapshotData, local: SyncSnapshotData, 
     pages,
     blocks,
     entities,
-    opLog: opLogResult.ops,
+    opLog: mergedOpLog,
     connections,
     comments,
   };

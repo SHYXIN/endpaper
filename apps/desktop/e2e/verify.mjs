@@ -7363,6 +7363,291 @@ try {
     };
   });
 
+  await step('sync depth: guided same-field, delete-versus-edit and older op-log conflicts resolve in the Sync drawer, and server snapshots prune through the UI (P3-02)', async () => {
+    const syncData = path.join(tmp, 'sync-depth-server.sqlite');
+    const syncToken = 'e2e-depth-token';
+    const notebookId = 'e2e-depth-nb';
+    const passphrase = 'depth e2e passphrase';
+    const suffix = Date.now().toString(36);
+    const server = await startSyncServer(syncData, syncToken);
+    const tokenCall = (pathname, options = {}) => syncApiCall(server.url, pathname, { token: syncToken, ...options });
+    const serverRevision = async () => {
+      const meta = await tokenCall(`/v1/notebooks/${notebookId}`);
+      return meta.status === 200 ? Number(meta.body.revision) : -1;
+    };
+    const openSync = async () => {
+      await page.locator('[data-testid="sync-button"]').click();
+      await page.waitForSelector('[data-testid="sync-drawer"]');
+    };
+    const closeSync = async () => {
+      await page.locator('[data-testid="sync-close"]').click();
+      await page.waitForSelector('[data-testid="sync-drawer"]', { state: 'hidden' });
+    };
+    const pageBlocks = (notebook, pageId) =>
+      notebook.getPage(pageId).blocks.map(({ id, kind, text, tag, depth }) => ({ id, kind, text, tag, depth }));
+    let deviceB = null;
+    let bRaw = null;
+    try {
+      expect(nb.getSyncConfig().configured === false, 'sync should be unconfigured before the P3-02 check');
+      expect((await page.evaluate(() => window.endpaper.getInfo())).syncIntervalMs === 400, 'the E2E sync interval was not restored before the P3-02 check');
+      const startFields = { ...nb.getEntity('book-hobbit').fields };
+      const statusField = nb.listTags().find((tag) => tag.name === 'book').fields.find((field) => field.key === 'status');
+      const statuses = statusField?.options ?? ['Up next', 'Reading', 'Finished'];
+      const alternatives = statuses.filter((value) => value !== startFields.status);
+      expect(alternatives.length >= 2, 'the #book status field needs two alternative values for the same-field check');
+      const localStatus = alternatives[0];
+      const remoteStatus = alternatives[1];
+      const mergedRating = Number(startFields.rating) === 5 ? 3 : 5;
+
+      // Configure the real app through the Sync drawer, then turn auto-sync off
+      // so every conflict below is raised by an explicit Sync now click.
+      await openSync();
+      await page.locator('[data-testid="sync-server-url"]').fill(server.url);
+      await page.locator('[data-testid="sync-notebook-id"]').fill(notebookId);
+      await page.locator('[data-testid="sync-passphrase"]').fill(passphrase);
+      await page.locator('[data-testid="sync-token"]').fill(syncToken);
+      await page.locator('[data-testid="sync-enable"]').click();
+      await page.waitForSelector('[data-testid="sync-now"]');
+      await waitFor(async () => (await serverRevision()) === 1, 'the app did not auto-push its initial encrypted snapshot');
+      await page.locator('[data-testid="sync-auto"]').click();
+      await waitFor(() => nb.getSyncConfig().autoSync === false, 'auto-sync did not turn off for the depth check');
+      await closeSync();
+
+      deviceB = Notebook.open(path.join(tmp, 'DepthDeviceB.sqlite'));
+      deviceB.configureSync({ serverUrl: server.url, notebookId, passphrase, token: syncToken });
+      const bJoined = await deviceB.syncNow({ force: 'pull' });
+      expect(bJoined.action === 'pulled' && bJoined.remoteRevision === 1, `device B could not pull the depth baseline: ${JSON.stringify(bJoined)}`);
+
+      // 1. Same-field conflict: device B pushes a status change and an unrelated
+      //    rating change; the app edits status differently and resolves the clash.
+      deviceB.updateEntityFields('book-hobbit', { status: remoteStatus, rating: mergedRating });
+      const bSamePush = await deviceB.syncNow();
+      expect(bSamePush.action === 'pushed' && bSamePush.remoteRevision === 2, `device B same-field push failed: ${JSON.stringify(bSamePush)}`);
+      expect(nb.updateEntityFields('book-hobbit', { status: localStatus }).status === 'applied', 'the app-local status edit did not apply');
+      await openSync();
+      await page.locator('[data-testid="sync-now"]').click();
+      await page.waitForSelector('[data-testid="conflict-item-0"]');
+      expect(await page.locator('[data-testid="conflict-apply"]').isDisabled(), 'Apply must be disabled before a side is chosen');
+      expect((await page.locator('[data-testid="conflict-kind-0"]').textContent())?.trim() === 'Same field', 'the same-field conflict kind label is wrong');
+      expect((await page.locator('[data-testid="conflict-item-0"]').getAttribute('data-kind')) === 'same-field', 'the same-field data-kind is wrong');
+      const sameCard = (await page.locator('[data-testid="conflict-item-0"]').textContent()) ?? '';
+      expect(sameCard.includes('The Hobbit') && sameCard.includes('status'), `same-field card is missing its label or field: ${sameCard}`);
+      expect(
+        ((await page.locator('[data-testid="conflict-local-preview-0"]').textContent()) ?? '').includes(localStatus),
+        'the same-field local preview misses the local status',
+      );
+      expect(
+        ((await page.locator('[data-testid="conflict-remote-preview-0"]').textContent()) ?? '').includes(remoteStatus),
+        'the same-field remote preview misses the remote status',
+      );
+      await page.locator('[data-testid="conflict-local-0"]').check();
+      await waitFor(async () => !(await page.locator('[data-testid="conflict-apply"]').isDisabled()), 'Apply did not enable after choosing a side');
+      await page.locator('[data-testid="conflict-apply"]').click();
+      const sameResolvedStatus = await waitFor(async () => {
+        const text = (await page.locator('[data-testid="sync-status"]').textContent())?.trim() ?? '';
+        return text.includes('Merged') && text.includes('revision 3') ? text : null;
+      }, 'the guided same-field resolution did not push the merged snapshot');
+      await shot('34-sync-depth-same-field-resolved.png');
+      await waitFor(async () => (await page.locator('[data-testid="conflict-panel"]').count()) === 0, 'the conflict panel did not clear after resolving');
+      expect(nb.getEntity('book-hobbit')?.fields.status === localStatus, 'the chosen local status did not win');
+      expect(nb.getEntity('book-hobbit')?.fields.rating === mergedRating, 'the non-conflicting remote rating change was lost');
+      await waitFor(async () => (await serverRevision()) === 3, 'the server did not store the resolved merge as revision 3');
+      const bAfterSame = await deviceB.syncNow();
+      expect(bAfterSame.action === 'pulled' && bAfterSame.remoteRevision === 3, `device B pull after the guided merge failed: ${JSON.stringify(bAfterSame)}`);
+      expect(
+        deviceB.getEntity('book-hobbit')?.fields.status === localStatus && deviceB.getEntity('book-hobbit')?.fields.rating === mergedRating,
+        'device B did not receive the guided merged snapshot',
+      );
+      await closeSync();
+
+      // 2. Delete-versus-edit: both sides first have a temporary paragraph, the
+      //    app deletes it, device B edits it, and the user keeps the edited remote.
+      const tempBlockId = `e2e-depth-temp-${suffix}`;
+      const tempText = 'Temporary delete-versus-edit paragraph';
+      expect(!pageBlocks(nb, 'page-today').some((block) => block.id === tempBlockId), 'the temporary depth paragraph already exists');
+      nb.savePage('page-today', [...pageBlocks(nb, 'page-today'), { id: tempBlockId, kind: 'paragraph', text: tempText, tag: null, depth: 0 }]);
+      await openSync();
+      await page.locator('[data-testid="sync-now"]').click();
+      await waitFor(async () => (await serverRevision()) === 4, 'the temporary paragraph was not pushed as revision 4');
+      expect((await deviceB.syncNow()).action === 'pulled', 'device B did not pull the temporary paragraph');
+      await closeSync();
+
+      nb.savePage('page-today', pageBlocks(nb, 'page-today').filter((block) => block.id !== tempBlockId));
+      const bEditedBlocks = pageBlocks(deviceB, 'page-today').map((block) =>
+        block.id === tempBlockId ? { ...block, text: 'Edited on device B' } : block,
+      );
+      deviceB.savePage('page-today', bEditedBlocks);
+      const bDeleteEditPush = await deviceB.syncNow();
+      expect(bDeleteEditPush.action === 'pushed' && bDeleteEditPush.remoteRevision === 5, `device B delete-versus-edit push failed: ${JSON.stringify(bDeleteEditPush)}`);
+      await openSync();
+      await page.locator('[data-testid="sync-now"]').click();
+      await page.waitForSelector('[data-testid="conflict-item-0"]');
+      expect((await page.locator('[data-testid="conflict-kind-0"]').textContent())?.trim() === 'Delete vs edit', 'the delete-versus-edit kind label is wrong');
+      expect((await page.locator('[data-testid="conflict-item-0"]').getAttribute('data-kind')) === 'delete-vs-edit', 'the delete-versus-edit data-kind is wrong');
+      const deleteCard = (await page.locator('[data-testid="conflict-item-0"]').textContent()) ?? '';
+      expect(deleteCard.includes(tempText), `delete-versus-edit card does not name the paragraph: ${deleteCard}`);
+      expect(((await page.locator('[data-testid="conflict-local-preview-0"]').textContent()) ?? '').includes('Deleted on this side'), 'local delete preview is missing');
+      expect(((await page.locator('[data-testid="conflict-remote-preview-0"]').textContent()) ?? '').includes('Edited on device B'), 'remote edit preview is missing');
+      await page.locator('[data-testid="conflict-remote-0"]').check();
+      await page.locator('[data-testid="conflict-apply"]').click();
+      const deleteResolvedStatus = await waitFor(async () => {
+        const text = (await page.locator('[data-testid="sync-status"]').textContent())?.trim() ?? '';
+        return text.includes('Merged') && text.includes('revision 6') ? text : null;
+      }, 'the guided delete-versus-edit resolution did not push the merged snapshot');
+      await shot('34-sync-depth-delete-vs-edit-resolved.png');
+      await waitFor(async () => (await page.locator('[data-testid="conflict-panel"]').count()) === 0, 'the delete-versus-edit panel did not clear');
+      expect(nb.getPage('page-today').blocks.find((block) => block.id === tempBlockId)?.text === 'Edited on device B', 'the kept remote paragraph is missing from the app');
+      expect((await serverRevision()) === 6, 'the server did not store the delete-versus-edit merge as revision 6');
+      const bAfterDelete = await deviceB.syncNow();
+      expect(bAfterDelete.action === 'pulled' && bAfterDelete.remoteRevision === 6, `device B pull after delete-versus-edit failed: ${JSON.stringify(bAfterDelete)}`);
+      expect(deviceB.getPage('page-today').blocks.find((block) => block.id === tempBlockId)?.text === 'Edited on device B', 'device B did not receive the restored paragraph');
+      await closeSync();
+
+      // 3. Older op-log conflict: change an old row directly in both SQLite files
+      //    (there is no API for editing history) and add a newer remote op.
+      const oldOp = nb.listOps(5000).slice(-1)[0];
+      expect(Boolean(oldOp), 'could not pick an older op-log row for the depth conflict');
+      expect(deviceB.getOp(oldOp.id)?.actorName === oldOp.actorName, 'both synced notebooks should begin with the same older op row');
+      const localActor = `depth local rewrite ${suffix}`;
+      const remoteActor = `depth remote rewrite ${suffix}`;
+      raw.prepare('UPDATE op_log SET actor_name = ? WHERE id = ?').run(localActor, oldOp.id);
+      bRaw = new DatabaseSync(path.join(tmp, 'DepthDeviceB.sqlite'));
+      bRaw.prepare('UPDATE op_log SET actor_name = ? WHERE id = ?').run(remoteActor, oldOp.id);
+      bRaw.close();
+      bRaw = null;
+      const appendedAuthor = `Depth remote author ${suffix}`;
+      const bNewOp = deviceB.updateEntityFields('book-hobbit', { author: appendedAuthor });
+      const bNewOpId = bNewOp.opIds[0];
+      expect(typeof bNewOpId === 'number', 'the newer remote op did not append');
+      const bOpLogPush = await deviceB.syncNow();
+      expect(bOpLogPush.action === 'pushed' && bOpLogPush.remoteRevision === 7, `device B older-op-log push failed: ${JSON.stringify(bOpLogPush)}`);
+      await openSync();
+      await page.locator('[data-testid="sync-now"]').click();
+      await page.waitForSelector('[data-testid="conflict-item-0"]');
+      expect((await page.locator('[data-testid="conflict-kind-0"]').textContent())?.trim() === 'Older change log', 'the older-op-log kind label is wrong');
+      expect((await page.locator('[data-testid="conflict-item-0"]').getAttribute('data-conflict-id')) === 'oplog', 'the older-op-log conflict id is not oplog');
+      const oldLogCard = (await page.locator('[data-testid="conflict-item-0"]').textContent()) ?? '';
+      expect(oldLogCard.includes('opLog') && oldLogCard.includes('history'), `older-op-log card copy is wrong: ${oldLogCard}`);
+      expect(await page.locator('[data-testid="conflict-local-0"]').isEnabled(), 'the older-op-log local choice is missing');
+      expect(await page.locator('[data-testid="conflict-remote-0"]').isEnabled(), 'the older-op-log remote choice is missing');
+      await shot('34-sync-depth-oplog-pending.png');
+      await page.locator('[data-testid="conflict-local-0"]').check();
+      await page.locator('[data-testid="conflict-apply"]').click();
+      const oldResolvedStatus = await waitFor(async () => {
+        const text = (await page.locator('[data-testid="sync-status"]').textContent())?.trim() ?? '';
+        return text.includes('Merged') && text.includes('revision 8') ? text : null;
+      }, 'the guided older-op-log resolution did not push the merged snapshot');
+      await waitFor(async () => (await page.locator('[data-testid="conflict-panel"]').count()) === 0, 'the older-op-log panel did not clear');
+      expect((await serverRevision()) === 8, 'the server did not store the older-op-log merge as revision 8');
+      const bAfterOld = await deviceB.syncNow();
+      expect(bAfterOld.action === 'pulled' && bAfterOld.remoteRevision === 8, `device B pull after older-op-log resolution failed: ${JSON.stringify(bAfterOld)}`);
+      await waitFor(() => {
+        const ops = deviceB.listOps(5000);
+        return (
+          ops.some((op) => op.id === oldOp.id && op.actorName === localActor) &&
+          !ops.some((op) => op.actorName === remoteActor) &&
+          !ops.some((op) => op.id === bNewOpId) &&
+          deviceB.getEntity('book-hobbit')?.fields.author === appendedAuthor
+        );
+      }, 'device B did not receive the chosen local op-log history with the merged author change');
+      const mergedOps = deviceB.listOps(5000);
+      expect(mergedOps.some((op) => op.id === oldOp.id && op.actorName === localActor), 'the chosen local op-log history did not win');
+      expect(
+        !mergedOps.some((op) => op.actorName === remoteActor),
+        `the unchosen remote history should not survive: ${JSON.stringify(
+          mergedOps.filter((op) => op.actorName?.includes('rewrite')).map((op) => ({ id: op.id, actorName: op.actorName })),
+        )}`,
+      );
+      expect(!mergedOps.some((op) => op.id === bNewOpId), 'a newer op from the unchosen side should not be in the chosen history');
+      expect(deviceB.getEntity('book-hobbit')?.fields.author === appendedAuthor, 'the non-history author change should still merge');
+      await closeSync();
+
+      // 4. Prune server snapshots through the Sync drawer. keep=3 keeps revisions
+      //    6, 7 and 8; 1 through 5 must be gone and latest must stay intact.
+      const opsBeforePrune = nb.listOps(5000).length;
+      const latestBeforePrune = await tokenCall(`/v1/notebooks/${notebookId}/latest`);
+      expect(latestBeforePrune.status === 200 && latestBeforePrune.body.revision === 8, 'the latest revision should be 8 before pruning');
+      await openSync();
+      expect((await page.locator('[data-testid="prune-keep-input"]').inputValue()) === '5', 'the prune input should default to 5');
+      await page.locator('[data-testid="prune-keep-input"]').fill('0');
+      await page.locator('[data-testid="prune-history-button"]').click();
+      await waitFor(
+        async () => ((await page.locator('[data-testid="prune-error"]').textContent()) ?? '').includes('1 to 1000'),
+        'invalid prune input did not show the validation error',
+      );
+      await page.locator('[data-testid="prune-keep-input"]').fill('3');
+      await page.locator('[data-testid="prune-history-button"]').click();
+      const pruneStatus = await waitFor(async () => {
+        const text = (await page.locator('[data-testid="prune-status"]').textContent())?.trim();
+        return text && text.includes('Kept the newest 3') && text.includes('Pruned 5') ? text : null;
+      }, 'the prune status did not report the kept and pruned counts');
+      expect(pruneStatus.includes('Latest revision: 8') && pruneStatus.includes('oldest kept: 6'), `prune status metadata is wrong: ${pruneStatus}`);
+      const pruneDb = new DatabaseSync(syncData);
+      let remainingRevisions = null;
+      try {
+        remainingRevisions = pruneDb
+          .prepare('SELECT revision FROM snapshots WHERE notebook_id = ? ORDER BY revision')
+          .all(notebookId)
+          .map((row) => row.revision);
+      } finally {
+        pruneDb.close();
+      }
+      expect(JSON.stringify(remainingRevisions) === JSON.stringify([6, 7, 8]), `server snapshot rows after prune: ${JSON.stringify(remainingRevisions)}`);
+      expect((await tokenCall(`/v1/notebooks/${notebookId}/revisions/5`)).status === 404, 'a pruned revision should return 404');
+      expect((await tokenCall(`/v1/notebooks/${notebookId}/revisions/6`)).status === 200, 'the oldest kept revision should remain readable');
+      const latestAfterPrune = await tokenCall(`/v1/notebooks/${notebookId}/latest`);
+      expect(latestAfterPrune.status === 200 && latestAfterPrune.body.revision === 8, 'the latest revision disappeared after pruning');
+      expect(JSON.stringify(latestAfterPrune.body.envelope) === JSON.stringify(latestBeforePrune.body.envelope), 'pruning changed the latest envelope');
+      expect(nb.getSyncConfig().baseRemoteRevision === 8 && nb.getSyncConfig().serverUrl === server.url, 'pruning disturbed the local sync settings');
+      expect(nb.listOps(5000).length === opsBeforePrune, 'pruning changed the local op_log');
+      await shot('34-sync-depth-pruned.png');
+      await page.locator('[data-testid="prune-history-button"]').click();
+      await waitFor(
+        async () => ((await page.locator('[data-testid="prune-status"]').textContent()) ?? '').includes('Pruned 0'),
+        'a repeated prune should report zero pruned revisions',
+      );
+      expect((await serverRevision()) === 8, 'the repeated prune changed the latest revision');
+      await closeSync();
+
+      return {
+        notebookId,
+        sameField: { localStatus, remoteStatus, mergedRating, resolvedRevision: 3 },
+        deleteVsEdit: { blockId: tempBlockId, keptSide: 'remote', resolvedRevision: 6 },
+        olderOpLog: { opId: oldOp.id, keptSide: 'local', newerRemoteOpLost: bNewOpId, resolvedRevision: 8 },
+        prune: { keep: 3, remainingRevisions, status: pruneStatus },
+      };
+    } finally {
+      try {
+        bRaw?.close();
+      } catch {}
+      try {
+        deviceB?.close();
+      } catch {}
+      try {
+        await page.evaluate(async () => {
+          try {
+            await window.endpaper.stopSyncWatch();
+          } catch {}
+          try {
+            await window.endpaper.disableSync();
+          } catch {}
+        });
+      } catch {}
+      try {
+        await page.reload();
+        await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+      } catch {}
+      try {
+        server.child.kill();
+      } catch {}
+    }
+    expect(nb.getSyncConfig().configured === false, 'cleanup did not disable the depth sync configuration');
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'the reload after the depth check did not show page-today',
+    );
+  });
+
   const failed = results.filter((r) => !r.ok);
   const meaningfulConsoleErrors = consoleErrors.filter((e) => !/favicon/i.test(e));
   const summary = {
