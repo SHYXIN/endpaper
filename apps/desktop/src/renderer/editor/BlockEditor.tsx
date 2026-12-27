@@ -1,8 +1,11 @@
-import { useEffect } from 'react';
+import { useContext, useEffect } from 'react';
 import { useEditor, EditorContent } from '@tiptap/react';
 import { TextSelection } from '@tiptap/pm/state';
 import type { BlockInput, EditorBlock } from '@endpaper/core';
-import { BlockExtension, Doc, TextNode, makeBlockId } from './blockExtension';
+import { BlockExtension, Doc, TextNode } from './blockExtension';
+import { EditorContext } from './EditorContext';
+import { makeBlockId } from './ids';
+import { appendInlineQuery } from './inlineQuery';
 import { useI18n } from '../i18n';
 
 function emptyBlock(): EditorBlock {
@@ -66,6 +69,7 @@ export function BlockEditor({
   onChange: (blocks: BlockInput[]) => void;
 }) {
   const { t } = useI18n();
+  const ctx = useContext(EditorContext);
   const editor = useEditor({
     extensions: [Doc, TextNode, BlockExtension],
     content: blocksToDoc(initialBlocks),
@@ -102,9 +106,28 @@ export function BlockEditor({
   return (
     <>
       <EditorContent editor={editor} />
-      <button type="button" className="add-block-btn" data-testid="add-block" onClick={() => appendBlock(editor)}>
-        {t('＋ Add block')}
-      </button>
+      <div className="add-actions">
+        <button type="button" className="add-block-btn" data-testid="add-block" onClick={() => appendBlock(editor)}>
+          {t('＋ Add block')}
+        </button>
+        <button
+          type="button"
+          className="add-block-btn add-query-btn"
+          data-testid="add-query"
+          disabled={ctx.tags.length === 0}
+          title={
+            ctx.tags.length === 0
+              ? t('Add a tag first to insert an inline view')
+              : t('Insert an inline view of tagged entities')
+          }
+          onClick={() => {
+            const tag = ctx.tags[0]?.name;
+            if (tag) appendInlineQuery(editor, tag);
+          }}
+        >
+          {t('＋ Inline view')}
+        </button>
+      </div>
     </>
   );
 }

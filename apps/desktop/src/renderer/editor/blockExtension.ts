@@ -4,6 +4,8 @@ import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
 import type { Transaction } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import { BlockView } from './BlockView';
+import { makeBlockId } from './ids';
+import { QUERY_ACTION_META } from './inlineQuery';
 
 export const Doc = Node.create({
   name: 'doc',
@@ -16,21 +18,9 @@ export const TextNode = Node.create({
   group: 'inline',
 });
 
-let idCounter = 0;
-export function makeBlockId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    try {
-      return crypto.randomUUID();
-    } catch {
-      // fall through to fallback for non-secure contexts
-    }
-  }
-  idCounter += 1;
-  return `b-${Date.now().toString(36)}-${idCounter}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
 const normalizeKey = new PluginKey('endpaper-normalize');
 const foldKey = new PluginKey('endpaper-fold');
+const queryGuardKey = new PluginKey('endpaper-query-guard');
 
 const normalizePlugin = new Plugin({
   key: normalizeKey,
@@ -65,7 +55,7 @@ const normalizePlugin = new Plugin({
       const currentDepth = Number(attrs.depth) || 0;
       const depth = Math.max(0, Math.min(currentDepth, index === 0 ? 0 : previousDepth + 1));
 
-      if (!attrs.tag) {
+      if (!attrs.tag && attrs.kind !== 'query') {
         let markdownKind: string | null = null;
         let removeLength = 0;
         if (text.startsWith('# ') && text.length > 2) {
@@ -137,6 +127,41 @@ const foldPlugin = new Plugin({
   },
 });
 
+/**
+ * Query JSON is an implementation detail. Apart from the explicit block
+ * actions, a transaction may not rewrite a query block's text, drop the
+ * block, add one, or give it a tag. Structural edits such as indent and fold
+ * still pass through.
+ */
+const queryGuardPlugin = new Plugin({
+  key: queryGuardKey,
+  filterTransaction(tr, state) {
+    if (!tr.docChanged) return true;
+    if (tr.getMeta(QUERY_ACTION_META) === true) return true;
+    const snapshot = (doc: typeof state.doc) => {
+      const blocks = new Map<string, { text: string; tag: unknown }>();
+      doc.forEach((node) => {
+        if (node.attrs.kind === 'query') blocks.set(String(node.attrs.id), { text: node.textContent, tag: node.attrs.tag });
+      });
+      return blocks;
+    };
+    const before = snapshot(state.doc);
+    const after = snapshot(tr.doc);
+    if (after.size !== before.size) return false;
+    for (const [id, block] of before) {
+      const next = after.get(id);
+      if (!next || next.text !== block.text || next.tag !== null) return false;
+    }
+    return true;
+  },
+});
+
+function controlHasFocus(): boolean {
+  if (typeof document === 'undefined') return false;
+  const active = document.activeElement as HTMLElement | null;
+  return Boolean(active?.closest?.('input, select, textarea, button'));
+}
+
 function findTopBlock(editor: any): { node: any; pos: number } | null {
   const { $from } = editor.state.selection;
   if ($from.depth < 1) return null;
@@ -148,6 +173,7 @@ function findTopBlock(editor: any): { node: any; pos: number } | null {
 function finalizeTrailingTag(editor: any): boolean {
   const target = findTopBlock(editor);
   if (!target) return false;
+  if (target.node.attrs.kind === 'query') return false;
   if (target.node.attrs.tag) return false;
   if (!/(?:^|\s)#([\p{L}\p{N}_-]+)\s*$/u.test(target.node.textContent)) return false;
   editor.view.dispatch(editor.state.tr.setMeta('endpaperCommitTags', true));
@@ -173,6 +199,7 @@ function splitTopBlock(editor: any): boolean {
   const target = findTopBlock(editor);
   if (!target) return false;
   const { node, pos } = target;
+  if (node.attrs.kind === 'query') return false;
   const text: string = node.textContent;
   const offset: number = selection.$from.parentOffset;
   const before = text.slice(0, offset);
@@ -201,6 +228,7 @@ function removeEmptyBlock(editor: any): boolean {
   if (!selection.empty) return false;
   const target = findTopBlock(editor);
   if (!target) return false;
+  if (target.node.attrs.kind === 'query') return false;
   if (target.node.textContent !== '') return false;
   if (state.doc.childCount <= 1) return false;
   const { pos, node } = target;
@@ -243,22 +271,32 @@ export const BlockExtension = Node.create({
   addKeyboardShortcuts() {
     return {
       Enter: () => {
+        if (controlHasFocus()) return false;
+        const target = findTopBlock(this.editor);
+        if (target?.node.attrs.kind === 'query') return true;
         finalizeTrailingTag(this.editor);
         return splitTopBlock(this.editor);
       },
       Tab: () => {
+        if (controlHasFocus()) return false;
         finalizeTrailingTag(this.editor);
         return changeDepth(this.editor, 1);
       },
       'Shift-Tab': () => {
+        if (controlHasFocus()) return false;
         finalizeTrailingTag(this.editor);
         return changeDepth(this.editor, -1);
       },
-      Backspace: () => removeEmptyBlock(this.editor),
+      Backspace: () => {
+        if (controlHasFocus()) return false;
+        const target = findTopBlock(this.editor);
+        if (target?.node.attrs.kind === 'query') return true;
+        return removeEmptyBlock(this.editor);
+      },
     };
   },
 
   addProseMirrorPlugins() {
-    return [normalizePlugin, foldPlugin];
+    return [normalizePlugin, foldPlugin, queryGuardPlugin];
   },
 });

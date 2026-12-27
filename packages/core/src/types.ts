@@ -31,7 +31,16 @@ export interface SearchHit {
   snippet: string;
 }
 
-export type BlockKind = 'page' | 'paragraph' | 'heading' | 'bullet' | 'task';
+export interface InlineQuerySpec {
+  version: 1;
+  tag: string;
+  filter: string;
+  sort: string;
+  direction: 'asc' | 'desc';
+  limit: number;
+}
+
+export type BlockKind = 'page' | 'paragraph' | 'heading' | 'bullet' | 'task' | 'query';
 export type ContentBlockKind = Exclude<BlockKind, 'page'>;
 
 export interface EditorBlock {

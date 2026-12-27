@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./inline-query": {
+      "types": "./dist/inline-query.d.ts",
+      "import": "./dist/inline-query.js"
     }
   },
   "files": ["dist"],

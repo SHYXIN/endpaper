@@ -1,4 +1,5 @@
 import type { EditorBlock, EntityRecord, PageInfo, TagSchema } from './types.js';
+import { parseInlineQuery } from './inline-query.js';
 
 export interface ExportSnapshot {
   exportedAt: string;
@@ -17,6 +18,13 @@ function fieldSummary(entity: EntityRecord | undefined, tag: TagSchema | undefin
   return parts.length ? ` [${parts.join(', ')}]` : '';
 }
 
+function inlineQuerySummary(text: string): string {
+  const spec = parseInlineQuery(text);
+  if (!spec) return 'Inline query (invalid)';
+  const filter = spec.filter.trim() === '' ? '(none)' : JSON.stringify(spec.filter);
+  return `Inline query · #${spec.tag} · filter ${filter} · sort ${spec.sort} ${spec.direction} · limit ${spec.limit}`;
+}
+
 export function exportMarkdown(snapshot: ExportSnapshot): string {
   const tagBySlug = new Map(snapshot.tags.map((t) => [t.name, t]));
   const entityById = new Map(snapshot.entities.map((e) => [e.id, e]));
@@ -31,7 +39,9 @@ export function exportMarkdown(snapshot: ExportSnapshot): string {
       const tagSuffix = block.tag
         ? ` #${block.tag}${fieldSummary(entity, tagBySlug.get(block.tag))}`
         : '';
-      if (block.kind === 'heading') {
+      if (block.kind === 'query') {
+        lines.push(`${indent}> ${inlineQuerySummary(block.text)}`);
+      } else if (block.kind === 'heading') {
         lines.push(`${indent}## ${block.text}`);
       } else if (block.kind === 'paragraph') {
         lines.push(`${indent}${block.text}${tagSuffix}`);

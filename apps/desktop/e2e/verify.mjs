@@ -330,6 +330,206 @@ try {
     };
   });
 
+  await step('criterion 1d: inline view embeds live filtered entities, edits its spec and deletes its block', async () => {
+    const priorBlocks = nb.getPage('page-today').blocks.map(({ id, kind, text, tag, depth }) => ({ id, kind, text, tag, depth }));
+    const bookCount = nb.listEntities({ tag: 'book' }).length;
+    expect(bookCount === 4, `expected 4 seeded #book entities, got ${bookCount}`);
+
+    await page.locator('[data-testid="add-query"]').click();
+    const queryRow = await waitFor(
+      () => raw.prepare("SELECT id, kind, tag, text FROM blocks WHERE kind = 'query'").get(),
+      'inline view block was not saved',
+    );
+    const queryId = queryRow.id;
+    expect(queryRow.tag === null, `query block tag should be null, got ${queryRow.tag}`);
+    const defaultSpec = JSON.parse(queryRow.text);
+    expect(
+      defaultSpec.version === 1 &&
+        defaultSpec.tag === 'book' &&
+        defaultSpec.filter === '' &&
+        defaultSpec.sort === 'name' &&
+        defaultSpec.direction === 'asc' &&
+        defaultSpec.limit === 10,
+      `unexpected default inline query spec: ${queryRow.text}`,
+    );
+    const queryBlock = page.locator(`[data-testid="block-${queryId}"]`);
+    await queryBlock.waitFor();
+    expect((await queryBlock.getAttribute('data-depth')) === '0', 'new inline view should be a top-level block');
+    const inlineView = page.locator(`[data-testid="inline-query-${queryId}"]`);
+    await inlineView.waitFor();
+    const count = page.locator(`[data-testid="inline-query-count-${queryId}"]`);
+    const rows = page.locator(`[data-testid^="inline-query-row-${queryId}-"]`);
+    await waitFor(
+      async () => (await count.textContent())?.trim() === `${bookCount} results`,
+      'inline view count did not show all #book entities',
+    );
+    await waitFor(async () => (await rows.count()) === bookCount, `inline view should show ${bookCount} #book rows`);
+    for (const entity of nb.listEntities({ tag: 'book' })) {
+      await page.locator(`[data-testid="inline-query-row-${queryId}-${entity.id}"]`).waitFor();
+    }
+    expect(
+      (await page.locator(`[data-testid="query-edit-${queryId}"]`).getAttribute('contenteditable')) === 'false',
+      'inline view controls must be contentEditable=false',
+    );
+    expect(
+      !(await page.locator(`[data-testid="block-${queryId}"] .query-source`).isVisible()),
+      'query JSON source should be visually hidden',
+    );
+    const defaultViewText = (await inlineView.textContent()) ?? '';
+    expect(
+      !defaultViewText.includes('"version"') && !defaultViewText.includes('"direction"'),
+      `inline view exposed raw JSON: ${defaultViewText}`,
+    );
+    await shot('01d-inline-query-default.png');
+
+    // Edit the filter to Tolkien.
+    await page.locator(`[data-testid="query-edit-${queryId}"]`).click();
+    const filterInput = page.locator(`[data-testid="query-filter-${queryId}"]`);
+    await filterInput.waitFor();
+    await filterInput.fill('Tolkien');
+    await page.locator(`[data-testid="query-save-${queryId}"]`).click();
+    await waitFor(() => {
+      const row = raw.prepare('SELECT text FROM blocks WHERE id = ?').get(queryId);
+      return row && JSON.parse(row.text).filter === 'Tolkien';
+    }, 'inline query filter was not saved');
+    await waitFor(async () => (await rows.count()) === 1, 'Tolkien filter should show only one book');
+    await page.locator(`[data-testid="inline-query-row-${queryId}-book-hobbit"]`).waitFor();
+    expect((await count.textContent())?.trim() === '1 result', 'inline view count should be 1 result');
+    expect(((await inlineView.textContent()) ?? '').includes('The Hobbit'), 'filtered inline view should show The Hobbit');
+    await shot('01d-inline-query-tolkien.png');
+
+    // The open edit form and the inline view fit at 1440 and at the minimum 1024 width.
+    await page.locator(`[data-testid="query-edit-${queryId}"]`).click();
+    await filterInput.waitFor();
+    const originalViewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+    const resizeTo = async (width) => {
+      await page.setViewportSize({ width, height: 900 });
+      await waitFor(
+        async () => (await page.evaluate(() => window.innerWidth)) === width,
+        `window did not resize to ${width}px`,
+      );
+      await page.waitForTimeout(150);
+      const metrics = await page.evaluate((id) => {
+        const wrap = document.querySelector('.doc-wrap');
+        const block = document.querySelector(`[data-testid="inline-query-${id}"]`);
+        const rect = block.getBoundingClientRect();
+        return {
+          innerWidth: window.innerWidth,
+          wrapScroll: wrap.scrollWidth,
+          wrapClient: wrap.clientWidth,
+          left: rect.left,
+          right: rect.right,
+          docScroll: document.documentElement.scrollWidth,
+        };
+      }, queryId);
+      expect(
+        metrics.wrapScroll <= metrics.wrapClient + 1,
+        `document overflows horizontally at ${width}px: ${JSON.stringify(metrics)}`,
+      );
+      expect(
+        metrics.left >= 0 && metrics.right <= metrics.innerWidth + 1,
+        `inline view leaves the viewport at ${width}px: ${JSON.stringify(metrics)}`,
+      );
+      expect(metrics.docScroll <= metrics.innerWidth + 1, `page scrolls sideways at ${width}px: ${JSON.stringify(metrics)}`);
+    };
+    await resizeTo(1440);
+    await shot('01d-inline-query-form-1440.png');
+    await resizeTo(1024);
+    await shot('01d-inline-query-form-1024.png');
+    await page.setViewportSize(originalViewport);
+    await waitFor(
+      async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width,
+      'window did not return to its original width',
+    );
+    await page.locator(`[data-testid="query-cancel-${queryId}"]`).click();
+    await waitFor(async () => (await filterInput.count()) === 0, 'Cancel did not close the inline edit form');
+    expect(
+      JSON.parse(raw.prepare('SELECT text FROM blocks WHERE id = ?').get(queryId).text).filter === 'Tolkien',
+      'Cancel changed the saved filter',
+    );
+
+    // Editing an entity field in the existing FieldDialog changes whether it matches, live.
+    const before = readEntity('book-hobbit');
+    expect(before?.fields.author === 'J. R. R. Tolkien', `unexpected seeded author: ${before?.fields.author}`);
+    await page.locator(`[data-testid="inline-query-row-${queryId}-book-hobbit"]`).click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'visible' });
+    const dialogAuthor = page.locator('[data-testid="field-dialog"] input[data-field="author"]');
+    expect((await dialogAuthor.inputValue()) === before.fields.author, 'field dialog did not open from the inline row');
+    await dialogAuthor.fill('No Longer Matches');
+    await page.locator('[data-testid="field-save"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'hidden' });
+    await waitFor(() => readEntity('book-hobbit')?.fields.author === 'No Longer Matches', 'author edit was not saved');
+    await waitFor(
+      async () => (await rows.count()) === 0,
+      'inline view did not drop the edited entity that no longer matches',
+    );
+    await page.locator(`[data-testid="inline-query-empty-${queryId}"]`).waitFor();
+    expect((await count.textContent())?.trim() === '0 results', 'inline view count should be 0 results after the entity stops matching');
+    expect(
+      ((await inlineView.textContent()) ?? '').includes('No matching #book entities.'),
+      'inline view should show its empty state',
+    );
+    await shot('01d-inline-query-empty.png');
+
+    // Restore the author through the document chip dialog and watch the embedded result come back.
+    await page.locator('[data-testid="chip-book-hobbit-author"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'visible' });
+    const restoreAuthor = page.locator('[data-testid="field-dialog"] input[data-field="author"]');
+    expect((await restoreAuthor.inputValue()) === 'No Longer Matches', 'dialog did not load the edited author');
+    await restoreAuthor.fill(before.fields.author);
+    await page.locator('[data-testid="field-save"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'hidden' });
+    await waitFor(
+      () => JSON.stringify(readEntity('book-hobbit')?.fields) === JSON.stringify(before.fields),
+      'author was not restored exactly',
+    );
+    await waitFor(async () => (await rows.count()) === 1, 'inline view did not bring the restored entity back');
+    await page.locator(`[data-testid="inline-query-row-${queryId}-book-hobbit"]`).waitFor();
+    expect((await count.textContent())?.trim() === '1 result', 'inline view count should return to 1 result');
+
+    const exportedMarkdown = nb.exportMarkdown();
+    expect(
+      exportedMarkdown.includes('> Inline query · #book · filter "Tolkien" · sort name asc · limit 10'),
+      'Markdown export missing the inline query summary',
+    );
+    expect(!exportedMarkdown.includes('"version":1'), 'Markdown export leaked query JSON');
+    const exportedJson = JSON.parse(nb.exportJSON());
+    const exportedQuery = exportedJson.pages
+      .find((candidate) => candidate.id === 'page-today')
+      .blocks.find((block) => block.id === queryId);
+    expect(
+      exportedQuery?.kind === 'query' &&
+        exportedQuery.tag === null &&
+        JSON.parse(exportedQuery.text).filter === 'Tolkien',
+      'JSON export did not keep the stored query block',
+    );
+
+    await page.locator(`[data-testid="query-remove-${queryId}"]`).click();
+    await waitFor(
+      () => !raw.prepare("SELECT id FROM blocks WHERE kind = 'query'").get(),
+      'query block was not deleted from the database',
+    );
+    await waitFor(async () => (await queryBlock.count()) === 0, 'query block did not leave the document');
+    await waitFor(async () => (await page.locator('.blk-query').count()) === 0, 'inline view wrapper is still present');
+    const afterBlocks = nb.getPage('page-today').blocks.map(({ id, kind, text, tag, depth }) => ({ id, kind, text, tag, depth }));
+    expect(JSON.stringify(afterBlocks) === JSON.stringify(priorBlocks), 'deleting the inline view changed the prior blocks');
+    expect((await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'view left page-today after deleting the inline view');
+    expect((await page.locator('[data-testid="document-view"]').count()) === 1, 'view is not on the document after deleting the inline view');
+    await waitFor(
+      async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved',
+      'save status did not settle after deleting the inline view',
+    );
+    await shot('01d-inline-query-removed.png');
+    return {
+      queryId,
+      defaultCount: bookCount,
+      filteredRows: 1,
+      liveUpdate: '0 results then 1 result',
+      markdown: 'inline query summary',
+      blocksRestored: afterBlocks.length,
+    };
+  });
+
   let outlineId = null;
   let childId = null;
   let duneId = null;

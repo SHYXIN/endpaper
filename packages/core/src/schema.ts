@@ -30,7 +30,7 @@ export const DEFAULT_TAGS: TagSchema[] = [
   },
 ];
 
-export const BLOCK_KINDS = ['paragraph', 'heading', 'bullet', 'task'] as const;
+export const BLOCK_KINDS = ['paragraph', 'heading', 'bullet', 'task', 'query'] as const;
 export const FIELD_TYPES = ['text', 'number', 'choice', 'rating', 'checkbox'] as const;
 
 export function emptyTagSchema(name: string): TagSchema {

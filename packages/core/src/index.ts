@@ -14,4 +14,5 @@ export { openDatabase, migrate, README_ROWS } from './db.js';
 export { deriveSyncKey, snapshotHash, encryptSnapshot, decryptSnapshot } from './sync.js';
 export { mergeSnapshots, type SnapshotMergeResult } from './sync-merge.js';
 export { exportMarkdown, exportJson } from './export.js';
+export { parseInlineQuery, runInlineQuery, INLINE_QUERY_DEFAULT_LIMIT, INLINE_QUERY_MAX_LIMIT } from './inline-query.js';
 export type * from './types.js';

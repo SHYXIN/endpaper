@@ -207,6 +207,30 @@ const zh: Record<string, string> = {
   'Open #{tag}': '打开 #{tag}',
   '{label}: {value} of 5': '{label}：{value} / 5',
   'Edit fields': '编辑字段',
+
+  // Inline views
+  '＋ Inline view': '＋ 内联视图',
+  'Insert an inline view of tagged entities': '插入已标记实体的内联视图',
+  'Add a tag first to insert an inline view': '请先添加标签，再插入内联视图',
+  'Inline view': '内联视图',
+  'Edit inline view': '编辑内联视图',
+  'Remove inline view': '移除内联视图',
+  Edit: '编辑',
+  result: '条结果',
+  results: '条结果',
+  Filter: '筛选',
+  Sort: '排序',
+  Limit: '上限',
+  Any: '任意',
+  Tag: '标签',
+  Direction: '方向',
+  Ascending: '升序',
+  Descending: '降序',
+  'Unknown tag #{tag}.': '未知标签 #{tag}。',
+  'No matching #{tag} entities.': '没有匹配的 #{tag} 实体。',
+  'Could not read this inline view.': '无法读取此内联视图。',
+  'Inline results for #{tag}': '#{tag} 的内联结果',
+  'Edit {name}': '编辑 {name}',
 };
 
 export function languageLocale(language: Language): string {

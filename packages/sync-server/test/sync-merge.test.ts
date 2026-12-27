@@ -138,4 +138,26 @@ describe('three-way snapshot merge', () => {
     expect(result.conflicts.some((line) => line.includes('op_log'))).toBe(true);
     expect(withOp.notebookId).toBe('merge-nb');
   });
+
+  it('merges a query block text change as a plain string and keeps its kind and null tag', () => {
+    const querySpec = (filter: string): string =>
+      JSON.stringify({ version: 1, tag: 'book', filter, sort: 'name', direction: 'asc', limit: 10 });
+    const blocks = nb.getPage('page-today').blocks.map(({ id, kind, text, tag, depth }) => ({ id, kind, text, tag, depth }));
+    blocks.push({ id: 'b-inline-books', kind: 'query', tag: null, depth: 0, text: querySpec('') });
+    nb.savePage('page-today', blocks);
+    const start = nb.exportSyncSnapshot('merge-nb');
+
+    const local = clone(start);
+    const remote = clone(start);
+    local.blocks.find((block) => block.id === 'b-inline-books')!.text = querySpec('Tolkien');
+    remote.entities.find((entity) => entity.id === 'book-hobbit')!.fields.rating = 5;
+    const result = mergeSnapshots(start, local, remote);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const mergedBlock = result.snapshot.blocks.find((block) => block.id === 'b-inline-books')!;
+    expect(mergedBlock.kind).toBe('query');
+    expect(mergedBlock.tag).toBeNull();
+    expect(mergedBlock.text).toBe(querySpec('Tolkien'));
+    expect(result.snapshot.entities.find((entity) => entity.id === 'book-hobbit')?.fields.rating).toBe(5);
+  });
 });

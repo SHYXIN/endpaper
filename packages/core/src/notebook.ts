@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { openDatabase } from './db.js';
 import { exportJson, exportMarkdown, type ExportSnapshot } from './export.js';
+import { parseInlineQuery } from './inline-query.js';
 import { configureSync, disableSync, getSyncConfigView, setSyncAutoSync, syncNow } from './sync.js';
 import {
   BLOCK_KINDS,
@@ -574,7 +575,7 @@ export class Notebook {
               snippet,
             });
           }
-        } else if (row.kind !== 'page' && row.text.toLowerCase().includes(lower)) {
+        } else if (row.kind !== 'page' && row.kind !== 'query' && row.text.toLowerCase().includes(lower)) {
           blockHits.push({
             kind: 'block',
             id: row.id,
@@ -722,6 +723,12 @@ export class Notebook {
       depth = Math.min(depth, previousDepth + 1);
       previousDepth = depth;
       const tag = raw.tag ? normalizeTagName(raw.tag) : null;
+      if (kind === 'query') {
+        if (tag) throw new Error(`Query block ${id} cannot have a tag`);
+        const spec = parseInlineQuery(String(raw.text ?? ''));
+        if (!spec) throw new Error(`Invalid inline query in block ${id}`);
+        return { id, kind, text: JSON.stringify(spec), tag: null, depth };
+      }
       return { id, kind, text: String(raw.text ?? ''), tag, depth };
     });
   }

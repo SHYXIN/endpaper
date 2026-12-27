@@ -34,7 +34,7 @@ Captured on 2026-12-27 at commit `a995ba0` before starting the parity work:
 ### P0: daily core
 
 - [x] **P0-01 Global search.** A real input searches page titles, block text, entity names, and field values across the notebook. Results navigate to the page and block. Keyboard users can choose a result and dismiss the panel. Evidence: `packages/core/test/core.test.ts` search cases, E2E criterion 1c, README What works. Verified 2026-12-27 with `pnpm typecheck`, 45 unit tests, 13 E2E checks, 0 console errors.
-- [ ] **P0-02 Inline queries.** A document block embeds a filtered view of entities. Editing an entity updates the embedded result. Users can insert, edit, and delete the block.
+- [x] **P0-02 Inline queries.** A document block embeds a filtered view of entities. Editing an entity updates the embedded result. Users can insert, edit, and delete the block. Evidence: 10 core tests in `packages/core/test/inline-query.test.ts`, E2E criterion 1d, README What works. Verified 2026-12-27 with `pnpm typecheck`, 56 unit tests, 14 E2E checks, 0 console errors.
 - [ ] **P0-03 Saved views.** A tag can keep more than one table or board view with its own filter, sort, and visible columns. The view list survives restart.
 - [ ] **P0-04 Links, mentions, backlinks.** Pages can link to other pages. Typing `@` mentions a page or entity. Linked pages show what points to them.
 - [ ] **P0-05 Attachments.** Image and file blocks can be inserted, previewed, renamed, and opened from the local notebook.
