@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { Notebook, fieldsForTagChange } from '@endpaper/core';
+import { Notebook, deriveSyncKey, encryptSnapshot, fieldsForTagChange } from '@endpaper/core';
 import { _electron as electron } from 'playwright';
 
 const require = createRequire(import.meta.url);
@@ -28,6 +28,7 @@ env.ENDPAPER_DISABLE_EXTERNAL_OPEN = '1';
 
 const results = [];
 const consoleErrors = [];
+const expectedConsoleErrors = [];
 const shots = [];
 let mcpClient = null;
 let mcpTransport = null;
@@ -184,12 +185,16 @@ function tinyPng(width, height) {
   ]);
 }
 
-function startSyncServer(dataFile, token) {
+function startSyncServer(dataFile, token, extraArgs = []) {
   return new Promise((resolve, reject) => {
     const cli = path.resolve(appRoot, '../../packages/sync-server/dist/cli.js');
-    const child = spawn(process.execPath, [cli, '--port', '0', '--data', dataFile, '--token', token], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    const child = spawn(
+      process.execPath,
+      [cli, '--port', '0', '--data', dataFile, ...(token ? ['--token', token] : []), ...extraArgs],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => {
@@ -5570,12 +5575,414 @@ try {
     }
   });
 
+  await step('accounts: real accounts UI drives registration, claims, invitations, viewer and editor access, and the last-owner guard', async () => {
+    const accountsData = path.join(tmp, 'sync-accounts.sqlite');
+    const server = await startSyncServer(accountsData, null, ['--accounts']);
+    const notebookId = 'e2e-accounts-nb';
+    const ownerName = 'e2e-owner';
+    const viewerName = 'e2e-viewer';
+    const ownerPassword = 'owner account pass 123';
+    const viewerPassword = 'viewer account pass 456';
+    const accountsPassphrase = 'accounts e2e passphrase';
+    let childWindowId = null;
+    let childPage = null;
+    let syncDb = null;
+
+    const accountsCall = async (pathname, options = {}) => {
+      const headers = {};
+      if (options.token) headers.authorization = `Bearer ${options.token}`;
+      if (options.body !== undefined) headers['content-type'] = 'application/json';
+      const response = await fetch(`${server.url}${pathname}`, {
+        method: options.method || 'GET',
+        headers,
+        body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      });
+      const text = await response.text();
+      let body = null;
+      try {
+        body = text ? JSON.parse(text) : null;
+      } catch {}
+      return { status: response.status, body, text };
+    };
+
+    const tokenFromUi = async () => {
+      const value = await childPage.locator('[data-testid="session-token"]').inputValue();
+      const stored = await childPage.evaluate(() => window.localStorage.getItem('endpaper.syncAccountToken'));
+      expect(value.length >= 32 && value === stored, 'the session token field and localStorage should contain the same session token');
+      return value;
+    };
+
+    const setChildWidth = async (width) => {
+      // Windows applies a one-pixel rounding step to setContentSize. Adjust from
+      // the measured inner width so the layout check really runs at 1024 or 1440.
+      let requestedWidth = width - 1;
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        await electronApp.evaluate(({ BrowserWindow }, args) => {
+          const win = BrowserWindow.fromId(args.id);
+          if (!win || win.isDestroyed()) throw new Error('accounts window is gone');
+          win.setContentSize(args.width, 900);
+        }, { id: childWindowId, width: requestedWidth });
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        const current = await childPage.evaluate(() => window.innerWidth);
+        if (current === width) return;
+        requestedWidth -= current - width;
+      }
+      const actual = await childPage.evaluate(() => window.innerWidth);
+      expect(actual === width, `accounts window did not resize to ${width}: actual ${actual}`);
+    };
+
+    const assertLayout = async (width, label) => {
+      const metrics = await childPage.evaluate(() => {
+        const visible = (element) => {
+          const style = getComputedStyle(element);
+          const rect = element.getBoundingClientRect();
+          return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+        };
+        const elements = Array.from(document.querySelectorAll('main [data-testid], main button, main input, main select')).filter(visible);
+        const outside = Array.from(new Set(elements.filter((element) => {
+          const rect = element.getBoundingClientRect();
+          return rect.left < -1 || rect.right > window.innerWidth + 1;
+        }).map((element) => element.getAttribute('data-testid') || element.id || element.tagName)));
+        return {
+          width: window.innerWidth,
+          documentWidth: document.documentElement.scrollWidth,
+          bodyWidth: document.body.scrollWidth,
+          outside,
+        };
+      });
+      expect(metrics.width === width, `${label} viewport width is ${metrics.width}, expected ${width}`);
+      expect(metrics.documentWidth <= width + 1 && metrics.bodyWidth <= width + 1, `${label} has horizontal overflow: ${JSON.stringify(metrics)}`);
+      expect(metrics.outside.length === 0, `${label} has controls outside the viewport: ${metrics.outside.join(', ')}`);
+      return metrics;
+    };
+
+    try {
+      const windowPromise = electronApp.waitForEvent('window');
+      childWindowId = await electronApp.evaluate(({ BrowserWindow }, args) => {
+        const win = new BrowserWindow({
+          width: 1440,
+          height: 960,
+          useContentSize: true,
+          show: true,
+          backgroundColor: '#f3ede1',
+          webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true },
+        });
+        globalThis.__endpaperAccountsWindow = win;
+        win.loadURL(args.url).catch((error) => console.error(error));
+        return win.id;
+      }, { url: `${server.url}/ui` });
+      childPage = await windowPromise;
+      childPage.setDefaultTimeout(15000);
+      childPage.on('pageerror', (error) => consoleErrors.push(`accounts pageerror: ${error}`));
+      childPage.on('console', (message) => {
+        if (message.type() !== 'error') return;
+        const text = message.text();
+        if (text.includes('Failed to load resource: the server responded with a status of 409 (Conflict)')) {
+          expectedConsoleErrors.push(`accounts expected 409: ${text}`);
+          return;
+        }
+        consoleErrors.push(`accounts console: ${text}`);
+      });
+      await childPage.waitForSelector('[data-testid="register-submit"]', { timeout: 20000 });
+      await childPage.bringToFront();
+
+      await setChildWidth(1024);
+      await assertLayout(1024, 'accounts sign-in screen at 1024');
+      await setChildWidth(1440);
+      await assertLayout(1440, 'accounts sign-in screen at 1440');
+
+      await childPage.locator('[data-testid="register-username"]').fill(ownerName);
+      await childPage.locator('[data-testid="register-password"]').fill(ownerPassword);
+      await childPage.locator('[data-testid="register-submit"]').click();
+      await waitFor(
+        async () => (await childPage.locator('[data-testid="signed-in-username"]').textContent())?.trim() === ownerName,
+        'owner registration did not open the accounts workspace',
+      );
+      const ownerToken = await tokenFromUi();
+      const ownerMe = await accountsCall('/api/me', { token: ownerToken });
+      expect(ownerMe.status === 200 && ownerMe.body.user.username === ownerName, `owner /api/me failed: ${ownerMe.text}`);
+      const ownerId = ownerMe.body.user.id;
+
+      await childPage.locator('[data-testid="claim-notebook-id"]').fill(notebookId);
+      await childPage.locator('[data-testid="claim-submit"]').click();
+      await waitFor(
+        async () => (await childPage.locator('[data-testid="selected-notebook-id"]').textContent())?.trim() === notebookId,
+        'claim did not select the new notebook',
+      );
+      await childPage.locator(`[data-testid="member-row-${ownerId}"]`).waitFor();
+      expect(
+        (await childPage.locator(`[data-testid="member-role-${ownerId}"]`).inputValue()) === 'owner',
+        'claimed notebook did not show the owner role',
+      );
+
+      await childPage.locator('[data-testid="invite-role"]').selectOption('viewer');
+      await childPage.locator('[data-testid="invite-create"]').click();
+      await childPage.locator('[data-testid="invite-result"]').waitFor({ state: 'visible' });
+      const inviteCode = await childPage.locator('[data-testid="invite-code"]').inputValue();
+      expect(inviteCode.length >= 20, `invitation code is too short: ${inviteCode}`);
+
+      await childPage.bringToFront();
+      await childPage.locator('[data-testid="invite-copy"]').click();
+      await waitFor(
+        async () => (await childPage.locator('[data-testid="accounts-status"]').textContent())?.includes('Invitation code copied.'),
+        'copy invitation code did not report success',
+      );
+      const copySelection = await childPage.evaluate(() => {
+        const input = document.getElementById('invite-code');
+        return { value: input.value, start: input.selectionStart, end: input.selectionEnd };
+      });
+      expect(
+        copySelection.value === inviteCode && copySelection.start === 0 && copySelection.end === inviteCode.length,
+        `copy action did not leave the invitation code selected: ${JSON.stringify(copySelection)}`,
+      );
+
+      await setChildWidth(1024);
+      await assertLayout(1024, 'owner workspace with invitation at 1024');
+      await setChildWidth(1440);
+      await assertLayout(1440, 'owner workspace with invitation at 1440');
+
+      await childPage.locator('[data-testid="logout"]').click();
+      await childPage.locator('[data-testid="register-submit"]').waitFor({ state: 'visible' });
+      await waitFor(
+        async () => (await childPage.evaluate(() => window.localStorage.getItem('endpaper.syncAccountToken'))) === null,
+        'owner sign-out did not clear the local session token',
+      );
+      expect((await accountsCall('/api/me', { token: ownerToken })).status === 401, 'sign-out did not revoke the old owner session');
+
+      await childPage.locator('[data-testid="register-username"]').fill(viewerName);
+      await childPage.locator('[data-testid="register-password"]').fill(viewerPassword);
+      await childPage.locator('[data-testid="register-submit"]').click();
+      await waitFor(
+        async () => (await childPage.locator('[data-testid="signed-in-username"]').textContent())?.trim() === viewerName,
+        'viewer registration did not open the accounts workspace',
+      );
+      const viewerToken = await tokenFromUi();
+      const viewerMe = await accountsCall('/api/me', { token: viewerToken });
+      expect(viewerMe.status === 200 && viewerMe.body.user.username === viewerName, `viewer /api/me failed: ${viewerMe.text}`);
+      const viewerId = viewerMe.body.user.id;
+
+      await childPage.locator('[data-testid="invite-accept-code"]').fill(inviteCode);
+      await childPage.locator('[data-testid="invite-accept-submit"]').click();
+      await waitFor(
+        async () => (await childPage.locator('[data-testid="selected-notebook-id"]').textContent())?.trim() === notebookId,
+        'accepting the invitation did not open the notebook',
+      );
+      await childPage.locator(`[data-testid="member-row-${viewerId}"]`).waitFor();
+      await waitFor(
+        async () => (await childPage.locator(`[data-testid="member-role-${viewerId}"]`).inputValue()) === 'viewer',
+        'viewer UI did not show the invited viewer role',
+      );
+      expect(
+        (await childPage.locator(`[data-testid="member-role-${ownerId}"]`).inputValue()) === 'owner',
+        'viewer UI did not show the other member as owner',
+      );
+      expect(
+        (await childPage.locator(`[data-testid="member-save-${viewerId}"]`).count()) === 0,
+        'a viewer should not see owner role-management controls',
+      );
+
+      const viewerMembership = await accountsCall('/api/me', { token: viewerToken });
+      expect(
+        viewerMembership.body.memberships.some((membership) => membership.notebookId === notebookId && membership.role === 'viewer'),
+        `viewer membership mismatch: ${viewerMembership.text}`,
+      );
+      const viewerGet = await accountsCall(`/v1/notebooks/${notebookId}`, { token: viewerToken });
+      expect(viewerGet.status === 200 && viewerGet.body.revision === 0, `viewer GET should succeed at revision 0: ${viewerGet.text}`);
+      const accountsEnvelope = encryptSnapshot(
+        nb.exportSyncSnapshot(notebookId),
+        deriveSyncKey(accountsPassphrase, notebookId),
+        notebookId,
+      );
+      const putBody = { baseRevision: 0, deviceId: 'e2e-accounts-device', envelope: accountsEnvelope };
+      const viewerPut = await accountsCall(`/v1/notebooks/${notebookId}`, { method: 'PUT', token: viewerToken, body: putBody });
+      expect(viewerPut.status === 403, `viewer PUT should be forbidden: ${viewerPut.text}`);
+      const afterViewerPut = await accountsCall(`/v1/notebooks/${notebookId}`, { token: viewerToken });
+      expect(afterViewerPut.body.revision === 0, 'viewer PUT changed the stored revision');
+
+      await childPage.locator('[data-testid="logout"]').click();
+      await childPage.locator('[data-testid="register-submit"]').waitFor({ state: 'visible' });
+      await childPage.locator('[data-testid="login-username"]').fill(ownerName);
+      await childPage.locator('[data-testid="login-password"]').fill(ownerPassword);
+      await childPage.locator('[data-testid="login-submit"]').click();
+      await waitFor(
+        async () => (await childPage.locator('[data-testid="signed-in-username"]').textContent())?.trim() === ownerName,
+        'owner sign-in did not open the accounts workspace',
+      );
+      const ownerToken2 = await tokenFromUi();
+      expect(ownerToken2 !== ownerToken, 'signing in again should create a fresh session token');
+      await waitFor(
+        async () => (await childPage.locator('[data-testid="selected-notebook-id"]').textContent())?.trim() === notebookId,
+        'signing back in did not select the owned notebook',
+      );
+      await waitFor(
+        async () => (await childPage.locator(`[data-testid="member-role-${viewerId}"]`).inputValue()) === 'viewer',
+        'owner UI did not load the viewer member after sign-in',
+      );
+
+      await childPage.locator(`[data-testid="member-role-${viewerId}"]`).selectOption('editor');
+      await childPage.locator(`[data-testid="member-save-${viewerId}"]`).click();
+      await waitFor(
+        async () => (await childPage.locator('[data-testid="accounts-status"]').textContent())?.includes(`Saved ${viewerName} as editor.`),
+        'owner role change did not report success',
+      );
+      await waitFor(
+        async () => (await childPage.locator(`[data-testid="member-role-${viewerId}"]`).inputValue()) === 'editor',
+        'owner UI did not show the promoted editor role',
+      );
+      const ownerMembers = await accountsCall(`/api/notebooks/${notebookId}/members`, { token: ownerToken2 });
+      expect(
+        ownerMembers.status === 200 && ownerMembers.body.members.find((member) => member.userId === viewerId)?.role === 'editor',
+        `owner members API did not show the editor role: ${ownerMembers.text}`,
+      );
+
+      await setChildWidth(1024);
+      await assertLayout(1024, 'owner workspace with two members at 1024');
+      await setChildWidth(1440);
+      await assertLayout(1440, 'owner workspace with two members at 1440');
+
+      const viewerLogin = await accountsCall('/api/login', {
+        method: 'POST',
+        body: { username: viewerName, password: viewerPassword },
+      });
+      expect(viewerLogin.status === 200, `viewer API login failed: ${viewerLogin.text}`);
+      const editorToken = viewerLogin.body.token;
+      const editorPut = await accountsCall(`/v1/notebooks/${notebookId}`, {
+        method: 'PUT',
+        token: editorToken,
+        body: putBody,
+      });
+      expect(editorPut.status === 201 && editorPut.body.revision === 1, `editor PUT should succeed: ${editorPut.text}`);
+      const editorLatest = await accountsCall(`/v1/notebooks/${notebookId}/latest`, { token: editorToken });
+      expect(
+        editorLatest.status === 200 && editorLatest.body.revision === 1 && editorLatest.body.envelope.alg === 'aes-256-gcm',
+        `editor GET of the uploaded envelope failed: ${editorLatest.text}`,
+      );
+
+      await childPage.locator(`[data-testid="member-role-${ownerId}"]`).selectOption('viewer');
+      await childPage.locator(`[data-testid="member-save-${ownerId}"]`).click();
+      await childPage.locator('[data-testid="accounts-error"]').waitFor({ state: 'visible' });
+      const lastOwnerError = (await childPage.locator('[data-testid="accounts-error"]').textContent())?.trim() ?? '';
+      expect(lastOwnerError.includes('at least one owner'), `last-owner demote error did not reach the UI: ${lastOwnerError}`);
+      await waitFor(
+        async () => expectedConsoleErrors.length === 1,
+        `the intentional last-owner conflict should produce exactly one expected network console entry, got ${expectedConsoleErrors.length}`,
+      );
+      const directDemote = await accountsCall(`/api/notebooks/${notebookId}/members/${ownerId}`, {
+        method: 'PATCH',
+        token: ownerToken2,
+        body: { role: 'viewer' },
+      });
+      expect(
+        directDemote.status === 409 && directDemote.body.message.includes('at least one owner'),
+        `last-owner demote should return 409: ${directDemote.text}`,
+      );
+      const ownerMembersAfter = await accountsCall(`/api/notebooks/${notebookId}/members`, { token: ownerToken2 });
+      expect(
+        ownerMembersAfter.body.members.find((member) => member.userId === ownerId)?.role === 'owner',
+        'the last-owner guard did not leave the owner role in place',
+      );
+
+      syncDb = new DatabaseSync(accountsData);
+      syncDb.exec('PRAGMA busy_timeout = 5000;');
+      const memberRows = syncDb
+        .prepare('SELECT user_id, role FROM notebook_members WHERE notebook_id = ? ORDER BY role')
+        .all(notebookId);
+      const rolesByUser = Object.fromEntries(memberRows.map((row) => [row.user_id, row.role]));
+      expect(memberRows.length === 2 && rolesByUser[ownerId] === 'owner' && rolesByUser[viewerId] === 'editor', `stored membership mismatch: ${JSON.stringify(memberRows)}`);
+      const invitationRows = syncDb
+        .prepare('SELECT id, accepted_by, accepted_at, token_hash FROM invitations WHERE notebook_id = ?')
+        .all(notebookId);
+      expect(
+        invitationRows.length === 1 && invitationRows[0].accepted_by === viewerId && Boolean(invitationRows[0].accepted_at),
+        `stored invitation mismatch: ${JSON.stringify(invitationRows)}`,
+      );
+      expect(!JSON.stringify(invitationRows).includes(inviteCode), 'the plaintext invitation code was stored');
+      const userRows = syncDb.prepare('SELECT username, password_hash, password_salt FROM users').all();
+      expect(userRows.length === 2, `user count=${userRows.length}`);
+      expect(
+        userRows.every((row) => /^[0-9a-f]{128}$/.test(row.password_hash) && /^[0-9a-f]{32}$/.test(row.password_salt)),
+        'password hashes or salts are not stored as expected',
+      );
+      const userText = JSON.stringify(userRows);
+      expect(!userText.includes(ownerPassword) && !userText.includes(viewerPassword), 'a password was stored in plaintext');
+      const sessionRows = syncDb.prepare('SELECT token_hash FROM sessions').all();
+      const sessionText = JSON.stringify(sessionRows);
+      expect(sessionRows.every((row) => /^[0-9a-f]{64}$/.test(row.token_hash)), 'session tokens are not stored as SHA-256 hashes');
+      expect(
+        ![ownerToken2, viewerToken, editorToken].some((token) => sessionText.includes(token)),
+        'a plaintext session token was stored',
+      );
+
+      await childPage.locator(`[data-testid="member-remove-${viewerId}"]`).click();
+      await waitFor(
+        async () => (await childPage.locator(`[data-testid="member-row-${viewerId}"]`).count()) === 0,
+        'owner removal did not clear the member row from the UI',
+      );
+      const remainingMembers = await accountsCall(`/api/notebooks/${notebookId}/members`, { token: ownerToken2 });
+      expect(
+        remainingMembers.status === 200 &&
+          remainingMembers.body.members.length === 1 &&
+          remainingMembers.body.members[0].userId === ownerId &&
+          remainingMembers.body.members[0].role === 'owner',
+        `owner UI removal did not leave only the owner: ${remainingMembers.text}`,
+      );
+      const removedEditorAccess = await accountsCall(`/v1/notebooks/${notebookId}`, { token: editorToken });
+      expect(removedEditorAccess.status === 403, `a removed editor should lose v1 access: ${removedEditorAccess.text}`);
+      const remainingRows = syncDb
+        .prepare('SELECT user_id, role FROM notebook_members WHERE notebook_id = ?')
+        .all(notebookId);
+      expect(
+        remainingRows.length === 1 && remainingRows[0].user_id === ownerId && remainingRows[0].role === 'owner',
+        `owner UI removal did not persist: ${JSON.stringify(remainingRows)}`,
+      );
+
+      return {
+        serverUrl: server.url,
+        notebookId,
+        owner: { id: ownerId, username: ownerName },
+        viewer: { id: viewerId, username: viewerName },
+        invitationRole: 'viewer',
+        copyActionReported: true,
+        copyCodeSelected: true,
+        roles: { afterInvitation: 'owner/viewer', afterOwnerChange: 'owner/editor' },
+        viewerGetStatus: viewerGet.status,
+        viewerPutStatus: viewerPut.status,
+        editorPutStatus: editorPut.status,
+        editorRevision: editorPut.body.revision,
+        lastOwnerUiError: lastOwnerError,
+        lastOwnerApiStatus: directDemote.status,
+        removedEditorUi: true,
+        removedEditorV1Status: removedEditorAccess.status,
+        layoutWidths: [1024, 1440],
+      };
+    } finally {
+      try {
+        if (childPage) await childPage.close();
+      } catch {}
+      if (childWindowId !== null) {
+        try {
+          await electronApp.evaluate(({ BrowserWindow }, id) => {
+            const win = BrowserWindow.fromId(id);
+            if (win && !win.isDestroyed()) win.close();
+          }, childWindowId);
+        } catch {}
+      }
+      try {
+        syncDb?.close();
+      } catch {}
+      try {
+        server.child.kill();
+      } catch {}
+    }
+  });
+
   const failed = results.filter((r) => !r.ok);
   const meaningfulConsoleErrors = consoleErrors.filter((e) => !/favicon/i.test(e));
   const summary = {
     passed: results.length - failed.length,
     failed: failed.length,
     consoleErrors: meaningfulConsoleErrors,
+    expectedConsoleErrors,
     notebookPath,
     artifacts: shots,
     results,

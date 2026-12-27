@@ -53,7 +53,7 @@ Captured on 2026-12-27 at commit `a995ba0` before starting the parity work:
 
 ### P2: collaboration and platform
 
-- [ ] **P2-01 Accounts and permissions.** The sync server has users, invitations, and per-notebook roles with a UI.
+- [x] **P2-01 Accounts and permissions.** The sync server has users, invitations, and per-notebook roles with a UI. Evidence: 9 new sync-server account tests in `packages/sync-server/test/accounts.test.ts`, real Electron E2E check 29, README Accounts and roles. Verified 2026-12-27 with `pnpm typecheck`, 179 unit tests, 29 E2E checks, 0 unexpected console errors. Accounts are opt-in with `--accounts`; passwords and tokens are hashed, invitations are single-use, viewer/editor/owner roles gate `/v1`, the last owner is protected, and legacy tokens still work.
 - [ ] **P2-02 Sharing.** A notebook can be shared through a link with read-only or edit access.
 - [ ] **P2-03 Comments and live collaboration.** Comments and real-time multi-user editing exist without exposing plaintext to the server.
 - [ ] **P2-04 Web and mobile clients.** The notebook is reachable outside the Windows desktop app.

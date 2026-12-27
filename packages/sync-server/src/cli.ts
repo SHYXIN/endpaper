@@ -6,9 +6,11 @@ function usage(): string {
   return [
     'Usage: endpaper-sync [--port 8787] [--host 127.0.0.1] [--data ./endpaper-sync.sqlite]',
     '                     [--token <token>] [--tokens <tokens.json>] [--cert <cert.pem> --key <key.pem>]',
+    '                     [--accounts]',
     '',
     'Environment: ENDPAPER_SYNC_TOKEN sets the optional bearer token.',
     'Tokens file format: {"token": "*"} or {"token": ["notebook-id", ...]}',
+    'Accounts: --accounts enables users, sessions, invitations, per-notebook roles, and the UI at /ui.',
   ].join('\n');
 }
 
@@ -20,6 +22,7 @@ interface Options {
   tokensFile?: string;
   cert?: string;
   key?: string;
+  accounts: boolean;
 }
 
 function parseArgs(argv: string[]): Options | null {
@@ -28,6 +31,7 @@ function parseArgs(argv: string[]): Options | null {
     host: '127.0.0.1',
     data: './endpaper-sync.sqlite',
     token: process.env.ENDPAPER_SYNC_TOKEN,
+    accounts: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -48,6 +52,7 @@ function parseArgs(argv: string[]): Options | null {
     else if (arg === '--tokens') options.tokensFile = take();
     else if (arg === '--cert') options.cert = take();
     else if (arg === '--key') options.key = take();
+    else if (arg === '--accounts') options.accounts = true;
     else throw new Error(`Unknown argument: ${arg}`);
   }
   return options;
@@ -102,6 +107,7 @@ async function main(): Promise<void> {
       host: options.host,
       port: options.port,
       token: options.token,
+      accounts: options.accounts,
       ...(options.tokensFile ? { tokens: loadTokens(options.tokensFile) } : {}),
       ...(options.cert && options.key
         ? { tls: { cert: readFileSync(options.cert), key: readFileSync(options.key) } }
@@ -118,6 +124,7 @@ async function main(): Promise<void> {
   if (serverOptions.tls) console.log('TLS enabled.');
   if (serverOptions.token) console.log('Global bearer token enabled for /v1 endpoints.');
   if (serverOptions.tokens) console.log(`Scoped tokens loaded: ${Object.keys(serverOptions.tokens).length}.`);
+  if (serverOptions.accounts) console.log(`Accounts enabled. Open ${handle.url}/ui to manage users, notebooks, and roles.`);
   const shutdown = () => {
     void handle.close().then(() => process.exit(0));
   };

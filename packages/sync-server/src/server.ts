@@ -3,6 +3,9 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { AccountsStore, ensureAccountsSchema } from './accounts.js';
+import { HttpError } from './http.js';
+import { accountsUiHtml } from './ui.js';
 
 export interface SyncServerOptions {
   dataFile: string;
@@ -11,6 +14,7 @@ export interface SyncServerOptions {
   tls?: { cert: string | Buffer; key: string | Buffer };
   host?: string;
   port?: number;
+  accounts?: boolean;
 }
 
 export interface SyncServerHandle {
@@ -32,16 +36,7 @@ interface SnapshotRow {
 const NOTEBOOK_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const MAX_BODY = 8 * 1024 * 1024;
 
-class HttpError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
-
-function openStore(dataFile: string): DatabaseSync {
+function openStore(dataFile: string, accounts: boolean): DatabaseSync {
   if (dataFile !== ':memory:') mkdirSync(path.dirname(path.resolve(dataFile)), { recursive: true });
   const db = new DatabaseSync(dataFile);
   db.exec('PRAGMA journal_mode = WAL;');
@@ -56,6 +51,7 @@ function openStore(dataFile: string): DatabaseSync {
       PRIMARY KEY (notebook_id, revision)
     );
   `);
+  if (accounts) ensureAccountsSchema(db);
   return db;
 }
 
@@ -87,6 +83,30 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(text);
 }
 
+function sendMethodNotAllowed(res: ServerResponse, allowed: string[]): void {
+  res.setHeader('Allow', allowed.join(', '));
+  sendJson(res, 405, { error: 'method_not_allowed', message: 'Method not allowed' });
+}
+
+function sendHtml(res: ServerResponse, html: string): void {
+  res.writeHead(200, {
+    'content-type': 'text/html; charset=utf-8',
+    'content-length': Buffer.byteLength(html),
+    'cache-control': 'no-store',
+    'content-security-policy':
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    'referrer-policy': 'no-referrer',
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+  });
+  res.end(html);
+}
+
+function readBearer(req: IncomingMessage): string {
+  const authorization = req.headers.authorization ?? '';
+  return authorization.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
+}
+
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     let size = 0;
@@ -115,6 +135,128 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
   }
 }
 
+function decodeSegment(raw: string, label: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, `Invalid ${label} encoding`);
+  }
+}
+
+function notebookIdFromSegment(raw: string): string {
+  const notebookId = decodeSegment(raw, 'notebook id');
+  if (!NOTEBOOK_ID.test(notebookId)) throw new HttpError(400, 'Invalid notebook id');
+  return notebookId;
+}
+
+function requireObjectBody(value: unknown): Record<string, unknown> {
+  if (!isRecord(value)) throw new HttpError(400, 'Request body must be an object');
+  return value;
+}
+
+async function handleAccountsApi(
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  pathname: string,
+  accounts: AccountsStore,
+): Promise<void> {
+  const requireSession = () => {
+    const bearer = readBearer(req);
+    const user = bearer ? accounts.authenticate(bearer) : null;
+    if (!user) throw new HttpError(401, 'Missing or invalid session token');
+    return user;
+  };
+
+  if (pathname === '/api/register') {
+    if (method !== 'POST') return sendMethodNotAllowed(res, ['POST']);
+    const body = requireObjectBody(await readJson(req));
+    sendJson(res, 201, accounts.register(body.username, body.password));
+    return;
+  }
+
+  if (pathname === '/api/login') {
+    if (method !== 'POST') return sendMethodNotAllowed(res, ['POST']);
+    const body = requireObjectBody(await readJson(req));
+    sendJson(res, 200, accounts.login(body.username, body.password));
+    return;
+  }
+
+  if (pathname === '/api/logout') {
+    if (method !== 'POST') return sendMethodNotAllowed(res, ['POST']);
+    const bearer = readBearer(req);
+    const user = bearer ? accounts.authenticate(bearer) : null;
+    if (!user) throw new HttpError(401, 'Missing or invalid session token');
+    accounts.logout(bearer);
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  if (pathname === '/api/me') {
+    if (method !== 'GET') return sendMethodNotAllowed(res, ['GET']);
+    const user = requireSession();
+    sendJson(res, 200, { user, memberships: accounts.membershipsFor(user.id) });
+    return;
+  }
+
+  let match = pathname.match(/^\/api\/notebooks\/([^/]+)\/claim$/);
+  if (match) {
+    if (method !== 'POST') return sendMethodNotAllowed(res, ['POST']);
+    const user = requireSession();
+    const notebookId = notebookIdFromSegment(match[1]);
+    const result = accounts.claim(notebookId, user.id);
+    sendJson(res, result.created ? 201 : 200, result.membership);
+    return;
+  }
+
+  match = pathname.match(/^\/api\/notebooks\/([^/]+)\/members$/);
+  if (match) {
+    if (method !== 'GET') return sendMethodNotAllowed(res, ['GET']);
+    const user = requireSession();
+    const notebookId = notebookIdFromSegment(match[1]);
+    sendJson(res, 200, accounts.listMembers(notebookId, user.id));
+    return;
+  }
+
+  match = pathname.match(/^\/api\/notebooks\/([^/]+)\/members\/([^/]+)$/);
+  if (match) {
+    if (method !== 'PATCH' && method !== 'DELETE') return sendMethodNotAllowed(res, ['PATCH', 'DELETE']);
+    const user = requireSession();
+    const notebookId = notebookIdFromSegment(match[1]);
+    const targetId = decodeSegment(match[2], 'user id');
+    if (!targetId) throw new HttpError(404, 'Notebook member not found');
+    if (method === 'PATCH') {
+      const body = requireObjectBody(await readJson(req));
+      sendJson(res, 200, accounts.setMemberRole(notebookId, user.id, targetId, body.role));
+      return;
+    }
+    accounts.removeMember(notebookId, user.id, targetId);
+    sendJson(res, 200, { ok: true, notebookId, userId: targetId });
+    return;
+  }
+
+  match = pathname.match(/^\/api\/notebooks\/([^/]+)\/invitations$/);
+  if (match) {
+    if (method !== 'POST') return sendMethodNotAllowed(res, ['POST']);
+    const user = requireSession();
+    const notebookId = notebookIdFromSegment(match[1]);
+    const body = requireObjectBody(await readJson(req));
+    sendJson(res, 201, accounts.createInvitation(notebookId, user.id, body.role));
+    return;
+  }
+
+  match = pathname.match(/^\/api\/invitations\/([^/]+)\/accept$/);
+  if (match) {
+    if (method !== 'POST') return sendMethodNotAllowed(res, ['POST']);
+    const user = requireSession();
+    const code = decodeSegment(match[1], 'invitation code');
+    sendJson(res, 200, accounts.acceptInvitation(code, user.id));
+    return;
+  }
+
+  sendJson(res, 404, { error: 'not_found', message: 'Unknown account endpoint' });
+}
+
 export async function createSyncServer(options: SyncServerOptions): Promise<SyncServerHandle> {
   const dataFile = options.dataFile;
   const token = options.token?.trim() || '';
@@ -122,7 +264,9 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
   const tls = options.tls ?? null;
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 8787;
-  const db = openStore(dataFile);
+  const accountsEnabled = options.accounts === true;
+  const db = openStore(dataFile, accountsEnabled);
+  const accounts = accountsEnabled ? new AccountsStore(db) : null;
   const latestStmt = db.prepare(
     'SELECT notebook_id, revision, device_id, updated_at, envelope_json FROM snapshots WHERE notebook_id = ? ORDER BY revision DESC LIMIT 1',
   );
@@ -145,25 +289,73 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
       return;
     }
 
+    if (pathname === '/ui') {
+      if (!accountsEnabled) {
+        sendJson(res, 404, { error: 'not_found', message: 'Accounts are not enabled on this server' });
+        return;
+      }
+      if (method !== 'GET') {
+        sendMethodNotAllowed(res, ['GET']);
+        return;
+      }
+      sendHtml(res, accountsUiHtml);
+      return;
+    }
+
+    if (accountsEnabled && method === 'GET' && pathname === '/') {
+      res.writeHead(302, { location: '/ui', 'cache-control': 'no-store', 'content-length': '0' });
+      res.end();
+      return;
+    }
+
+    if (pathname === '/api' || pathname.startsWith('/api/')) {
+      if (!accountsEnabled || !accounts) {
+        sendJson(res, 404, { error: 'not_found', message: 'Accounts are not enabled on this server' });
+        return;
+      }
+      await handleAccountsApi(req, res, method, pathname, accounts);
+      return;
+    }
+
     const match = pathname.match(/^\/v1\/notebooks\/([^/]+)(?:\/(latest)|\/revisions\/(\d+))?$/);
     if (!match) {
       sendJson(res, 404, { error: 'not_found' });
       return;
     }
-    let notebookId: string;
-    try {
-      notebookId = decodeURIComponent(match[1]);
-    } catch {
-      sendJson(res, 400, { error: 'bad_request', message: 'Invalid notebook id encoding' });
-      return;
-    }
-    if (!NOTEBOOK_ID.test(notebookId)) {
-      sendJson(res, 400, { error: 'bad_request', message: 'Invalid notebook id' });
-      return;
-    }
-    if (token || tokens) {
-      const authorization = req.headers.authorization ?? '';
-      const bearer = authorization.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
+    const notebookId = notebookIdFromSegment(match[1]);
+
+    if (accountsEnabled) {
+      const bearer = readBearer(req);
+      let legacyKnown = false;
+      let legacyAllowed = false;
+      if (token && bearer === token) legacyAllowed = true;
+      if (tokens && bearer && Object.prototype.hasOwnProperty.call(tokens, bearer)) {
+        legacyKnown = true;
+        const scope = tokens[bearer];
+        if (scope === '*' || (Array.isArray(scope) && scope.includes(notebookId))) legacyAllowed = true;
+      }
+      if (!legacyAllowed) {
+        if (legacyKnown) {
+          sendJson(res, 403, { error: 'forbidden', message: 'Token is not allowed for this notebook' });
+          return;
+        }
+        const user = bearer && accounts ? accounts.authenticate(bearer) : null;
+        if (!user) {
+          sendJson(res, 401, { error: 'unauthorized', message: 'Missing or invalid bearer token' });
+          return;
+        }
+        const membership = accounts ? accounts.getMembership(notebookId, user.id) : null;
+        if (!membership) {
+          sendJson(res, 403, { error: 'forbidden', message: 'You are not a member of this notebook' });
+          return;
+        }
+        if (method === 'PUT' && membership.role === 'viewer') {
+          sendJson(res, 403, { error: 'forbidden', message: 'Viewers can read this notebook but cannot upload snapshots' });
+          return;
+        }
+      }
+    } else if (token || tokens) {
+      const bearer = readBearer(req);
       let allowed = false;
       let known = false;
       if (token && bearer === token) allowed = true;
@@ -178,6 +370,7 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
         return;
       }
     }
+
     const wantsLatest = Boolean(match[2]);
     const revisionParam = match[3] ? Number(match[3]) : null;
 
@@ -259,7 +452,7 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
         return;
       }
       if (error instanceof HttpError) {
-        sendJson(res, error.status, { error: 'bad_request', message: error.message });
+        sendJson(res, error.status, { error: error.code, message: error.message });
         return;
       }
       sendJson(res, 500, { error: 'internal_error', message: error instanceof Error ? error.message : String(error) });

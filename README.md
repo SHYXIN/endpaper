@@ -32,7 +32,7 @@ Status: **v0.2 alpha** under AGPL-3.0. Self-hosted encrypted sync and a Windows 
 - Local stdio MCP server with six tools. Agent writes use a named connection, are attributed in History, and wait for approval by default.
 - Export the whole notebook to Markdown and JSON. The SQLite file includes a `readme` table that describes each table.
 - **Import** in the top bar reads CSV and Endpaper-shaped Markdown in the desktop app. CSV rows become one new page of tagged entity blocks in the selected tag, with typed fields mapped by key or label. Invalid rows are skipped with row-numbered errors while later rows still import. Markdown restores pages, headings, paragraphs, bullets, tasks, quotes, fenced code, dividers and ` #tag [Field: value, ...]` entity suffixes. Warnings and skips are shown in the dialog.
-- Optional self-hosted sync over encrypted snapshots. The server stores ciphertext only. **Sync now** pushes, pulls, or reports a conflict. Auto-sync runs on a timer while the app is open, and a conflict shows a banner under the top bar.
+- Optional self-hosted sync over encrypted snapshots. The server stores ciphertext only. **Sync now** pushes, pulls, or reports a conflict. Auto-sync runs on a timer while the app is open, and a conflict shows a banner under the top bar. With `--accounts`, the sync server also has users, single-use invitations, owner/editor/viewer notebook roles, and a management UI at `/ui`.
 
 ![Table view](docs/screenshots/table.png)
 ![Board view](docs/screenshots/board.png)
@@ -228,6 +228,24 @@ node packages/sync-server/dist/cli.js --tokens .\sync-tokens.json --data .\sync-
 
 `--token` and `--tokens` can be used together. Unknown or missing tokens get HTTP 401. A known token without access to the requested notebook gets HTTP 403.
 
+### Accounts and roles
+
+Accounts are opt-in. Add `--accounts` to enable users, sessions, invitations, per-notebook roles, and the management UI. The server keeps these records in the same sync SQLite file and adds the `users`, `sessions`, `notebook_members`, and `invitations` tables only in this mode.
+
+```powershell
+node packages/sync-server/dist/cli.js --accounts --port 8787 --data .\sync-data\endpaper-sync.sqlite
+```
+
+Open `http://127.0.0.1:8787/ui` in a browser. The root path also redirects here while accounts are on. Register or sign in, then copy the **Session token** shown in the UI into the desktop Sync drawer's **Bearer token** field. No desktop change is needed; the Sync drawer already sends that value as `Authorization: Bearer <token>`.
+
+1. **Register and sign in.** Usernames are 2 to 40 letters, digits, dots, underscores, or hyphens, starting with a letter or digit. Passwords are at least 8 characters. Passwords use random-salted scrypt hashes compared in constant time. Session tokens and invitation codes are random values stored only as SHA-256 hashes.
+2. **Claim a new notebook.** Enter a notebook id from the Sync drawer under **Claim a notebook** before its first snapshot. A claim succeeds only when the notebook has no members and no stored snapshots. The claimant becomes owner. Claiming an existing membership returns the same membership.
+3. **Invite by role.** A notebook owner chooses Viewer, Editor, or Owner and creates a single-use invitation code. The server does not send email; copy the code and send it to the person out of band. Invitations expire after 7 days. The recipient signs in and enters the code under **Accept an invitation**. If the recipient is already a member, their existing role is kept and the invitation is still marked used.
+4. **Roles.** Viewers can fetch metadata, revisions, and ciphertext with `GET /v1/notebooks/...`, but a viewer `PUT` gets HTTP 403. Editors can read and upload snapshots. Owners can do everything editors can, plus create invitations, change roles, and remove members. A notebook must keep at least one owner. Promoting another member to owner is the safe handoff step before an owner demotes or removes themselves.
+5. **Sessions and sign-out.** Sessions last 30 days. **Sign out** in the UI revokes the current session and clears its token from this browser. Expired or revoked sessions get HTTP 401, so sign in again for a new token.
+6. **Legacy tokens still work.** With `--accounts`, a global `--token` still grants full access to every notebook, and a valid `--tokens` scope still grants its configured notebook access, independent of memberships. Missing or unknown credentials get HTTP 401. A known user without membership, or a scoped token outside its notebook list, gets HTTP 403. With `--accounts` off, the open localhost and token behavior above is unchanged, and `/ui` plus `/api/...` return HTTP 404.
+7. **Encryption is unchanged.** Accounts and roles only gate who can retrieve or submit ciphertext. End-to-end encryption still derives its key from the notebook passphrase and notebook id on each device. Share the passphrase out of band, never through the server or this page. The server never receives the passphrase or plaintext, and account login does not recover a lost passphrase. The UI tells users the same thing.
+
 ### Enable sync in the app
 
 1. Click **Sync** in the top bar.
@@ -271,6 +289,21 @@ node packages/sync-server/dist/cli.js --tokens .\sync-tokens.json --data .\sync-
 | `GET /v1/notebooks/:id/revisions/:revision` | Metadata plus the encrypted envelope for one stored revision. |
 | `PUT /v1/notebooks/:id` | Store a new encrypted revision. Body: `baseRevision`, `deviceId`, `envelope`, optional `force`. Returns 409 on a stale `baseRevision`. |
 
+With `--accounts`, the same origin also serves `/ui` and this JSON API:
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/register` | Create a user from `{ username, password }`. Returns 201 with `{ user, token, expiresAt }`; duplicate usernames return 409. |
+| `POST /api/login` | Sign in with `{ username, password }`. Returns 200 with the same shape; wrong credentials return 401. |
+| `POST /api/logout` | Revoke the bearer session token. Returns `{ ok: true }`. |
+| `GET /api/me` | Return the signed-in `{ user, memberships }`; invalid sessions return 401. |
+| `POST /api/notebooks/:id/claim` | Make the session user owner when the notebook has no members and no snapshots. Returns the membership, 201 when created or 200 when already a member; conflicts return 409. |
+| `GET /api/notebooks/:id/members` | Return `{ members, invitations }` for any member. Members are `{ userId, username, role, createdAt }`; pending invitations omit codes and hashes. |
+| `POST /api/notebooks/:id/invitations` | Owner only. Body `{ role }` with `owner`, `editor`, or `viewer`. Returns 201 with the one-time plaintext `{ id, code, role, expiresAt }`. |
+| `POST /api/invitations/:code/accept` | Add the invitation role, or keep an existing member's role, and mark the code used. Unknown codes return 404, used codes 409, expired codes 410. |
+| `PATCH /api/notebooks/:id/members/:userId` | Owner only. Body `{ role }`. Returns the updated membership. Demoting the last owner returns 409. |
+| `DELETE /api/notebooks/:id/members/:userId` | Owner only. Removes the member. Removing the last owner returns 409. |
+
 ## Data file
 
 Every notebook is one SQLite file in WAL mode. Open it with any SQLite tool. The `readme` table describes every table in plain text.
@@ -308,7 +341,7 @@ endpaper/
 - `apps/desktop/src/main` opens one `Notebook`, registers IPC handlers, and creates the window. The preload script exposes a typed `window.endpaper` API through `contextBridge`.
 - `apps/desktop/src/renderer` is React. The editor is TipTap with one custom top-level `block` node. Depth values stay in the editor, and `savePage` turns the flat block list into `parent_id` and `position` rows.
 - `packages/mcp` wraps the same `Notebook` API in a stdio MCP server. It writes logs to stderr only, so stdout stays clean for the protocol.
-- `packages/sync-server` stores encrypted snapshot revisions in SQLite and enforces optimistic concurrency and the optional bearer token.
+- `packages/sync-server` stores encrypted snapshot revisions in SQLite and enforces optimistic concurrency, the optional bearer token, or opt-in accounts and roles. `packages/sync-server/src/accounts.ts` owns the account store and `ui.ts` owns the self-contained `/ui` page.
 
 ## Tests
 
@@ -321,7 +354,7 @@ pnpm package:win   # builds the Windows x64 installer under apps/desktop/release
 pnpm smoke:packaged  # starts the unpacked packaged app and its bundled MCP wrapper
 ```
 
-On 2026-12-27, `pnpm test` passed 170 tests: 143 core, 8 MCP, and 19 sync. `pnpm test:e2e` passed 28 checks with zero console errors. The E2E script covers these points:
+On 2026-12-27, `pnpm test` passed 179 tests: 143 core, 8 MCP, and 28 sync. `pnpm test:e2e` passed 29 checks with zero unexpected console errors. The accounts check intentionally receives one last-owner HTTP 409 that the browser logs as an expected network console entry and the harness records separately. The E2E script covers these points:
 
 1. The app boots offline from one local SQLite file and the `readme` table lists all seven tables.
 2. The language selector switches the interface to Simplified Chinese and back to English. The choice is stored in `localStorage`, `document.documentElement.lang` follows it, and notebook data stays unchanged.
@@ -351,6 +384,7 @@ On 2026-12-27, `pnpm test` passed 170 tests: 143 core, 8 MCP, and 19 sync. `pnpm
 26. **Gallery** (criterion 4f, run after the calendar step) renders all `#book` cards with The Hobbit's author, date, status, and tag appearance, and every schema field. The filter is case-insensitive for `tolkien` and `2026-10-22`, narrows to The Hobbit, and a nonsense filter shows `gallery-empty`. Clicking the card and pressing Enter on it both open the field dialog with its date input. The gallery fits at 1024 and 1440 widths, all cards return after reload, and the filter resets because gallery state is local. Cleanup clears the date, removes the date field through **Tag settings**, confirms the `#book` schema and entity fields equal their pre-step baseline, and returns to page-today in document view.
 27. **Import** (criterion 4g, run after the gallery step) opens the **Import** dialog and checks it fits at 1024 and 1440 widths. A CSV buffer for `#book` with two valid rows and one row with an invalid choice and rating reports `data-imported="2"`, one skipped row numbered `Row 4`, and a warning for the unknown column. The new page holds two typed `#book` entity blocks with the expected author, status, rating numbers, raw `fields_json`, and `create_page`, `create_block`, and `update_field` rows in `op_log`; the invalid row creates no block or entity. A Markdown buffer then creates a new page with a heading, paragraph, bullet, done task, typed `#book` and `#task` entities, and a malformed entity line reported as `Line 13`. The typed chips and block classes render in the document. Both imported pages are deleted through the UI, their trash entries are purged, and the page list and order, page-today blocks, entities, tag schemas, and trash baseline return to their prior values before page-today is reopened in document view.
 28. **Bulk editing** (criterion 4h, run after the import step) opens the `#book` table and checks the header select-all and row checkboxes against the filtered rows. Two selected rows show `bulk-count`, the selection bar fits 1024 and 1440 widths, and one **Apply to selected** status change writes only those two rows with exactly one `bulk_update_field` op and a readable History row; one **Undo this** restores both old statuses. Retagging the two rows to `#spark` keeps only the values the spark schema accepts, writes one `bulk_set_tag` op, removes the rows from the `#book` table, and one History undo restores both old tags and exact field maps. Deleting the two rows also removes the Hobbit's child block, shows one `bulk_delete_entities` op, removes the blocks from the document, and one History undo restores both entities, their fields, and the child. The step finishes with six new ops (three actions and three inverse rows) and asserts that pages, page-today blocks, entities, tags, and trash match the pre-step baseline before leaving page-today open in document view.
+29. **Accounts and roles** (P2-01) starts a sync server with `--accounts`, opens its `/ui` page in a real Electron child window, and drives the UI through test ids. User A registers, claims a fresh notebook, creates a Viewer invitation code with the copy control, and signs out. User B registers, accepts the code, and sees A as Owner and B as Viewer. The UI fits 1024 and 1440 widths without horizontal overflow or controls outside the viewport. API and SQLite assertions show A is Owner, B becomes Editor through the UI, the viewer can GET metadata and cannot PUT, the editor can upload and read a real encrypted envelope, and the last-owner demote fails in the UI with 409 and leaves A as Owner. The owner then removes the editor through the UI and that former member's `/v1` access returns 403. Session tokens work in `/v1`, at-rest password, session, and invitation values are hashes, and the child window and server are closed.
 
 The E2E run writes screenshots to `apps/desktop/e2e-artifacts/` (ignored by git). The README uses copies in `docs/screenshots/`.
 
@@ -360,7 +394,7 @@ The remaining Fennick parity gaps are tracked in [docs/PARITY.md](docs/PARITY.md
 
 - Auto-sync runs on a timer only while the desktop app is open. A closed app does not sync in the background.
 - Auto-merge covers edits to different fields, blocks, and pages. Same-field edits with different values, delete-versus-edit cases, and changes to older op log rows still raise a conflict that requires **Push local** or **Pull remote**.
-- The sync server supports TLS with `--cert` and `--key`, a global `--token`, or a `--tokens` file that scopes tokens to notebook ids. There are still no user accounts, invitation flows, or a UI for token management. The server keeps every revision row and does not prune old snapshots yet.
+- The sync server supports TLS with `--cert` and `--key`, a global `--token`, a `--tokens` file that scopes tokens to notebook ids, and opt-in accounts with roles and invitations. In accounts mode, invitation codes are delivered out of band because the server sends no email. There is no password reset, account deletion, or session list UI, expired session and invitation rows are not pruned, and the server keeps every revision row without pruning old snapshots yet.
 - Sharing, a web app, and mobile apps are not built.
 - Tags are listed by name. Rename updates block tags, entity tags, inline query specs, and the current profile's saved views. Delete keeps block text, removes entity rows and fields, and drops saved views for that tag. Inline views that still name a deleted tag keep their spec and show the unknown-tag state until the tag is restored or the view is edited. Saved views are local, so another device's saved views are not rewritten. Unknown stored icon or color values remain readable in Tag settings as the current value and use the neutral look until the next change writes a palette value. A new custom tag starts with no fields until you add them in **Tag settings**.
 - Custom tags with no fields have only a Name column in Table and a single All column in Board.
