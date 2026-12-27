@@ -134,6 +134,13 @@ try {
     if (message.type() === 'error') consoleErrors.push(`console: ${message.text()}`);
   });
   await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+  // The language preference persists in localStorage. Clear a leftover choice so every run starts from the English default.
+  const storedLanguage = await page.evaluate(() => window.localStorage.getItem('endpaper.language'));
+  if (storedLanguage !== null) {
+    await page.evaluate(() => window.localStorage.removeItem('endpaper.language'));
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+  }
   nb = Notebook.open(notebookPath);
   raw = new DatabaseSync(notebookPath);
 
@@ -153,6 +160,53 @@ try {
     expect(blocksNote.includes('Every editable block'), 'blocks readme row missing');
     await shot('01-document.png');
     return { notebookPath, tables, readmeRows: Number(readmeCount) };
+  });
+
+  await step('criterion 1b: language switch translates UI copy, persists locally and leaves notebook data unchanged', async () => {
+    const stateBefore = JSON.stringify(nb.getState());
+    const languageSelect = page.locator('[data-testid="language-select"]');
+    expect((await languageSelect.inputValue()) === 'en', 'default language should be English');
+    expect((await page.evaluate(() => document.documentElement.lang)) === 'en', 'document lang should default to en');
+    await languageSelect.selectOption('zh');
+    await waitFor(async () => (await page.locator('[data-testid="view-doc"]').textContent())?.trim() === '文档', 'Document tab did not switch to Chinese');
+    await waitFor(
+      async () => (await page.locator('[data-testid="new-page"]').textContent())?.includes('新建页面'),
+      'New page label did not switch to Chinese',
+    );
+    await waitFor(async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === '已保存', 'save status did not switch to Chinese');
+    await waitFor(async () => (await languageSelect.getAttribute('aria-label')) === '语言', 'language selector aria-label did not switch to Chinese');
+    expect((await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'page title data should stay untranslated');
+    expect((await page.locator('[data-testid="block-book-hobbit"] .blk-text').textContent())?.trim() === 'The Hobbit', 'block content should stay untranslated');
+    expect((await page.locator('[data-testid="chip-book-hobbit-status"]').textContent())?.trim() === 'Up next', 'entity field value should stay untranslated');
+    expect((await page.locator('[data-testid="tag-book-hobbit"]').textContent())?.trim() === '#book', 'tag name should stay untranslated');
+    expect(
+      (await page.locator('[data-testid="block-book-hobbit"] .fold').getAttribute('aria-label')) === '折叠块',
+      'block aria-label should switch to Chinese',
+    );
+    await waitFor(async () => (await page.evaluate(() => document.documentElement.lang)) === 'zh-CN', 'document lang did not become zh-CN');
+    await waitFor(async () => (await page.evaluate(() => window.localStorage.getItem('endpaper.language'))) === 'zh', 'language preference was not stored');
+    expect(JSON.stringify(nb.getState()) === stateBefore, 'switching language changed notebook state');
+    await shot('01b-language-zh.png');
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    expect((await languageSelect.inputValue()) === 'zh', 'language choice did not persist across reload');
+    await waitFor(async () => (await page.locator('[data-testid="view-doc"]').textContent())?.trim() === '文档', 'Chinese UI did not survive a reload');
+    await languageSelect.selectOption('en');
+    await waitFor(async () => (await page.locator('[data-testid="view-doc"]').textContent())?.trim() === 'Document', 'Document tab did not switch back to English');
+    await waitFor(
+      async () => (await page.locator('[data-testid="new-page"]').textContent())?.includes('New page'),
+      'New page label did not switch back to English',
+    );
+    await waitFor(async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved', 'save status did not switch back to English');
+    await waitFor(async () => (await page.evaluate(() => document.documentElement.lang)) === 'en', 'document lang did not return to en');
+    await waitFor(async () => (await page.evaluate(() => window.localStorage.getItem('endpaper.language'))) === 'en', 'language preference was not stored as English');
+    expect(JSON.stringify(nb.getState()) === stateBefore, 'returning to English changed notebook state');
+    return {
+      language: 'en',
+      stored: 'en',
+      docLang: 'zh-CN -> en',
+      dataUnchanged: true,
+    };
   });
 
   let outlineId = null;

@@ -168,6 +168,13 @@ button.side-tag:hover { background: var(--bg-hover); }
   border-radius: 8px; padding: 6px 10px; font-size: 12.5px; color: var(--ink-2); cursor: pointer; white-space: nowrap;
 }
 .top-btn:hover { background: var(--bg-hover); color: var(--ink); }
+.language-select {
+  font: inherit; font-size: 12.5px; color: var(--ink-2); background: #fff;
+  border: 1px solid var(--line); border-radius: 8px; padding: 5px 8px;
+  cursor: pointer; white-space: nowrap;
+}
+.language-select:hover { background: var(--bg-hover); color: var(--ink); }
+.boot-screen .language-select { justify-self: center; }
 .pending-badge {
   display: inline-flex; align-items: center; justify-content: center; min-width: 17px; height: 17px;
   padding: 0 4px; border-radius: 9px; background: #f59e0b; color: #fff; font-size: 10.5px; font-weight: 700;

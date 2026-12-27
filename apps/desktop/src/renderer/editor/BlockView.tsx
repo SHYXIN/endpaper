@@ -1,6 +1,7 @@
 import { useContext } from 'react';
 import { NodeViewContent, NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
 import { EditorContext } from './EditorContext';
+import { useI18n } from '../i18n';
 
 function stars(value: unknown): string {
   const n = Math.max(0, Math.min(5, Number(value) || 0));
@@ -9,6 +10,7 @@ function stars(value: unknown): string {
 
 export function BlockView({ node, updateAttributes }: NodeViewProps) {
   const ctx = useContext(EditorContext);
+  const { t } = useI18n();
   const attrs = node.attrs as {
     id: string;
     kind: string;
@@ -35,7 +37,7 @@ export function BlockView({ node, updateAttributes }: NodeViewProps) {
           type="button"
           className="fold"
           aria-expanded={!attrs.folded}
-          aria-label="Fold block"
+          aria-label={t('Fold block')}
           onClick={(event) => {
             event.stopPropagation();
             updateAttributes({ folded: !attrs.folded });
@@ -52,7 +54,7 @@ export function BlockView({ node, updateAttributes }: NodeViewProps) {
               className={`check${isDone ? ' is-done' : ''}`}
               role="checkbox"
               aria-checked={isDone}
-              aria-label="Toggle done"
+              aria-label={t('Toggle done')}
               contentEditable={false}
               data-testid={`check-${attrs.id}`}
               disabled={!entity}
@@ -80,7 +82,7 @@ export function BlockView({ node, updateAttributes }: NodeViewProps) {
                 className={`tag tag-${attrs.tag}`}
                 contentEditable={false}
                 data-testid={`tag-${attrs.id}`}
-                title={`Open #${attrs.tag}`}
+                title={t('Open #{tag}', { tag: attrs.tag })}
                 onClick={(event) => {
                   event.stopPropagation();
                   ctx.onOpenTag(attrs.tag!);
@@ -117,7 +119,7 @@ export function BlockView({ node, updateAttributes }: NodeViewProps) {
                           className="chip chip-rating"
                           contentEditable={false}
                           data-testid={`chip-${attrs.id}-${def.key}`}
-                          aria-label={`${def.label}: ${Number(value) || 0} of 5`}
+                          aria-label={t('{label}: {value} of 5', { label: def.label, value: Number(value) || 0 })}
                           onClick={(event) => {
                             event.stopPropagation();
                             ctx.onEditEntity(entity.id);
@@ -150,7 +152,7 @@ export function BlockView({ node, updateAttributes }: NodeViewProps) {
                   type="button"
                   className="chip chip-add"
                   contentEditable={false}
-                  aria-label="Edit fields"
+                  aria-label={t('Edit fields')}
                   data-testid={`edit-${attrs.id}`}
                   onClick={(event) => {
                     event.stopPropagation();

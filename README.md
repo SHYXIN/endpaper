@@ -83,6 +83,14 @@ This starts `apps/desktop/release/win-unpacked/Endpaper.exe`, checks the Connect
 - In **Board** view, use the filter box to narrow cards.
 - Open **Tag settings** from Table or Board view to add or change fields for the active tag. A new tag created by typing `#idea` starts with no fields until you add them here.
 
+## Language
+
+The interface supports English and Simplified Chinese. Use the language selector at the right end of the top bar to switch. The choice is saved in `localStorage` under `endpaper.language` and defaults to English on a new install.
+
+Switching language changes UI copy only. Notebook content, tag names, field definitions and values, and core-generated operation summaries and error or log messages are not translated. Stored enum values keep their existing values; the renderer translates their visible labels.
+
+![Simplified Chinese interface](docs/screenshots/language-zh.png)
+
 ## Connect an agent with MCP
 
 1. Open **Connections** in the top bar.
@@ -262,18 +270,19 @@ pnpm package:win   # builds the Windows x64 installer under apps/desktop/release
 pnpm smoke:packaged  # starts the unpacked packaged app and its bundled MCP wrapper
 ```
 
-On 2026-12-26, `pnpm test` passed 37 tests: 16 core, 6 MCP, and 15 sync. `pnpm test:e2e` passed 11 checks with zero console errors. The E2E script covers these points:
+On 2026-12-27, `pnpm test` passed 37 tests: 16 core, 6 MCP, and 15 sync. `pnpm test:e2e` passed 12 checks with zero console errors. The E2E script covers these points:
 
 1. The app boots offline from one local SQLite file and the `readme` table lists all seven tables.
-2. **Enter** adds a block, **Tab** indents it, the saved row stores the new parent, and the fold arrow hides and restores the child.
-3. Typing `Dune #book` creates a `#book` entity with default fields. Editing `Status` in the chip dialog updates the table. Editing `Status` in the table updates the document chip.
-4. A task tag pill opens the `#task` table and board with the expected counts. The `#book` table filters, sorts with `aria-sort`, and restores all rows. The board groups by `Status` and filters cards.
-5. A new page accepts text, renames from the sidebar, deletes with confirmation, and returns with its block content after **Undo this** in History.
-6. A new `#idea` entity opens its table. **Tag settings** adds a choice field and a number field, existing entities get defaults, the table edits the new field, and the document chip shows the change.
-7. A connection added through the UI defaults to approval. The MCP server reads entities. A queued agent change waits in History, then applies after **Approve**.
-8. A direct connection applies an agent change at once. History shows the agent name, **Undo this** restores the old value, and an agent-created entity appears in the document.
-9. Export writes Markdown and JSON files under `Exports/` with the expected blocks and entities.
-10. Auto-sync pushes an encrypted snapshot to a real server without a manual click. A second device pulls it, edits an entity, and pushes the edit. The app pulls that edit. Concurrent edits to different fields auto-merge, including colliding op ids. Concurrent edits to the same field report a conflict that **Pull remote** resolves. Auto-sync pulls a later device edit and raises a conflict banner for a same-field clash; **Open Sync** plus **Pull remote** clears it. The server payload contains no notebook plaintext.
+2. The language selector switches the interface to Simplified Chinese and back to English. The choice is stored in `localStorage`, `document.documentElement.lang` follows it, and notebook data stays unchanged.
+3. **Enter** adds a block, **Tab** indents it, the saved row stores the new parent, and the fold arrow hides and restores the child.
+4. Typing `Dune #book` creates a `#book` entity with default fields. Editing `Status` in the chip dialog updates the table. Editing `Status` in the table updates the document chip.
+5. A task tag pill opens the `#task` table and board with the expected counts. The `#book` table filters, sorts with `aria-sort`, and restores all rows. The board groups by `Status` and filters cards.
+6. A new page accepts text, renames from the sidebar, deletes with confirmation, and returns with its block content after **Undo this** in History.
+7. A new `#idea` entity opens its table. **Tag settings** adds a choice field and a number field, existing entities get defaults, the table edits the new field, and the document chip shows the change.
+8. A connection added through the UI defaults to approval. The MCP server reads entities. A queued agent change waits in History, then applies after **Approve**.
+9. A direct connection applies an agent change at once. History shows the agent name, **Undo this** restores the old value, and an agent-created entity appears in the document.
+10. Export writes Markdown and JSON files under `Exports/` with the expected blocks and entities.
+11. Auto-sync pushes an encrypted snapshot to a real server without a manual click. A second device pulls it, edits an entity, and pushes the edit. The app pulls that edit. Concurrent edits to different fields auto-merge, including colliding op ids. Concurrent edits to the same field report a conflict that **Pull remote** resolves. Auto-sync pulls a later device edit and raises a conflict banner for a same-field clash; **Open Sync** plus **Pull remote** clears it. The server payload contains no notebook plaintext.
 
 The E2E run writes screenshots to `apps/desktop/e2e-artifacts/` (ignored by git). The README uses copies in `docs/screenshots/`.
 

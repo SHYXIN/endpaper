@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import type { EntityRecord, TagSchema } from '@endpaper/core';
+import { languageLocale, useI18n } from '../i18n';
 
 interface Props {
   entities: EntityRecord[];
@@ -20,14 +21,20 @@ function formatValue(value: unknown): string {
 }
 
 export function TableView({ entities, schema, onOpenTagSettings, onPatchField, onError }: Props) {
+  const { t, language } = useI18n();
   const [filter, setFilter] = useState('');
   const [sort, setSort] = useState<{ key: string; dir: 'ascending' | 'descending' }>({ key: 'name', dir: 'ascending' });
-  const collator = useMemo(() => new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }), []);
+  const collator = useMemo(() => new Intl.Collator(languageLocale(language), { numeric: true, sensitivity: 'base' }), [language]);
 
   const columns = useMemo(
-    () => [{ key: 'name', label: 'Name', type: 'text' as const }, ...schema.fields.map((def) => ({ key: def.key, label: def.label, type: def.type, def }))],
-    [schema],
+    () => [
+      { key: 'name', label: t('Name'), type: 'text' as const },
+      ...schema.fields.map((def) => ({ key: def.key, label: def.label, type: def.type, def })),
+    ],
+    [schema, t],
   );
+
+  const noun = entities.length === 1 ? t('entity') : t('entities');
 
   const filtered = useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -70,15 +77,18 @@ export function TableView({ entities, schema, onOpenTagSettings, onPatchField, o
           ▤
         </div>
         <div>
-          <p className="eyebrow">Tags ›</p>
+          <p className="eyebrow">{t('Tags ›')}</p>
           <h1>#{schema.name}</h1>
           <p className="tag-desc">
-            {entities.length} entities in one local SQLite file. Edit a field here or in the sentence; both read the same rows.
+            {t('{count} {noun} in one local SQLite file. Edit a field here or in the sentence; both read the same rows.', {
+              count: entities.length,
+              noun,
+            })}
           </p>
         </div>
         <div className="tag-head-actions">
           <button type="button" className="btn-secondary" data-testid="tag-settings-button" onClick={onOpenTagSettings}>
-            Tag settings
+            {t('Tag settings')}
           </button>
         </div>
       </div>
@@ -87,25 +97,25 @@ export function TableView({ entities, schema, onOpenTagSettings, onPatchField, o
           className="filter-input"
           data-testid="table-filter"
           type="search"
-          placeholder={`Filter #${schema.name}…`}
-          aria-label={`Filter #${schema.name}`}
+          placeholder={t('Filter #{tag}…', { tag: schema.name })}
+          aria-label={t('Filter #{tag}', { tag: schema.name })}
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
         />
         <span className="toolbar-count" data-testid="table-count">
-          {filtered.length} of {entities.length}
+          {t('{shown} of {total}', { shown: filtered.length, total: entities.length })}
         </span>
       </div>
       <div className="table-scroll">
         <table className="data-table" id="bookTable">
-          <caption className="sr-only">#{schema.name} entities, sortable by column</caption>
+          <caption className="sr-only">{t('#{tag} entities, sortable by column', { tag: schema.name })}</caption>
           <thead>
             <tr>
               {columns.map((column) => {
                 const active = sort.key === column.key;
                 return (
                   <th key={column.key} scope="col" data-type={column.type === 'number' || column.type === 'rating' ? 'number' : 'text'} aria-sort={active ? sort.dir : undefined}>
-                    <button type="button" data-testid={`sort-${column.key}`} aria-description="Sortable" onClick={() => toggleSort(column.key)}>
+                    <button type="button" data-testid={`sort-${column.key}`} aria-description={t('Sortable')} onClick={() => toggleSort(column.key)}>
                       {column.label}
                       {active ? <span aria-hidden="true">{sort.dir === 'ascending' ? ' ↑' : ' ↓'}</span> : null}
                     </button>
@@ -129,7 +139,7 @@ export function TableView({ entities, schema, onOpenTagSettings, onPatchField, o
                           className="cell-select"
                           data-field={def.key}
                           data-testid={`table-${entity.id}-${def.key}`}
-                          aria-label={`${def.label} for ${entity.name}`}
+                          aria-label={t('{label} for {name}', { label: def.label, name: entity.name })}
                           value={String(value ?? '')}
                           onChange={(event) => patch(entity.id, def.key, event.target.value)}
                         >
@@ -149,13 +159,13 @@ export function TableView({ entities, schema, onOpenTagSettings, onPatchField, o
                           className="cell-select cell-select-rating"
                           data-field={def.key}
                           data-testid={`table-${entity.id}-${def.key}`}
-                          aria-label={`${def.label} for ${entity.name}`}
+                          aria-label={t('{label} for {name}', { label: def.label, name: entity.name })}
                           value={Number(value) || 0}
                           onChange={(event) => patch(entity.id, def.key, Number(event.target.value))}
                         >
                           {[0, 1, 2, 3, 4, 5].map((n) => (
                             <option key={n} value={n}>
-                              {n === 0 ? 'None' : stars(n)}
+                              {n === 0 ? t('None') : stars(n)}
                             </option>
                           ))}
                         </select>
@@ -169,7 +179,7 @@ export function TableView({ entities, schema, onOpenTagSettings, onPatchField, o
                           type="checkbox"
                           data-field={def.key}
                           data-testid={`table-${entity.id}-${def.key}`}
-                          aria-label={`${def.label} for ${entity.name}`}
+                          aria-label={t('{label} for {name}', { label: def.label, name: entity.name })}
                           checked={Boolean(value)}
                           onChange={(event) => patch(entity.id, def.key, event.target.checked)}
                         />
@@ -183,7 +193,7 @@ export function TableView({ entities, schema, onOpenTagSettings, onPatchField, o
                         className="cell-input"
                         data-field={def.key}
                         data-testid={`table-${entity.id}-${def.key}`}
-                        aria-label={`${def.label} for ${entity.name}`}
+                        aria-label={t('{label} for {name}', { label: def.label, name: entity.name })}
                         defaultValue={formatValue(value)}
                         onBlur={(event) => {
                           const next = def.type === 'number' ? Number(event.target.value) : event.target.value;
@@ -201,7 +211,9 @@ export function TableView({ entities, schema, onOpenTagSettings, onPatchField, o
           </tbody>
         </table>
       </div>
-      {filtered.length === 0 ? <p className="empty-note table-empty">No #{schema.name} entities match this filter.</p> : null}
+      {filtered.length === 0 ? (
+        <p className="empty-note table-empty">{t('No #{tag} entities match this filter.', { tag: schema.name })}</p>
+      ) : null}
     </div>
   );
 }

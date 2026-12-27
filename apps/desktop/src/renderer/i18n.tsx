@@ -1,0 +1,251 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+
+export type Language = 'en' | 'zh';
+
+export type Translate = (text: string, vars?: Record<string, string | number>) => string;
+
+interface I18nValue {
+  language: Language;
+  setLanguage: (language: Language) => void;
+  t: Translate;
+}
+
+// Message keys are the English source strings. A missing key falls back to the key.
+const zh: Record<string, string> = {
+  // App shell
+  Language: '语言',
+  Search: '搜索',
+  Views: '视图',
+  Today: '今天',
+  Library: '资料库',
+  Board: '看板',
+  Pages: '页面',
+  Tags: '标签',
+  'Notebook navigation': '笔记本导航',
+  'Local SQLite file · offline': '本地 SQLite 文件 · 离线',
+  'Rename {title}': '重命名 {title}',
+  'Rename page': '重命名页面',
+  'Delete {title}': '删除 {title}',
+  'Delete page': '删除页面',
+  'New page': '新建页面',
+  'Delete "{title}"?': '删除“{title}”？',
+  Delete: '删除',
+  Cancel: '取消',
+  Document: '文档',
+  Table: '表格',
+  Saved: '已保存',
+  'Saving…': '保存中…',
+  'Save failed': '保存失败',
+  Sync: '同步',
+  'Sync conflict': '同步冲突',
+  'Sync enabled': '同步已开启',
+  'Export MD + JSON': '导出 MD + JSON',
+  Connections: '连接',
+  History: '历史',
+  'Sync needs attention: {message}': '同步需要注意：{message}',
+  'Open Sync': '打开同步',
+  'Notebook › {title}': '笔记本 › {title}',
+  'Enter new block · Tab indent · Shift+Tab outdent · type #book or #task at the end of a block to make it an entity':
+    'Enter 新建块 · Tab 缩进 · Shift+Tab 取消缩进 · 在块末尾输入 #book 或 #task 将其变为实体',
+  'Loading page…': '正在加载页面…',
+  'Endpaper could not open this notebook': 'Endpaper 无法打开此笔记本',
+  'Opening notebook…': '正在打开笔记本…',
+  'Untitled page': '未命名页面',
+  'Save failed: {error}': '保存失败：{error}',
+  'Could not create a page: {error}': '无法创建页面：{error}',
+  'Rename failed: {error}': '重命名失败：{error}',
+  'Delete failed: {error}': '删除失败：{error}',
+  'Approve failed: {error}': '批准失败：{error}',
+  'Reject failed: {error}': '拒绝失败：{error}',
+  'Undo failed: {error}': '撤销失败：{error}',
+  'Update failed: {error}': '更新失败：{error}',
+  'Exported Markdown and JSON:\n{markdownPath}\n{jsonPath}': '已导出 Markdown 和 JSON：\n{markdownPath}\n{jsonPath}',
+  'Export failed: {error}': '导出失败：{error}',
+  'Sync conflict: {message}': '同步冲突：{message}',
+
+  // Table and board views
+  All: '全部',
+  'Tags ›': '标签 ›',
+  entity: '实体',
+  entities: '实体',
+  '{count} {noun} grouped by {field}. Change a status in the sentence or table and the card moves.':
+    '{count} 个{noun}，按 {field} 分组。在句子或表格中更改状态，卡片会随之移动。',
+  '{count} {noun}. Change a status in the sentence or table and the card moves.':
+    '{count} 个{noun}。在句子或表格中更改状态，卡片会随之移动。',
+  'Tag settings': '标签设置',
+  'Filter #{tag}…': '筛选 #{tag}…',
+  'Filter #{tag}': '筛选 #{tag}',
+  '{shown} of {total}': '{shown} / 共 {total}',
+  'No #{tag} here': '这里没有 #{tag}',
+  Name: '名称',
+  '{count} {noun} in one local SQLite file. Edit a field here or in the sentence; both read the same rows.':
+    '{count} 个{noun}，位于一个本地 SQLite 文件中。在这里或句子中编辑字段，两者读取相同的行。',
+  '#{tag} entities, sortable by column': '#{tag} 实体，可按列排序',
+  Sortable: '可排序',
+  '{label} for {name}': '{name} 的 {label}',
+  'No #{tag} entities match this filter.': '没有 #{tag} 实体匹配此筛选条件。',
+
+  // Connections
+  'Agent access': '代理访问',
+  'Each connection names an agent and decides whether its writes apply at once or wait for approval in History.':
+    '每个连接对应一个代理，并决定其写入立即生效，还是在历史中等待批准。',
+  'Close connections': '关闭连接',
+  'Connection name': '连接名称',
+  'Write policy': '写入策略',
+  'Approval required (default)': '需要批准（默认）',
+  'Direct write': '直接写入',
+  'Adding…': '添加中…',
+  'Add connection': '添加连接',
+  'No connections yet. Add one above, then point your MCP client at the command below.':
+    '还没有连接。请在上方添加一个，然后让 MCP 客户端使用下面的命令。',
+  'Approval required': '需要批准',
+  Remove: '移除',
+  'MCP client config': 'MCP 客户端配置',
+  'Register the command above as a stdio MCP server in your agent client. Tools: list_tags, search_entities, get_entity, create_entity, update_entity_fields, get_recent_changes.':
+    '在代理客户端中，将上面的命令注册为 stdio MCP 服务器。工具：list_tags、search_entities、get_entity、create_entity、update_entity_fields、get_recent_changes。',
+  'MCP CLI not built yet. Run: pnpm --filter @endpaper/mcp build':
+    'MCP CLI 尚未构建。请运行：pnpm --filter @endpaper/mcp build',
+
+  // Field dialog
+  '#{tag} · block fields': '#{tag} · 块字段',
+  '(untitled)': '（未命名）',
+  'Close field editor': '关闭字段编辑器',
+  None: '无',
+  'This tag has no typed fields yet.': '此标签还没有类型化字段。',
+  'Changes sync to the sentence, table and board.': '更改会同步到句子、表格和看板。',
+  Save: '保存',
+
+  // History
+  Never: '从未',
+  'Audit trail': '审计记录',
+  'Every change by you and your agents. Undo one change, or approve agent writes.':
+    '记录你和代理的每一次更改。可以撤销单次更改，或批准代理的写入。',
+  'Close history': '关闭历史',
+  '{count} pending change needs review': '{count} 项待处理更改需要审核',
+  '{count} pending changes need review': '{count} 项待处理更改需要审核',
+  'Approve all': '全部批准',
+  'Reject all': '全部拒绝',
+  'No changes yet. Edit a block or connect an agent to see history here.':
+    '还没有更改。编辑一个块或连接代理，即可在这里查看历史。',
+  'Agent · {name}': '代理 · {name}',
+  You: '你',
+  Approve: '批准',
+  Reject: '拒绝',
+  'Undo this': '撤销此次更改',
+  pending: '待处理',
+  applied: '已生效',
+  rejected: '已拒绝',
+  reverted: '已撤销',
+
+  // Sync
+  'Self-hosted, end-to-end encrypted': '自托管，端到端加密',
+  'The server stores one encrypted snapshot per revision. Your passphrase stays on this computer and derives the encryption key locally.':
+    '服务器为每个修订版本存储一个加密快照。你的口令短语保留在本机，并在本地派生加密密钥。',
+  'Close sync': '关闭同步',
+  'Server URL': '服务器 URL',
+  'Notebook id': '笔记本 ID',
+  'Passphrase (min 8 characters)': '口令短语（至少 8 个字符）',
+  'Bearer token (optional)': 'Bearer 令牌（可选）',
+  'Enabling…': '正在启用…',
+  'Enable sync': '启用同步',
+  'Use the same server URL, notebook id, and passphrase on another device to join. The first sync on a new device reports a conflict until you choose Pull remote.':
+    '在另一台设备上使用相同的服务器 URL、笔记本 ID 和口令短语即可加入。新设备首次同步时会报告冲突，直到你选择“拉取远程”。',
+  Server: '服务器',
+  'Device id': '设备 ID',
+  'Last synced revision': '上次同步的修订版本',
+  'Last synced at': '上次同步时间',
+  'Syncing…': '同步中…',
+  'Sync now': '立即同步',
+  'Pull remote (replace local)': '拉取远程（替换本地）',
+  'Push local (overwrite remote)': '推送本地（覆盖远程）',
+  'Auto-sync every {interval} while Endpaper is open': 'Endpaper 打开时，每 {interval} 自动同步',
+  'Sync now pushes when only local files changed, pulls when only the server changed, and merges edits to different fields. When both sides changed the same field, it stops with a conflict. Local edits made before a forced pull are replaced by the remote snapshot.':
+    '“立即同步”在只有本地更改时推送，在只有服务器更改时拉取，并合并对不同字段的编辑。当双方更改了同一字段时，会停下并报告冲突。强制拉取前所做的本地编辑会被远程快照替换。',
+  'Disable sync on this device': '在此设备上停用同步',
+  '{value} ms': '{value} 毫秒',
+  '{value} s': '{value} 秒',
+
+  // Tag settings
+  'Field {number} needs a label': '字段 {number} 需要一个标签',
+  'Choice field "{label}" needs at least one option': '选择字段“{label}”至少需要一个选项',
+  'Tag schema': '标签结构',
+  'Fields for #{tag}': '#{tag} 的字段',
+  'Close tag settings': '关闭标签设置',
+  'Fields apply to every #{tag} entity. Values stay when the key and type still fit.':
+    '字段适用于每个 #{tag} 实体。只要键和类型仍然匹配，值就会保留。',
+  'No fields yet. Add one below.': '还没有字段。请在下方添加一个。',
+  Label: '标签',
+  Key: '键',
+  Type: '类型',
+  Status: '状态',
+  auto: '自动',
+  'Options (comma separated)': '选项（用逗号分隔）',
+  '＋ Add field': '＋ 添加字段',
+  'Changes are logged in History and can be undone.': '更改会记录在历史中，并可撤销。',
+  'Save fields': '保存字段',
+  text: '文本',
+  number: '数字',
+  choice: '选择',
+  rating: '评分',
+  checkbox: '复选框',
+
+  // Editor
+  'Page editor': '页面编辑器',
+  '＋ Add block': '＋ 添加块',
+  'Fold block': '折叠块',
+  'Toggle done': '切换完成状态',
+  'Open #{tag}': '打开 #{tag}',
+  '{label}: {value} of 5': '{label}：{value} / 5',
+  'Edit fields': '编辑字段',
+};
+
+export function languageLocale(language: Language): string {
+  return language === 'zh' ? 'zh-CN' : 'en-US';
+}
+
+const I18nContext = createContext<I18nValue>({
+  language: 'en',
+  setLanguage: () => {},
+  t: (text) => text,
+});
+
+function readStoredLanguage(): Language {
+  try {
+    const stored = window.localStorage.getItem('endpaper.language');
+    if (stored === 'en' || stored === 'zh') return stored;
+  } catch {
+    // localStorage can be unavailable
+  }
+  return 'en';
+}
+
+export function I18nProvider({ children }: { children: ReactNode }) {
+  const [language, setLanguage] = useState<Language>(readStoredLanguage);
+
+  useEffect(() => {
+    document.documentElement.lang = language === 'zh' ? 'zh-CN' : 'en';
+    try {
+      window.localStorage.setItem('endpaper.language', language);
+    } catch {
+      // localStorage can be unavailable
+    }
+  }, [language]);
+
+  const t = useCallback<Translate>(
+    (text, vars) => {
+      const template = language === 'zh' ? (zh[text] ?? text) : text;
+      if (!vars) return template;
+      return template.replace(/\{(\w+)\}/g, (match, name: string) =>
+        Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : match,
+      );
+    },
+    [language],
+  );
+
+  const value = useMemo(() => ({ language, setLanguage, t }), [language, t]);
+  return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
+}
+
+export function useI18n(): I18nValue {
+  return useContext(I18nContext);
+}

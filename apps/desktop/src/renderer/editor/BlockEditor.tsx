@@ -3,6 +3,7 @@ import { useEditor, EditorContent } from '@tiptap/react';
 import { TextSelection } from '@tiptap/pm/state';
 import type { BlockInput, EditorBlock } from '@endpaper/core';
 import { BlockExtension, Doc, TextNode, makeBlockId } from './blockExtension';
+import { useI18n } from '../i18n';
 
 function emptyBlock(): EditorBlock {
   return { id: `b-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, kind: 'paragraph', text: '', tag: null, depth: 0, position: 0 };
@@ -64,13 +65,14 @@ export function BlockEditor({
   initialBlocks: EditorBlock[];
   onChange: (blocks: BlockInput[]) => void;
 }) {
+  const { t } = useI18n();
   const editor = useEditor({
     extensions: [Doc, TextNode, BlockExtension],
     content: blocksToDoc(initialBlocks),
     editorProps: {
       attributes: {
         class: 'endpaper-editor',
-        'aria-label': 'Page editor',
+        'aria-label': t('Page editor'),
         spellcheck: 'false',
       },
     },
@@ -91,12 +93,17 @@ export function BlockEditor({
     };
   }, [editor]);
 
+  useEffect(() => {
+    if (!editor) return;
+    editor.view.dom.setAttribute('aria-label', t('Page editor'));
+  }, [editor, t]);
+
   if (!editor) return null;
   return (
     <>
       <EditorContent editor={editor} />
       <button type="button" className="add-block-btn" data-testid="add-block" onClick={() => appendBlock(editor)}>
-        ＋ Add block
+        {t('＋ Add block')}
       </button>
     </>
   );

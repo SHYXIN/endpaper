@@ -10,6 +10,7 @@ import { TagSettingsDialog } from './components/TagSettingsDialog';
 import { SyncDrawer } from './components/SyncDrawer';
 import { BlockEditor } from './editor/BlockEditor';
 import { EditorContext, type EditorContextValue } from './editor/EditorContext';
+import { useI18n, type Language } from './i18n';
 
 type View = 'doc' | 'table' | 'board';
 type SaveStatus = 'saved' | 'saving' | 'error';
@@ -18,7 +19,24 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function LanguageSelect() {
+  const { language, setLanguage, t } = useI18n();
+  return (
+    <select
+      className="language-select"
+      data-testid="language-select"
+      aria-label={t('Language')}
+      value={language}
+      onChange={(event) => setLanguage(event.target.value as Language)}
+    >
+      <option value="en">English</option>
+      <option value="zh">简体中文</option>
+    </select>
+  );
+}
+
 export function App() {
+  const { t } = useI18n();
   const [state, setState] = useState<NotebookState | null>(null);
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [activePageId, setActivePageId] = useState<string | null>(null);
@@ -130,11 +148,11 @@ export function App() {
         } catch (error) {
           pendingSaveRef.current = false;
           setSaveStatus('error');
-          showToast(`Save failed: ${errorText(error)}`);
+          showToast(t('Save failed: {error}', { error: errorText(error) }));
         }
       }, 300);
     },
-    [applyState, showToast],
+    [applyState, showToast, t],
   );
 
   const reloadPage = useCallback(async (pageId: string, bumpEditor: boolean) => {
@@ -182,7 +200,7 @@ export function App() {
 
   const handleNewPage = useCallback(async () => {
     try {
-      const res = await window.endpaper.createPage('Untitled page');
+      const res = await window.endpaper.createPage(t('Untitled page'));
       applyState(res.state);
       activePageIdRef.current = res.page.page.id;
       setActivePageId(res.page.page.id);
@@ -190,9 +208,9 @@ export function App() {
       setEditorReload((n) => n + 1);
       setView('doc');
     } catch (error) {
-      showToast(`Could not create a page: ${errorText(error)}`);
+      showToast(t('Could not create a page: {error}', { error: errorText(error) }));
     }
-  }, [applyState, showToast]);
+  }, [applyState, showToast, t]);
 
   const handleRenamePage = useCallback(
     async (pageId: string, title: string) => {
@@ -202,10 +220,10 @@ export function App() {
         if (activePageIdRef.current === pageId) setPageData(res.page);
         setRenamingPageId(null);
       } catch (error) {
-        showToast(`Rename failed: ${errorText(error)}`);
+        showToast(t('Rename failed: {error}', { error: errorText(error) }));
       }
     },
-    [applyState, showToast],
+    [applyState, showToast, t],
   );
 
   const handleDeletePage = useCallback(
@@ -232,10 +250,10 @@ export function App() {
           }
         }
       } catch (error) {
-        showToast(`Delete failed: ${errorText(error)}`);
+        showToast(t('Delete failed: {error}', { error: errorText(error) }));
       }
     },
-    [applyState, showToast],
+    [applyState, showToast, t],
   );
 
   const afterOpChange = useCallback(
@@ -252,10 +270,10 @@ export function App() {
       try {
         await afterOpChange(await window.endpaper.approveOp(id));
       } catch (error) {
-        showToast(`Approve failed: ${errorText(error)}`);
+        showToast(t('Approve failed: {error}', { error: errorText(error) }));
       }
     },
-    [afterOpChange, showToast],
+    [afterOpChange, showToast, t],
   );
 
   const handleReject = useCallback(
@@ -263,10 +281,10 @@ export function App() {
       try {
         await afterOpChange(await window.endpaper.rejectOp(id));
       } catch (error) {
-        showToast(`Reject failed: ${errorText(error)}`);
+        showToast(t('Reject failed: {error}', { error: errorText(error) }));
       }
     },
-    [afterOpChange, showToast],
+    [afterOpChange, showToast, t],
   );
 
   const handleUndo = useCallback(
@@ -274,10 +292,10 @@ export function App() {
       try {
         await afterOpChange(await window.endpaper.undoOp(id));
       } catch (error) {
-        showToast(`Undo failed: ${errorText(error)}`);
+        showToast(t('Undo failed: {error}', { error: errorText(error) }));
       }
     },
-    [afterOpChange, showToast],
+    [afterOpChange, showToast, t],
   );
 
   const handleApproveAll = useCallback(
@@ -287,10 +305,10 @@ export function App() {
         for (const id of ids) last = await window.endpaper.approveOp(id);
         if (last) await afterOpChange(last);
       } catch (error) {
-        showToast(`Approve failed: ${errorText(error)}`);
+        showToast(t('Approve failed: {error}', { error: errorText(error) }));
       }
     },
-    [afterOpChange, showToast],
+    [afterOpChange, showToast, t],
   );
 
   const handleRejectAll = useCallback(
@@ -300,10 +318,10 @@ export function App() {
         for (const id of ids) last = await window.endpaper.rejectOp(id);
         if (last) await afterOpChange(last);
       } catch (error) {
-        showToast(`Reject failed: ${errorText(error)}`);
+        showToast(t('Reject failed: {error}', { error: errorText(error) }));
       }
     },
-    [afterOpChange, showToast],
+    [afterOpChange, showToast, t],
   );
 
   const handleCreateConnection = useCallback(
@@ -334,11 +352,16 @@ export function App() {
     try {
       const res = await window.endpaper.exportNotebook();
       applyState(res.state);
-      showToast(`Exported Markdown and JSON:\n${res.files.markdownPath}\n${res.files.jsonPath}`);
+      showToast(
+        t('Exported Markdown and JSON:\n{markdownPath}\n{jsonPath}', {
+          markdownPath: res.files.markdownPath,
+          jsonPath: res.files.jsonPath,
+        }),
+      );
     } catch (error) {
-      showToast(`Export failed: ${errorText(error)}`);
+      showToast(t('Export failed: {error}', { error: errorText(error) }));
     }
-  }, [applyState, showToast]);
+  }, [applyState, showToast, t]);
 
   const handleConfigureSync = useCallback(
     async (input: SyncConfigInput) => {
@@ -437,10 +460,12 @@ export function App() {
         const entity = entityMap.get(entityId);
         if (!entity) return;
         const nextStatus = entity.fields.status === 'Done' ? 'To do' : 'Done';
-        void patchEntity(entityId, { status: nextStatus }).catch((error) => showToast(`Update failed: ${errorText(error)}`));
+        void patchEntity(entityId, { status: nextStatus }).catch((error) =>
+          showToast(t('Update failed: {error}', { error: errorText(error) })),
+        );
       },
     }),
-    [entityMap, state?.tags, patchEntity, showToast],
+    [entityMap, state?.tags, patchEntity, showToast, t],
   );
 
   useEffect(() => {
@@ -460,7 +485,7 @@ export function App() {
           setSyncConflict(res.result.message);
           if (conflictNotifiedRef.current !== res.result.message) {
             conflictNotifiedRef.current = res.result.message;
-            showToast(`Sync conflict: ${res.result.message}`);
+            showToast(t('Sync conflict: {message}', { message: res.result.message }));
           }
         } else if (res.result.action === 'pulled' || res.result.action === 'pushed') {
           autoSyncBlockedRef.current = false;
@@ -475,13 +500,14 @@ export function App() {
       }
     }, interval);
     return () => clearInterval(timer);
-  }, [syncConfig?.configured, syncConfig?.autoSync, info?.syncIntervalMs, reloadAfterSync, showToast]);
+  }, [syncConfig?.configured, syncConfig?.autoSync, info?.syncIntervalMs, reloadAfterSync, showToast, t]);
 
   if (bootError) {
     return (
       <div className="boot-screen" data-testid="boot-error">
-        <h1>Endpaper could not open this notebook</h1>
+        <h1>{t('Endpaper could not open this notebook')}</h1>
         <pre>{bootError}</pre>
+        <LanguageSelect />
       </div>
     );
   }
@@ -489,7 +515,8 @@ export function App() {
   if (!ready || !state) {
     return (
       <div className="boot-screen" data-testid="loading">
-        Opening notebook…
+        <span>{t('Opening notebook…')}</span>
+        <LanguageSelect />
       </div>
     );
   }
@@ -499,7 +526,7 @@ export function App() {
 
   return (
     <div className="app">
-      <aside className="sidebar" aria-label="Notebook navigation">
+      <aside className="sidebar" aria-label={t('Notebook navigation')}>
         <div className="brand">
           <svg className="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M5 4.5h9.5L19 9v10.5H5z" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" />
@@ -514,21 +541,21 @@ export function App() {
             <circle cx="11" cy="11" r="6.2" fill="none" stroke="currentColor" strokeWidth="1.7" />
             <path d="m15.7 15.7 4 4" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
           </svg>
-          <span>Search</span>
+          <span>{t('Search')}</span>
         </div>
-        <nav className="nav" aria-label="Views">
+        <nav className="nav" aria-label={t('Views')}>
           <button type="button" className={`nav-item${view === 'doc' ? ' is-active' : ''}`} data-testid="nav-document" onClick={() => setView('doc')}>
-            <span aria-hidden="true">☀</span> Today
+            <span aria-hidden="true">☀</span> {t('Today')}
           </button>
           <button type="button" className={`nav-item${view === 'table' ? ' is-active' : ''}`} data-testid="nav-table" onClick={() => setView('table')}>
-            <span aria-hidden="true">▦</span> Library
+            <span aria-hidden="true">▦</span> {t('Library')}
           </button>
           <button type="button" className={`nav-item${view === 'board' ? ' is-active' : ''}`} data-testid="nav-board" onClick={() => setView('board')}>
-            <span aria-hidden="true">▤</span> Board
+            <span aria-hidden="true">▤</span> {t('Board')}
           </button>
         </nav>
 
-        <div className="side-section">Pages</div>
+        <div className="side-section">{t('Pages')}</div>
         <div className="page-list">
           {state.pages.map((page) => {
             if (renamingPageId === page.id) {
@@ -540,7 +567,7 @@ export function App() {
                   <input
                     className="page-rename-input"
                     data-testid="rename-page-input"
-                    aria-label={`Rename ${page.title}`}
+                    aria-label={t('Rename {title}', { title: page.title })}
                     autoFocus
                     value={renameDraft}
                     onChange={(event) => setRenameDraft(event.target.value)}
@@ -570,14 +597,14 @@ export function App() {
             if (confirmDeletePageId === page.id) {
               return (
                 <div key={page.id} className="page-row is-confirming" data-testid={`delete-row-${page.id}`}>
-                  <span className="page-confirm-text">Delete "{page.title}"?</span>
+                  <span className="page-confirm-text">{t('Delete "{title}"?', { title: page.title })}</span>
                   <button
                     type="button"
                     className="btn-small danger"
                     data-testid={`confirm-delete-page-${page.id}`}
                     onClick={() => void handleDeletePage(page.id)}
                   >
-                    Delete
+                    {t('Delete')}
                   </button>
                   <button
                     type="button"
@@ -585,7 +612,7 @@ export function App() {
                     data-testid={`cancel-delete-page-${page.id}`}
                     onClick={() => setConfirmDeletePageId(null)}
                   >
-                    Cancel
+                    {t('Cancel')}
                   </button>
                 </div>
               );
@@ -606,8 +633,8 @@ export function App() {
                   <button
                     type="button"
                     className="page-action"
-                    title="Rename page"
-                    aria-label={`Rename ${page.title}`}
+                    title={t('Rename page')}
+                    aria-label={t('Rename {title}', { title: page.title })}
                     data-testid={`rename-page-${page.id}`}
                     onClick={() => {
                       cancelRenameRef.current = false;
@@ -622,8 +649,8 @@ export function App() {
                     <button
                       type="button"
                       className="page-action danger"
-                      title="Delete page"
-                      aria-label={`Delete ${page.title}`}
+                      title={t('Delete page')}
+                      aria-label={t('Delete {title}', { title: page.title })}
                       data-testid={`delete-page-${page.id}`}
                       onClick={() => {
                         setRenamingPageId(null);
@@ -638,11 +665,11 @@ export function App() {
             );
           })}
           <button type="button" className="nav-item nav-new" data-testid="new-page" onClick={() => void handleNewPage()}>
-            <span aria-hidden="true">＋</span> New page
+            <span aria-hidden="true">＋</span> {t('New page')}
           </button>
         </div>
 
-        <div className="side-section">Tags</div>
+        <div className="side-section">{t('Tags')}</div>
         <div className="tag-list">
           {state.tags.map((tag) => (
             <button
@@ -665,7 +692,7 @@ export function App() {
         <div className="side-foot">
           <span className="local-dot" aria-hidden="true" />
           <div>
-            <div>Local SQLite file · offline</div>
+            <div>{t('Local SQLite file · offline')}</div>
             <div className="side-path" title={state.path} data-testid="notebook-path">
               {state.path.split(/[\\/]/).pop()}
             </div>
@@ -675,52 +702,53 @@ export function App() {
 
       <div className="main">
         <header className="topbar">
-          <div className="view-tabs" role="tablist" aria-label="Views">
+          <div className="view-tabs" role="tablist" aria-label={t('Views')}>
             <button type="button" role="tab" className="view-tab" data-testid="view-doc" aria-selected={view === 'doc'} onClick={() => setView('doc')}>
-              Document
+              {t('Document')}
             </button>
             <button type="button" role="tab" className="view-tab" data-testid="view-table" aria-selected={view === 'table'} onClick={() => setView('table')}>
-              Table
+              {t('Table')}
             </button>
             <button type="button" role="tab" className="view-tab" data-testid="view-board" aria-selected={view === 'board'} onClick={() => setView('board')}>
-              Board
+              {t('Board')}
             </button>
           </div>
           <div className="topbar-right">
             <span className={`save-status ${saveStatus}`} data-testid="save-status" data-state={saveStatus}>
-              {saveStatus === 'saved' ? 'Saved' : saveStatus === 'saving' ? 'Saving…' : 'Save failed'}
+              {saveStatus === 'saved' ? t('Saved') : saveStatus === 'saving' ? t('Saving…') : t('Save failed')}
             </span>
             <button type="button" className="top-btn" data-testid="sync-button" onClick={() => setSyncOpen(true)}>
-              Sync
+              {t('Sync')}
               {syncConflict ? (
-                <span className="sync-alert-dot" aria-label="Sync conflict" />
+                <span className="sync-alert-dot" aria-label={t('Sync conflict')} />
               ) : syncConfig?.configured ? (
-                <span className="sync-on-dot" aria-label="Sync enabled" />
+                <span className="sync-on-dot" aria-label={t('Sync enabled')} />
               ) : null}
             </button>
             <button type="button" className="top-btn" data-testid="export-button" onClick={() => void handleExport()}>
-              Export MD + JSON
+              {t('Export MD + JSON')}
             </button>
             <button type="button" className="top-btn" data-testid="connections-button" onClick={() => setConnectionsOpen(true)}>
-              Connections
+              {t('Connections')}
             </button>
             <button type="button" className="top-btn" data-testid="history-button" onClick={() => setHistoryOpen(true)}>
-              History
+              {t('History')}
               {pendingCount > 0 ? (
                 <span className="pending-badge" data-testid="pending-badge">
                   {pendingCount}
                 </span>
               ) : null}
             </button>
+            <LanguageSelect />
           </div>
         </header>
 
         {syncConflict ? (
           <div className="sync-banner" role="alert" data-testid="sync-conflict-banner">
-            <span>Sync needs attention: {syncConflict}</span>
+            <span>{t('Sync needs attention: {message}', { message: syncConflict })}</span>
             <span className="sync-banner-actions">
               <button type="button" className="btn-small primary" data-testid="sync-banner-open" onClick={() => setSyncOpen(true)}>
-                Open Sync
+                {t('Open Sync')}
               </button>
             </span>
           </div>
@@ -731,13 +759,13 @@ export function App() {
             <div className="doc-wrap" data-testid="document-view">
               {pageData ? (
                 <article className="doc">
-                  <div className="crumb">Notebook › {pageData.page.title}</div>
+                  <div className="crumb">{t('Notebook › {title}', { title: pageData.page.title })}</div>
                   <div className="title-row">
                     <h1 data-testid="page-title">{pageData.page.title}</h1>
-                    <span className="tag tag-day">Today</span>
+                    <span className="tag tag-day">{t('Today')}</span>
                   </div>
                   <p className="editor-hint">
-                    Enter new block · Tab indent · Shift+Tab outdent · type #book or #task at the end of a block to make it an entity
+                    {t('Enter new block · Tab indent · Shift+Tab outdent · type #book or #task at the end of a block to make it an entity')}
                   </p>
                   <EditorContext.Provider value={editorContext}>
                     <BlockEditor
@@ -748,7 +776,7 @@ export function App() {
                   </EditorContext.Provider>
                 </article>
               ) : (
-                <p className="empty-note">Loading page…</p>
+                <p className="empty-note">{t('Loading page…')}</p>
               )}
             </div>
           ) : null}
@@ -763,7 +791,7 @@ export function App() {
                 onPatchField={async (entityId, field, value) => {
                   await patchEntity(entityId, { [field]: value });
                 }}
-                onError={(message) => showToast(`Update failed: ${message}`)}
+                onError={(message) => showToast(t('Update failed: {error}', { error: message }))}
               />
             </div>
           ) : null}

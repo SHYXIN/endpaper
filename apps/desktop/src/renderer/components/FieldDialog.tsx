@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { EntityRecord, TagSchema } from '@endpaper/core';
+import { useI18n } from '../i18n';
 
 function stars(value: unknown): string {
   const n = Math.max(0, Math.min(5, Number(value) || 0));
@@ -14,6 +15,7 @@ interface Props {
 }
 
 export function FieldDialog({ entity, schema, onClose, onSave }: Props) {
+  const { t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [draft, setDraft] = useState<Record<string, unknown>>(() => ({ ...entity.fields }));
   const [error, setError] = useState('');
@@ -72,11 +74,11 @@ export function FieldDialog({ entity, schema, onClose, onSave }: Props) {
       <header className="dialog-head">
         <div>
           <p className="dialog-kicker">
-            #{entity.tag} · block fields
+            {t('#{tag} · block fields', { tag: entity.tag })}
           </p>
-          <h2 id="field-dialog-title">{entity.name || '(untitled)'}</h2>
+          <h2 id="field-dialog-title">{entity.name || t('(untitled)')}</h2>
         </div>
-        <button type="button" className="icon-btn" aria-label="Close field editor" data-testid="field-close" onClick={() => dialogRef.current?.close()}>
+        <button type="button" className="icon-btn" aria-label={t('Close field editor')} data-testid="field-close" onClick={() => dialogRef.current?.close()}>
           ✕
         </button>
       </header>
@@ -106,7 +108,7 @@ export function FieldDialog({ entity, schema, onClose, onSave }: Props) {
                   <select data-field={def.key} value={Number(value) || 0} onChange={(event) => setField(def.key, Number(event.target.value))}>
                     {[0, 1, 2, 3, 4, 5].map((n) => (
                       <option key={n} value={n}>
-                        {n === 0 ? 'None' : stars(n)}
+                        {n === 0 ? t('None') : stars(n)}
                       </option>
                     ))}
                   </select>
@@ -137,7 +139,7 @@ export function FieldDialog({ entity, schema, onClose, onSave }: Props) {
             );
           })}
         </div>
-        {schema.fields.length === 0 ? <p className="dialog-note">This tag has no typed fields yet.</p> : null}
+        {schema.fields.length === 0 ? <p className="dialog-note">{t('This tag has no typed fields yet.')}</p> : null}
         {error ? (
           <p className="dialog-error" role="alert" data-testid="field-error">
             {error}
@@ -146,13 +148,13 @@ export function FieldDialog({ entity, schema, onClose, onSave }: Props) {
       </div>
 
       <footer className="dialog-foot">
-        <span className="dialog-note">Changes sync to the sentence, table and board.</span>
+        <span className="dialog-note">{t('Changes sync to the sentence, table and board.')}</span>
         <div className="dialog-actions">
           <button type="button" className="btn-secondary" data-testid="field-cancel" onClick={() => dialogRef.current?.close()}>
-            Cancel
+            {t('Cancel')}
           </button>
           <button type="button" className="btn-primary" data-testid="field-save" disabled={saving} onClick={handleSave}>
-            {saving ? 'Saving…' : 'Save'}
+            {saving ? t('Saving…') : t('Save')}
           </button>
         </div>
       </footer>
