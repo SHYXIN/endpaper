@@ -1,13 +1,21 @@
 import { useMemo, useState } from 'react';
 import type { EntityRecord, TagSchema } from '@endpaper/core';
 import { languageLocale, useI18n } from '../i18n';
+import type { SavedViewSnapshot } from '../savedViews';
+import { SavedViewsBar } from './SavedViewsBar';
 
 interface Props {
+  notebookPath: string;
   entities: EntityRecord[];
   schema: TagSchema;
   onOpenTagSettings: () => void;
   onPatchField: (entityId: string, field: string, value: unknown) => Promise<void>;
   onError: (message: string) => void;
+}
+
+interface SortState {
+  key: string;
+  dir: 'ascending' | 'descending';
 }
 
 function stars(value: unknown): string {
@@ -20,10 +28,11 @@ function formatValue(value: unknown): string {
   return String(value);
 }
 
-export function TableView({ entities, schema, onOpenTagSettings, onPatchField, onError }: Props) {
+export function TableView({ notebookPath, entities, schema, onOpenTagSettings, onPatchField, onError }: Props) {
   const { t, language } = useI18n();
   const [filter, setFilter] = useState('');
-  const [sort, setSort] = useState<{ key: string; dir: 'ascending' | 'descending' }>({ key: 'name', dir: 'ascending' });
+  const [sort, setSort] = useState<SortState>({ key: 'name', dir: 'ascending' });
+  const [hiddenColumns, setHiddenColumns] = useState<string[]>([]);
   const collator = useMemo(() => new Intl.Collator(languageLocale(language), { numeric: true, sensitivity: 'base' }), [language]);
 
   const columns = useMemo(
@@ -32,6 +41,32 @@ export function TableView({ entities, schema, onOpenTagSettings, onPatchField, o
       ...schema.fields.map((def) => ({ key: def.key, label: def.label, type: def.type, def })),
     ],
     [schema, t],
+  );
+
+  const visibleColumns = useMemo(
+    () => columns.filter((column) => column.key === 'name' || !hiddenColumns.includes(column.key)),
+    [columns, hiddenColumns],
+  );
+  const visibleFieldKeys = useMemo(() => new Set(visibleColumns.map((column) => column.key)), [visibleColumns]);
+  const visibleFields = useMemo(
+    () => schema.fields.filter((field) => visibleFieldKeys.has(field.key)),
+    [schema.fields, visibleFieldKeys],
+  );
+  const effectiveSort = useMemo<SortState>(
+    () =>
+      visibleColumns.some((column) => column.key === sort.key)
+        ? sort
+        : { key: 'name', dir: 'ascending' },
+    [visibleColumns, sort],
+  );
+  const snapshot = useMemo<SavedViewSnapshot>(
+    () => ({
+      filter,
+      sortField: effectiveSort.key,
+      sortDirection: effectiveSort.dir === 'ascending' ? 'asc' : 'desc',
+      columns: visibleColumns.map((column) => column.key),
+    }),
+    [filter, effectiveSort, visibleColumns],
   );
 
   const noun = entities.length === 1 ? t('entity') : t('entities');
@@ -45,25 +80,46 @@ export function TableView({ entities, schema, onOpenTagSettings, onPatchField, o
         return Object.values(entity.fields).some((value) => String(value).toLowerCase().includes(needle));
       });
     }
-    const factor = sort.dir === 'ascending' ? 1 : -1;
+    const factor = effectiveSort.dir === 'ascending' ? 1 : -1;
     const valueOf = (entity: EntityRecord) => {
-      if (sort.key === 'name') return entity.name;
-      const def = schema.fields.find((f) => f.key === sort.key);
-      const raw = entity.fields[sort.key];
+      if (effectiveSort.key === 'name') return entity.name;
+      const def = schema.fields.find((f) => f.key === effectiveSort.key);
+      const raw = entity.fields[effectiveSort.key];
       if (def?.type === 'rating' || def?.type === 'number') return Number(raw) || 0;
       return String(raw ?? '');
     };
-    const numeric = sort.key !== 'name' && ['rating', 'number'].includes(schema.fields.find((f) => f.key === sort.key)?.type ?? '');
+    const numeric =
+      effectiveSort.key !== 'name' &&
+      ['rating', 'number'].includes(schema.fields.find((f) => f.key === effectiveSort.key)?.type ?? '');
     return [...rows].sort((a, b) => {
       const av = valueOf(a);
       const bv = valueOf(b);
       if (numeric) return factor * (Number(av) - Number(bv));
       return factor * collator.compare(String(av), String(bv));
     });
-  }, [entities, filter, sort, schema, collator]);
+  }, [entities, filter, effectiveSort, schema, collator]);
 
   function toggleSort(key: string) {
-    setSort((prev) => ({ key, dir: prev.key === key && prev.dir === 'ascending' ? 'descending' : 'ascending' }));
+    setSort({ key, dir: effectiveSort.key === key && effectiveSort.dir === 'ascending' ? 'descending' : 'ascending' });
+  }
+
+  function toggleColumn(key: string) {
+    if (key === 'name') return;
+    const hiding = !hiddenColumns.includes(key);
+    setHiddenColumns((prev) =>
+      hiding ? [...prev.filter((item) => item !== key), key] : prev.filter((item) => item !== key),
+    );
+    if (hiding && sort.key === key) setSort({ key: 'name', dir: 'ascending' });
+  }
+
+  function applySnapshot(next: SavedViewSnapshot) {
+    setFilter(next.filter);
+    setSort({ key: next.sortField, dir: next.sortDirection === 'asc' ? 'ascending' : 'descending' });
+    setHiddenColumns(
+      columns
+        .filter((column) => column.key !== 'name' && !next.columns.includes(column.key))
+        .map((column) => column.key),
+    );
   }
 
   function patch(entityId: string, field: string, value: unknown) {
@@ -92,6 +148,15 @@ export function TableView({ entities, schema, onOpenTagSettings, onPatchField, o
           </button>
         </div>
       </div>
+      <SavedViewsBar
+        notebookPath={notebookPath}
+        schema={schema}
+        fields={schema.fields}
+        kind="table"
+        snapshot={snapshot}
+        onApply={applySnapshot}
+        onToggleColumn={toggleColumn}
+      />
       <div className="data-toolbar">
         <input
           className="filter-input"
@@ -111,13 +176,13 @@ export function TableView({ entities, schema, onOpenTagSettings, onPatchField, o
           <caption className="sr-only">{t('#{tag} entities, sortable by column', { tag: schema.name })}</caption>
           <thead>
             <tr>
-              {columns.map((column) => {
-                const active = sort.key === column.key;
+              {visibleColumns.map((column) => {
+                const active = effectiveSort.key === column.key;
                 return (
-                  <th key={column.key} scope="col" data-type={column.type === 'number' || column.type === 'rating' ? 'number' : 'text'} aria-sort={active ? sort.dir : undefined}>
+                  <th key={column.key} scope="col" data-type={column.type === 'number' || column.type === 'rating' ? 'number' : 'text'} aria-sort={active ? effectiveSort.dir : undefined}>
                     <button type="button" data-testid={`sort-${column.key}`} aria-description={t('Sortable')} onClick={() => toggleSort(column.key)}>
                       {column.label}
-                      {active ? <span aria-hidden="true">{sort.dir === 'ascending' ? ' ↑' : ' ↓'}</span> : null}
+                      {active ? <span aria-hidden="true">{effectiveSort.dir === 'ascending' ? ' ↑' : ' ↓'}</span> : null}
                     </button>
                   </th>
                 );
@@ -130,7 +195,7 @@ export function TableView({ entities, schema, onOpenTagSettings, onPatchField, o
                 <td className="cell-name" data-bind={`${entity.id}.name`}>
                   {entity.name}
                 </td>
-                {schema.fields.map((def) => {
+                {visibleFields.map((def) => {
                   const value = entity.fields[def.key];
                   if (def.type === 'choice') {
                     return (

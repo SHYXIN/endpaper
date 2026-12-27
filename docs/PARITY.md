@@ -35,7 +35,7 @@ Captured on 2026-12-27 at commit `a995ba0` before starting the parity work:
 
 - [x] **P0-01 Global search.** A real input searches page titles, block text, entity names, and field values across the notebook. Results navigate to the page and block. Keyboard users can choose a result and dismiss the panel. Evidence: `packages/core/test/core.test.ts` search cases, E2E criterion 1c, README What works. Verified 2026-12-27 with `pnpm typecheck`, 45 unit tests, 13 E2E checks, 0 console errors.
 - [x] **P0-02 Inline queries.** A document block embeds a filtered view of entities. Editing an entity updates the embedded result. Users can insert, edit, and delete the block. Evidence: 10 core tests in `packages/core/test/inline-query.test.ts`, E2E criterion 1d, README What works. Verified 2026-12-27 with `pnpm typecheck`, 56 unit tests, 14 E2E checks, 0 console errors.
-- [ ] **P0-03 Saved views.** A tag can keep more than one table or board view with its own filter, sort, and visible columns. The view list survives restart.
+- [x] **P0-03 Saved views.** A tag can keep more than one table or board view with its own filter, sort, and visible columns. The view list survives restart. Evidence: E2E criterion 1e and the SavedView tests in its reload and restart checks. Verified 2026-12-27 with `pnpm typecheck`, 56 unit tests, 15 E2E checks, 0 console errors. Stored locally in `localStorage` under `endpaper.savedViews`; sync and export remain open in P3-07.
 - [ ] **P0-04 Links, mentions, backlinks.** Pages can link to other pages. Typing `@` mentions a page or entity. Linked pages show what points to them.
 - [ ] **P0-05 Attachments.** Image and file blocks can be inserted, previewed, renamed, and opened from the local notebook.
 - [ ] **P0-06 Page hierarchy.** Pages can be reordered and nested. Deleting a page keeps a recoverable trash entry beyond one undo click.
@@ -66,3 +66,4 @@ Captured on 2026-12-27 at commit `a995ba0` before starting the parity work:
 - [ ] **P3-04 Platform release.** Builds exist for macOS and Linux. Windows signing, a custom icon, auto-update, and installer-wizard automation are in place.
 - [ ] **P3-05 Localization depth.** The UI follows the system locale, the language setting lives in the settings dialog, and core messages can be shown in every supported language.
 - [ ] **P3-06 Scale and external changes.** Search and views stay responsive on a large notebook, and edits made by another process are picked up without restart.
+- [ ] **P3-07 View sync and portability.** Saved views move between devices through encrypted sync and travel with notebook export instead of living only in a local app profile.

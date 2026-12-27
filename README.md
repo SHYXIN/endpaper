@@ -14,6 +14,7 @@ Status: **v0.2 alpha** under AGPL-3.0. Self-hosted encrypted sync and a Windows 
 - Edit a field from the chip dialog in the document or from the table. Both views read and write the same row.
 - **Inline views** embed a live filtered view of one tag inside a document block. **＋ Inline view** appends a block with the first tag, filter empty, sort by name, ascending, limit 10. **Edit** changes the tag, filter, sort, direction, and limit; **Remove** deletes the block. Rows open the field dialog, and editing or adding an entity rerenders the embedded results without reopening the page.
 - Every tag in the sidebar opens a table and a board. Table view sorts by any column and filters by text. Board view groups entities by the tag's first choice field, such as `Status`, and filters by text.
+- **Saved views** let a tag keep several named Table and Board views. Each view owns its filter, sort field and direction, and visible columns. **Save view** captures the current state, clicking a saved view reapplies it, and **Columns** hides table headers and cells, board card fields, or the rating footer. Name always stays visible. Board cards sort inside each first-choice group; number and rating fields sort numerically. Changing controls leaves the saved record alone until a new view is saved. Opening Table or Board starts from its default state, and the saved view list survives reloads.
 - **Tag settings** in Table or Board view adds, removes, and changes typed fields for any tag. Schema changes are logged in History and can be undone.
 - Append-only change log with per-change undo. History lists changes from you and from agents.
 - Pages can be created, renamed, and deleted. Page changes are logged and undoable.
@@ -272,7 +273,7 @@ pnpm package:win   # builds the Windows x64 installer under apps/desktop/release
 pnpm smoke:packaged  # starts the unpacked packaged app and its bundled MCP wrapper
 ```
 
-On 2026-12-27, `pnpm test` passed 56 tests: 34 core, 6 MCP, and 16 sync. `pnpm test:e2e` passed 14 checks with zero console errors. The E2E script covers these points:
+On 2026-12-27, `pnpm test` passed 56 tests: 34 core, 6 MCP, and 16 sync. `pnpm test:e2e` passed 15 checks with zero console errors. The E2E script covers these points:
 
 1. The app boots offline from one local SQLite file and the `readme` table lists all seven tables.
 2. The language selector switches the interface to Simplified Chinese and back to English. The choice is stored in `localStorage`, `document.documentElement.lang` follows it, and notebook data stays unchanged.
@@ -287,6 +288,7 @@ On 2026-12-27, `pnpm test` passed 56 tests: 34 core, 6 MCP, and 16 sync. `pnpm t
 11. A direct connection applies an agent change at once. History shows the agent name, **Undo this** restores the old value, and an agent-created entity appears in the document.
 12. Export writes Markdown and JSON files under `Exports/` with the expected blocks and entities.
 13. Auto-sync pushes an encrypted snapshot to a real server without a manual click. A second device pulls it, edits an entity, and pushes the edit. The app pulls that edit. Concurrent edits to different fields auto-merge, including colliding op ids. Concurrent edits to the same field report a conflict that **Pull remote** resolves. Auto-sync pulls a later device edit and raises a conflict banner for a same-field clash; **Open Sync** plus **Pull remote** clears it. The server payload contains no notebook plaintext.
+14. **Saved views** keep separate Table and Board filters, sorts, and columns for one tag. Both views and their settings survive reloads, deleted views stay gone after another reload, and bad stored records or JSON do not crash the views.
 
 The E2E run writes screenshots to `apps/desktop/e2e-artifacts/` (ignored by git). The README uses copies in `docs/screenshots/`.
 
@@ -307,6 +309,7 @@ The remaining Fennick parity gaps are tracked in [docs/PARITY.md](docs/PARITY.md
 - Only Windows x64 was packaged and tested. The installer is not code signed, uses the default Electron icon, and has no auto-update yet. The packaged app and its bundled MCP were smoke tested; the installer wizard itself has not been run in CI. The sync server is not in the installer.
 - Global search is a case-insensitive literal substring match over page titles, block text, entity names, and field values. There is no fuzzy ranking or full-text index yet.
 - Inline views keep one declarative query in a document block and show the tag's schema columns. They have no nested queries or computed columns. An unknown sort field falls back to Name. Markdown export writes the query summary, not the computed result table.
+- Saved views live only in this app profile's `localStorage` under `endpaper.savedViews`, a JSON map keyed by the notebook path. They are not stored in SQLite, notebook export, or sync snapshots, and another device or profile will not see them. Moving the notebook to another path loses the association.
 
 ## License
 

@@ -808,6 +808,7 @@ export function App() {
             <div className="data-wrap">
               <TableView
                 key={activeSchema.name}
+                notebookPath={state.path}
                 entities={activeEntities}
                 schema={activeSchema}
                 onOpenTagSettings={() => setTagSettingsTag(activeSchema.name)}
@@ -823,6 +824,7 @@ export function App() {
             <div className="data-wrap">
               <BoardView
                 key={activeSchema.name}
+                notebookPath={state.path}
                 entities={activeEntities}
                 schema={activeSchema}
                 onOpenTagSettings={() => setTagSettingsTag(activeSchema.name)}

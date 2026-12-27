@@ -530,6 +530,439 @@ try {
     };
   });
 
+  await step('criterion 1e: saved views keep separate table and board filters, sorts, and columns across reloads', async () => {
+    const storageKey = 'endpaper.savedViews';
+    const viewBar = page.locator('[data-testid="view-bar"]');
+    const savedViewButtons = viewBar.locator('[data-testid^="saved-view-"]');
+    const readStore = async () => {
+      const stored = await page.evaluate((key) => window.localStorage.getItem(key), storageKey);
+      return stored ? JSON.parse(stored) : {};
+    };
+    const viewsForPath = async () => (await readStore())[notebookPath] ?? [];
+    const headerKeys = () =>
+      page
+        .locator('#bookTable thead th button')
+        .evaluateAll((buttons) => buttons.map((button) => button.getAttribute('data-testid')));
+    const rowIds = () =>
+      page
+        .locator('#bookTable tbody tr')
+        .evaluateAll((rows) => rows.map((row) => row.getAttribute('data-entity-id')));
+    const sortState = (key) => page.locator(`th:has([data-testid="sort-${key}"])`).getAttribute('aria-sort');
+    const groupCardIds = (group) =>
+      page
+        .locator(`[data-testid="board-col-${group}"] .board-card`)
+        .evaluateAll((cards) =>
+          cards.map((card) => (card.getAttribute('data-testid') ?? '').replace(/^board-card-/, '')),
+        );
+    const columnCheckbox = (key) => page.locator(`[data-testid="column-checkbox-${key}"]`);
+    const openColumns = async () => {
+      const menu = page.locator('details.columns-menu');
+      if (!(await menu.evaluate((element) => element.open))) {
+        await page.locator('[data-testid="columns-toggle"]').click();
+      }
+    };
+    const closeColumns = async () => {
+      const menu = page.locator('details.columns-menu');
+      if (await menu.evaluate((element) => element.open)) {
+        await page.locator('[data-testid="columns-toggle"]').click();
+      }
+    };
+    const setColumn = async (key, visible) => {
+      await openColumns();
+      if (visible) await columnCheckbox(key).check();
+      else await columnCheckbox(key).uncheck();
+      await closeColumns();
+    };
+    const originalViewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+    const checkViewLayout = async (width, name) => {
+      await page.setViewportSize({ width, height: 900 });
+      await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === width, `window did not resize to ${width}px`);
+      await page.waitForTimeout(150);
+      await openColumns();
+      const metrics = await page.evaluate(() => {
+        const wrap = document.querySelector('.data-wrap');
+        const bar = document.querySelector('[data-testid="view-bar"]');
+        const popover = document.querySelector('.columns-popover');
+        const rect = (element) => {
+          const box = element.getBoundingClientRect();
+          return { left: box.left, right: box.right };
+        };
+        return {
+          innerWidth: window.innerWidth,
+          docScroll: document.documentElement.scrollWidth,
+          wrapScroll: wrap.scrollWidth,
+          wrapClient: wrap.clientWidth,
+          bar: rect(bar),
+          popover: rect(popover),
+        };
+      });
+      expect(metrics.docScroll <= width + 1, `saved views page scrolls sideways at ${width}px: ${JSON.stringify(metrics)}`);
+      expect(metrics.wrapScroll <= metrics.wrapClient + 1, `saved views data area overflows at ${width}px: ${JSON.stringify(metrics)}`);
+      expect(metrics.bar.left >= 0 && metrics.bar.right <= width + 1, `saved views bar leaves viewport at ${width}px: ${JSON.stringify(metrics)}`);
+      expect(metrics.popover.left >= 0 && metrics.popover.right <= width + 1, `columns menu leaves viewport at ${width}px: ${JSON.stringify(metrics)}`);
+      await shot(name);
+      await closeColumns();
+    };
+
+    expect((await page.locator('[data-testid="document-view"]').count()) === 1, 'saved views check should start in document view');
+    expect((await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'saved views check should start on page-today');
+    await page.locator('[data-testid="side-tag-book"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#book', 'saved views check did not open the #book table');
+    await waitFor(async () => (await rowIds()).length === 4, '#book table should start with 4 rows');
+    expect((await savedViewButtons.count()) === 0, 'new notebook path should start with no saved views');
+
+    // A view name is trimmed, cannot be whitespace only, and has a bounded length.
+    await page.locator('[data-testid="save-view-open"]').click();
+    const nameInput = page.locator('[data-testid="view-name-input"]');
+    await nameInput.waitFor();
+    await nameInput.fill('   ');
+    expect(await page.locator('[data-testid="view-save-submit"]').isDisabled(), 'whitespace-only view name should not be saveable');
+    expect((await nameInput.getAttribute('maxlength')) === '60', 'view name input should cap the name at 60 characters');
+    await page.locator('[data-testid="view-cancel"]').click();
+    await waitFor(async () => (await nameInput.count()) === 0, 'Cancel did not close the save view form');
+
+    const tableFilter = page.locator('[data-testid="table-filter"]');
+    await tableFilter.fill('the');
+    await waitFor(async () => (await rowIds()).length === 3, 'table filter "the" should narrow to 3 rows');
+    await page.locator('[data-testid="sort-rating"]').click();
+    await waitFor(async () => (await sortState('rating')) === 'ascending', 'rating sort should start ascending');
+    await page.locator('[data-testid="sort-rating"]').click();
+    await waitFor(async () => (await sortState('rating')) === 'descending', 'rating sort should become descending');
+    await setColumn('author', false);
+    await waitFor(
+      async () => JSON.stringify(await headerKeys()) === JSON.stringify(['sort-name', 'sort-status', 'sort-rating']),
+      'hiding Author should remove its header and keep single-cell editing fields aligned',
+    );
+
+    await page.locator('[data-testid="save-view-open"]').click();
+    await nameInput.waitFor();
+    await nameInput.fill('  Rated reads  ');
+    await page.locator('[data-testid="view-save-submit"]').click();
+    await waitFor(async () => (await nameInput.count()) === 0, 'Save view did not close the form');
+    await waitFor(async () => (await viewsForPath()).length === 1, 'the first table view was not persisted');
+    let storedViews = await viewsForPath();
+    const viewA = storedViews.find((view) => view.name === 'Rated reads');
+    expect(Boolean(viewA), 'the first table view name was not trimmed and saved');
+    expect(viewA.id && typeof viewA.id === 'string', 'a saved view needs a non-empty string id');
+    expect(
+      viewA.tag === 'book' &&
+        viewA.kind === 'table' &&
+        viewA.filter === 'the' &&
+        viewA.sortField === 'rating' &&
+        viewA.sortDirection === 'desc' &&
+        JSON.stringify(viewA.columns) === JSON.stringify(['name', 'status', 'rating']) &&
+        !Number.isNaN(Date.parse(viewA.createdAt)),
+      `unexpected first SavedView shape: ${JSON.stringify(viewA)}`,
+    );
+    const beforeSecond = await readStore();
+    expect(Object.prototype.hasOwnProperty.call(beforeSecond, notebookPath), 'saved views should be stored under the notebook path');
+    await waitFor(
+      async () => (await page.locator(`[data-testid="saved-view-${viewA.id}"]`).getAttribute('aria-pressed')) === 'true',
+      'the newly saved table view should be highlighted',
+    );
+
+    // Create a second table view with a different filter and a different set of columns.
+    await tableFilter.fill('Finished');
+    await waitFor(async () => (await rowIds()).length === 2, 'table filter "Finished" should narrow to 2 rows');
+    await setColumn('author', true);
+    await setColumn('status', false);
+    await setColumn('rating', false);
+    await waitFor(
+      async () => JSON.stringify(await headerKeys()) === JSON.stringify(['sort-name', 'sort-author']),
+      'hiding Status and Rating should leave Name and Author headers',
+    );
+    await waitFor(async () => (await sortState('name')) === 'ascending', 'hiding the Rating sort column should reset table sort to Name ascending');
+    expect((await viewsForPath()).length === 1, 'changing filter, sort, and columns should not create a view by itself');
+    expect(
+      (await viewsForPath()).find((view) => view.id === viewA.id)?.filter === 'the',
+      'changing controls overwrote the applied table view before Save view',
+    );
+    await page.locator('[data-testid="save-view-open"]').click();
+    await nameInput.waitFor();
+    await nameInput.fill('Finished authors');
+    await page.locator('[data-testid="view-save-submit"]').click();
+    await waitFor(async () => (await viewsForPath()).length === 2, 'the second table view was not persisted');
+    storedViews = await viewsForPath();
+    const viewB = storedViews.find((view) => view.name === 'Finished authors');
+    expect(Boolean(viewB), 'the second table view is missing');
+    expect(
+      viewB.tag === 'book' &&
+        viewB.kind === 'table' &&
+        viewB.filter === 'Finished' &&
+        viewB.sortField === 'name' &&
+        viewB.sortDirection === 'asc' &&
+        JSON.stringify(viewB.columns) === JSON.stringify(['name', 'author']),
+      `unexpected second SavedView shape: ${JSON.stringify(viewB)}`,
+    );
+    expect(
+      storedViews.find((view) => view.id === viewA.id)?.filter === 'the' &&
+        storedViews.find((view) => view.id === viewA.id)?.sortField === 'rating' &&
+        storedViews.find((view) => view.id === viewA.id)?.sortDirection === 'desc' &&
+        JSON.stringify(storedViews.find((view) => view.id === viewA.id)?.columns) ===
+          JSON.stringify(['name', 'status', 'rating']),
+      'creating the second view overwrote the first table view',
+    );
+
+    // Switch between both saved table views.
+    await page.locator(`[data-testid="saved-view-${viewA.id}"]`).click();
+    await waitFor(async () => (await tableFilter.inputValue()) === 'the', 'applying the first table view did not restore its filter');
+    await waitFor(
+      async () => JSON.stringify(await rowIds()) === JSON.stringify(['book-left-hand', 'book-hobbit', 'book-secret-garden']),
+      'the first table view did not restore its rows in rating-descending order',
+    );
+    await waitFor(async () => (await sortState('rating')) === 'descending', 'the first table view did not restore the Rating sort indicator');
+    expect(
+      JSON.stringify(await headerKeys()) === JSON.stringify(['sort-name', 'sort-status', 'sort-rating']),
+      'the first table view did not restore its hidden Author column',
+    );
+    expect(
+      (await page.locator('#bookTable tbody tr').first().locator('td[data-field="author"]').count()) === 0,
+      'the hidden Author column is still rendered in table cells',
+    );
+    await waitFor(
+      async () => (await page.locator(`[data-testid="saved-view-${viewA.id}"]`).getAttribute('aria-pressed')) === 'true',
+      'clicking the first table view did not highlight it',
+    );
+    expect((await page.locator(`[data-testid="saved-view-${viewB.id}"]`).getAttribute('aria-pressed')) === 'false', 'inactive table view should not stay highlighted');
+
+    await page.locator(`[data-testid="saved-view-${viewB.id}"]`).click();
+    await waitFor(async () => (await tableFilter.inputValue()) === 'Finished', 'applying the second table view did not restore its filter');
+    await waitFor(
+      async () => JSON.stringify(await rowIds()) === JSON.stringify(['book-earthsea', 'book-left-hand']),
+      'the second table view did not restore its rows in name-ascending order',
+    );
+    await waitFor(async () => (await sortState('name')) === 'ascending', 'the second table view did not restore the Name sort indicator');
+    expect(
+      JSON.stringify(await headerKeys()) === JSON.stringify(['sort-name', 'sort-author']),
+      'the second table view did not restore Name and Author headers',
+    );
+    expect((await page.locator('[data-testid="sort-status"]').count()) === 0 && (await page.locator('[data-testid="sort-rating"]').count()) === 0, 'hidden Status/Rating sort controls are still rendered');
+    await waitFor(
+      async () => (await page.locator(`[data-testid="saved-view-${viewB.id}"]`).getAttribute('aria-pressed')) === 'true',
+      'clicking the second table view did not highlight it',
+    );
+    await page.locator(`[data-testid="saved-view-${viewA.id}"]`).click();
+    await waitFor(async () => (await tableFilter.inputValue()) === 'the', 'could not return to the first table view for layout checks');
+
+    await checkViewLayout(1440, '01e-table-saved-views-1440.png');
+    await checkViewLayout(1024, '01e-table-saved-views-1024.png');
+    await page.setViewportSize(originalViewport);
+    await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width, 'window did not return to its original width after table layout checks');
+
+    // Board views are independent of table views for the same tag.
+    await page.locator('[data-testid="view-board"]').click();
+    await page.waitForSelector('[data-testid="board-view"]');
+    await waitFor(async () => (await savedViewButtons.count()) === 0, 'table saved views leaked into the board list');
+    expect((await page.locator('[data-testid="board-filter"]').inputValue()) === '', 'a saved table view auto-applied to the board');
+    await waitFor(async () => (await page.locator('.board-card').count()) === 4, 'board should start with all 4 #book cards');
+    expect((await page.locator('[data-testid="board-sort-field"]').inputValue()) === 'name', 'board should default to Name sort');
+    expect((await page.locator('[data-testid="board-sort-direction"]').inputValue()) === 'asc', 'board should default to ascending direction');
+    expect((await page.locator('.card-meta').count()) === 4 && (await page.locator('.card-rating').count()) === 4, 'board should start with card fields and rating footers visible');
+
+    const boardFilter = page.locator('[data-testid="board-filter"]');
+    await boardFilter.fill('the');
+    await waitFor(async () => (await page.locator('.board-card').count()) === 3, 'board filter "the" should narrow to 3 cards');
+    await page.locator('[data-testid="board-sort-field"]').selectOption('rating');
+    await page.locator('[data-testid="board-sort-direction"]').selectOption('desc');
+    await waitFor(
+      async () => JSON.stringify(await groupCardIds('Up next')) === JSON.stringify(['book-hobbit', 'book-secret-garden']),
+      'board rating-descending sort did not order Up next cards as expected',
+    );
+    expect(JSON.stringify(await groupCardIds('Finished')) === JSON.stringify(['book-left-hand']), 'board rating sort changed the filtered Finished cards');
+    expect((await page.locator('[data-testid="board-count-Up next"]').textContent())?.trim() === '2', 'board group counts changed after filter/sort');
+    expect((await page.locator('[data-testid="board-count-Reading"]').textContent())?.trim() === '0', 'empty board group disappeared after filter/sort');
+    expect((await page.locator('[data-testid="board-count-Finished"]').textContent())?.trim() === '1', 'Finished board group count should be 1');
+    expect((await page.locator('.card-meta').count()) === 3 && (await page.locator('.card-rating').count()) === 3, 'board cards should show Author and Rating before columns change');
+
+    await setColumn('rating', false);
+    await waitFor(async () => (await page.locator('.card-rating').count()) === 0, 'hiding Rating did not remove the rating footer');
+    expect((await page.locator('[data-testid="board-sort-field"]').inputValue()) === 'name', 'hiding the active board sort column did not reset sort to Name');
+    expect((await page.locator('[data-testid="board-sort-direction"]').inputValue()) === 'asc', 'hiding the active board sort column did not reset direction to ascending');
+    await setColumn('rating', true);
+    await page.locator('[data-testid="board-sort-field"]').selectOption('rating');
+    await page.locator('[data-testid="board-sort-direction"]').selectOption('desc');
+    await waitFor(
+      async () => JSON.stringify(await groupCardIds('Up next')) === JSON.stringify(['book-hobbit', 'book-secret-garden']),
+      'restoring the Rating column and sort did not restore board card order',
+    );
+    await setColumn('author', false);
+    expect((await page.locator('.card-meta').count()) === 0, 'hiding Author did not remove card metadata');
+    expect((await page.locator('.card-rating').count()) === 3, 'hiding Author should keep Rating footers');
+
+    await page.locator('[data-testid="save-view-open"]').click();
+    await page.locator('[data-testid="view-name-input"]').fill('Rated board');
+    await page.locator('[data-testid="view-save-submit"]').click();
+    await waitFor(async () => (await page.locator('[data-testid="view-name-input"]').count()) === 0, 'Save view did not close the board save form');
+    await waitFor(async () => (await viewsForPath()).filter((view) => view.kind === 'board').length === 1, 'the board view was not persisted');
+    storedViews = await viewsForPath();
+    const boardView = storedViews.find((view) => view.name === 'Rated board');
+    expect(Boolean(boardView), 'the saved board view is missing');
+    expect(
+      boardView.tag === 'book' &&
+        boardView.kind === 'board' &&
+        boardView.filter === 'the' &&
+        boardView.sortField === 'rating' &&
+        boardView.sortDirection === 'desc' &&
+        JSON.stringify(boardView.columns) === JSON.stringify(['name', 'rating']),
+      `unexpected board SavedView shape: ${JSON.stringify(boardView)}`,
+    );
+    expect(storedViews.filter((view) => view.kind === 'table' && view.tag === 'book').length === 2, 'saving a board view changed the table view list');
+    await waitFor(
+      async () => (await page.locator(`[data-testid="saved-view-${boardView.id}"]`).getAttribute('aria-pressed')) === 'true',
+      'the newly saved board view should be highlighted',
+    );
+
+    // Numeric ties sort by name in the selected direction, and an edit does not overwrite the saved record.
+    await boardFilter.fill('e');
+    await waitFor(async () => (await page.locator('.board-card').count()) === 4, 'board filter "e" should show all 4 cards');
+    await waitFor(
+      async () => JSON.stringify(await groupCardIds('Finished')) === JSON.stringify(['book-left-hand', 'book-earthsea']),
+      'board rating ties should use the deterministic name-descending tie-break',
+    );
+    expect(JSON.stringify(await groupCardIds('Up next')) === JSON.stringify(['book-hobbit', 'book-secret-garden']), 'board numeric sort order changed while testing the tie-break');
+    expect((await viewsForPath()).find((view) => view.id === boardView.id)?.filter === 'the', 'editing the board filter overwrote the saved board view before Save view');
+    await page.locator(`[data-testid="saved-view-${boardView.id}"]`).click();
+    await waitFor(async () => (await boardFilter.inputValue()) === 'the', 'reapplying the board view did not restore its filter');
+    await waitFor(async () => (await page.locator('.board-card').count()) === 3, 'reapplying the board view did not restore its 3 cards');
+    await waitFor(
+      async () => (await page.locator(`[data-testid="saved-view-${boardView.id}"]`).getAttribute('aria-pressed')) === 'true',
+      'reapplying the board view did not highlight it',
+    );
+
+    await checkViewLayout(1440, '01e-board-saved-views-1440.png');
+    await checkViewLayout(1024, '01e-board-saved-views-1024.png');
+    await page.setViewportSize(originalViewport);
+    await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width, 'window did not return to its original width after board layout checks');
+
+    // Bad records in the same notebook path are ignored without losing valid views.
+    const storeWithBadRecords = await readStore();
+    const validRecords = storeWithBadRecords[notebookPath];
+    expect(Array.isArray(validRecords) && validRecords.length === 3, 'expected 2 table views and 1 board view before invalid-record test');
+    storeWithBadRecords[notebookPath] = [
+      ...validRecords,
+      null,
+      { ...validRecords[0], id: 'bad-kind', kind: 'calendar' },
+      { ...validRecords[0], id: 'bad-name', name: 42 },
+      { ...validRecords[1], id: 'bad-direction', sortDirection: 'sideways' },
+      { ...validRecords[2], id: 'bad-columns', columns: 'name' },
+    ];
+    await page.evaluate(
+      ({ key, payload }) => window.localStorage.setItem(key, payload),
+      { key: storageKey, payload: JSON.stringify(storeWithBadRecords) },
+    );
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'reload did not return to page-today in document view');
+
+    await page.locator('[data-testid="side-tag-book"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(async () => (await savedViewButtons.count()) === 2, 'valid table views did not survive reload with bad stored records');
+    expect((await page.locator('[data-testid="table-filter"]').inputValue()) === '', 'a saved view auto-applied on reload');
+    await waitFor(async () => (await rowIds()).length === 4, 'table did not start unfiltered after reload');
+    expect(
+      JSON.stringify(await headerKeys()) === JSON.stringify(['sort-name', 'sort-author', 'sort-status', 'sort-rating']),
+      'table did not start with all columns visible after reload',
+    );
+    expect((await page.locator('[data-testid^="saved-view-"][aria-pressed="true"]').count()) === 0, 'no saved view should be highlighted on reload');
+    await page.locator(`[data-testid="saved-view-${viewA.id}"]`).click();
+    await waitFor(async () => (await page.locator('[data-testid="table-filter"]').inputValue()) === 'the', 'reloaded table view did not reapply its filter');
+    await waitFor(
+      async () => JSON.stringify(await rowIds()) === JSON.stringify(['book-left-hand', 'book-hobbit', 'book-secret-garden']),
+      'reloaded table view did not reapply its rows and sort',
+    );
+    await waitFor(async () => (await sortState('rating')) === 'descending', 'reloaded table view did not reapply its Rating sort indicator');
+    await openColumns();
+    expect(!(await columnCheckbox('author').isChecked()), 'reloaded table view did not keep Author hidden');
+    expect((await columnCheckbox('status').isChecked()) && (await columnCheckbox('rating').isChecked()), 'reloaded table view did not keep Status and Rating visible');
+    expect((await columnCheckbox('name').isDisabled()) && (await columnCheckbox('name').isChecked()), 'Name should always stay a checked, disabled column');
+    await closeColumns();
+
+    await page.locator('[data-testid="view-board"]').click();
+    await page.waitForSelector('[data-testid="board-view"]');
+    await waitFor(async () => (await savedViewButtons.count()) === 1, 'board saved view list did not reappear after reload');
+    expect((await page.locator('[data-testid="board-filter"]').inputValue()) === '', 'a board view auto-applied on reload');
+    await waitFor(async () => (await page.locator('.board-card').count()) === 4, 'board did not start unfiltered after reload');
+    await page.locator(`[data-testid="saved-view-${boardView.id}"]`).click();
+    await waitFor(async () => (await page.locator('[data-testid="board-filter"]').inputValue()) === 'the', 'reloaded board view did not reapply its filter');
+    await waitFor(
+      async () => JSON.stringify(await groupCardIds('Up next')) === JSON.stringify(['book-hobbit', 'book-secret-garden']),
+      'reloaded board view did not reapply its card sort',
+    );
+    expect((await page.locator('[data-testid="board-sort-field"]').inputValue()) === 'rating' && (await page.locator('[data-testid="board-sort-direction"]').inputValue()) === 'desc', 'reloaded board view did not restore its sort controls');
+    expect((await page.locator('.card-meta').count()) === 0 && (await page.locator('.card-rating').count()) === 3, 'reloaded board view did not restore its visible card fields');
+    await waitFor(
+      async () => (await page.locator(`[data-testid="saved-view-${boardView.id}"]`).getAttribute('aria-pressed')) === 'true',
+      'reloaded board view did not highlight as active',
+    );
+
+    // Delete one table view, then prove the deletion survives another reload while the other views remain.
+    await page.locator('[data-testid="view-table"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(async () => (await savedViewButtons.count()) === 2, 'table view list should still have 2 views before deletion');
+    await page.locator(`[data-testid="view-delete-${viewB.id}"]`).click();
+    await waitFor(async () => (await savedViewButtons.count()) === 1, 'Delete view did not remove the selected view from the list');
+    expect((await page.locator(`[data-testid="saved-view-${viewB.id}"]`).count()) === 0, 'deleted table view button is still present');
+    expect((await page.locator(`[data-testid="saved-view-${viewA.id}"]`).count()) === 1, 'deleting one view removed another view');
+    storedViews = await viewsForPath();
+    expect(
+      storedViews.filter((view) => view.kind === 'table').length === 1 &&
+        storedViews.filter((view) => view.kind === 'table')[0]?.id === viewA.id &&
+        storedViews.some((view) => view.kind === 'board' && view.id === boardView.id),
+      'deleted table view was not removed from localStorage while preserving the other views',
+    );
+
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'second reload did not return to page-today in document view');
+    await page.locator('[data-testid="side-tag-book"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(async () => (await savedViewButtons.count()) === 1, 'deleted view reappeared after reload, or surviving view disappeared');
+    expect((await page.locator(`[data-testid="saved-view-${viewB.id}"]`).count()) === 0, 'deleted table view came back after reload');
+    await page.locator(`[data-testid="saved-view-${viewA.id}"]`).click();
+    await waitFor(async () => (await page.locator('[data-testid="table-filter"]').inputValue()) === 'the', 'surviving table view did not apply after the deletion reload');
+    await waitFor(async () => (await sortState('rating')) === 'descending', 'surviving table view lost its sort after the deletion reload');
+    expect(
+      JSON.stringify(await headerKeys()) === JSON.stringify(['sort-name', 'sort-status', 'sort-rating']),
+      'surviving table view lost its columns after the deletion reload',
+    );
+    await page.locator('[data-testid="view-board"]').click();
+    await page.waitForSelector('[data-testid="board-view"]');
+    await waitFor(async () => (await savedViewButtons.count()) === 1, 'board view did not survive deletion of a table view');
+    expect((await page.locator(`[data-testid="saved-view-${boardView.id}"]`).count()) === 1, 'deleting a table view removed the board view');
+
+    // Invalid JSON is ignored too: the table still renders with an empty saved-view list.
+    await page.evaluate((key) => window.localStorage.setItem(key, '{not valid json'), storageKey);
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'invalid JSON reload did not return to page-today in document view');
+    await page.locator('[data-testid="side-tag-book"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(async () => (await rowIds()).length === 4, 'table did not render after bad localStorage JSON');
+    expect((await savedViewButtons.count()) === 0, 'bad localStorage JSON should produce an empty view list');
+    expect((await page.locator('[data-testid="table-filter"]').inputValue()) === '', 'bad localStorage JSON should leave the table at its default filter');
+
+    await page.evaluate((key) => window.localStorage.removeItem(key), storageKey);
+    await page.locator('[data-testid="view-doc"]').click();
+    await page.waitForSelector('[data-testid="document-view"]');
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'saved views check did not return to page-today');
+    await waitFor(async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved', 'save status did not settle after saved views checks');
+    return {
+      tableViews: [viewA.name, viewB.name],
+      boardView: boardView.name,
+      storageKey,
+      pathScoped: true,
+      tableFilter: 'the',
+      tableSort: 'rating desc',
+      boardSort: 'rating desc',
+      reloads: 3,
+      deleted: viewB.name,
+      invalidRecordsIgnored: true,
+      invalidJsonIgnored: true,
+      layoutWidths: [1024, 1440],
+    };
+  });
+
   let outlineId = null;
   let childId = null;
   let duneId = null;

@@ -1,8 +1,11 @@
 import { useMemo, useState } from 'react';
 import type { EntityRecord, TagSchema } from '@endpaper/core';
-import { useI18n } from '../i18n';
+import { languageLocale, useI18n } from '../i18n';
+import type { SavedViewSnapshot } from '../savedViews';
+import { SavedViewsBar } from './SavedViewsBar';
 
 interface Props {
+  notebookPath: string;
   entities: EntityRecord[];
   schema: TagSchema;
   onOpenTagSettings: () => void;
@@ -13,21 +16,95 @@ function stars(value: unknown): string {
   return '★'.repeat(n) + '☆'.repeat(5 - n);
 }
 
-export function BoardView({ entities, schema, onOpenTagSettings }: Props) {
-  const { t } = useI18n();
+export function BoardView({ notebookPath, entities, schema, onOpenTagSettings }: Props) {
+  const { t, language } = useI18n();
   const [filter, setFilter] = useState('');
+  const [sortField, setSortField] = useState('name');
+  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
+  const [hiddenColumns, setHiddenColumns] = useState<string[]>([]);
   const groupDef = schema.fields.find((f) => f.type === 'choice');
-  const extraDefs = schema.fields.filter((f) => f.type !== 'choice' && f.type !== 'rating');
   const ratingDef = schema.fields.find((f) => f.type === 'rating');
+  const columnFields = useMemo(() => {
+    const keys = new Set(
+      schema.fields
+        .filter((field) => field.type !== 'choice' && field.type !== 'rating')
+        .map((field) => field.key),
+    );
+    if (ratingDef) keys.add(ratingDef.key);
+    return schema.fields.filter((field) => keys.has(field.key));
+  }, [schema.fields, ratingDef]);
+  const extraDefs = useMemo(() => columnFields.filter((field) => field.type !== 'rating'), [columnFields]);
+  const visibleFields = useMemo(
+    () => columnFields.filter((field) => !hiddenColumns.includes(field.key)),
+    [columnFields, hiddenColumns],
+  );
+  const visibleFieldKeys = useMemo(() => new Set(visibleFields.map((field) => field.key)), [visibleFields]);
+  const visibleExtraDefs = extraDefs.filter((field) => visibleFieldKeys.has(field.key));
+  const visibleRatingDef = ratingDef && visibleFieldKeys.has(ratingDef.key) ? ratingDef : null;
+  const effectiveSortField =
+    sortField === 'name' || visibleFieldKeys.has(sortField) ? sortField : 'name';
+  const effectiveSortDirection: 'asc' | 'desc' =
+    effectiveSortField === sortField ? sortDirection : 'asc';
+  const snapshot = useMemo<SavedViewSnapshot>(
+    () => ({
+      filter,
+      sortField: effectiveSortField,
+      sortDirection: effectiveSortDirection,
+      columns: ['name', ...visibleFields.map((field) => field.key)],
+    }),
+    [filter, effectiveSortField, effectiveSortDirection, visibleFields],
+  );
+  const collator = useMemo(() => new Intl.Collator(languageLocale(language), { numeric: true, sensitivity: 'base' }), [language]);
 
   const filtered = useMemo(() => {
     const needle = filter.trim().toLowerCase();
-    if (!needle) return entities;
-    return entities.filter((entity) => {
-      if (entity.name.toLowerCase().includes(needle)) return true;
-      return Object.values(entity.fields).some((value) => String(value).toLowerCase().includes(needle));
+    let rows = entities;
+    if (needle) {
+      rows = entities.filter((entity) => {
+        if (entity.name.toLowerCase().includes(needle)) return true;
+        return Object.values(entity.fields).some((value) => String(value).toLowerCase().includes(needle));
+      });
+    }
+    const sortDef = effectiveSortField === 'name' ? null : columnFields.find((field) => field.key === effectiveSortField);
+    const numeric = sortDef?.type === 'number' || sortDef?.type === 'rating';
+    const factor = effectiveSortDirection === 'asc' ? 1 : -1;
+    const valueOf = (entity: EntityRecord) => {
+      if (effectiveSortField === 'name') return entity.name;
+      const raw = entity.fields[effectiveSortField];
+      return numeric ? Number(raw) || 0 : String(raw ?? '');
+    };
+    return [...rows].sort((a, b) => {
+      const av = valueOf(a);
+      const bv = valueOf(b);
+      const primary = numeric ? Number(av) - Number(bv) : collator.compare(String(av), String(bv));
+      if (primary !== 0) return factor * primary;
+      const byName = collator.compare(a.name, b.name);
+      if (byName !== 0) return factor * byName;
+      if (a.id === b.id) return 0;
+      return factor * (a.id < b.id ? -1 : 1);
     });
-  }, [entities, filter]);
+  }, [entities, filter, effectiveSortField, effectiveSortDirection, columnFields, collator]);
+
+  function toggleColumn(key: string) {
+    if (key === 'name') return;
+    const hiding = !hiddenColumns.includes(key);
+    setHiddenColumns((prev) =>
+      hiding ? [...prev.filter((item) => item !== key), key] : prev.filter((item) => item !== key),
+    );
+    if (hiding && sortField === key) {
+      setSortField('name');
+      setSortDirection('asc');
+    }
+  }
+
+  function applySnapshot(next: SavedViewSnapshot) {
+    setFilter(next.filter);
+    setSortField(next.sortField);
+    setSortDirection(next.sortDirection);
+    setHiddenColumns(
+      columnFields.filter((field) => !next.columns.includes(field.key)).map((field) => field.key),
+    );
+  }
 
   const columns = useMemo(() => {
     if (!groupDef) return [{ key: 'all', label: t('All') }];
@@ -69,6 +146,15 @@ export function BoardView({ entities, schema, onOpenTagSettings }: Props) {
           </button>
         </div>
       </div>
+      <SavedViewsBar
+        notebookPath={notebookPath}
+        schema={schema}
+        fields={columnFields}
+        kind="board"
+        snapshot={snapshot}
+        onApply={applySnapshot}
+        onToggleColumn={toggleColumn}
+      />
       <div className="data-toolbar">
         <input
           className="filter-input"
@@ -82,6 +168,41 @@ export function BoardView({ entities, schema, onOpenTagSettings }: Props) {
         <span className="toolbar-count" data-testid="board-count">
           {t('{shown} of {total}', { shown: filtered.length, total: entities.length })}
         </span>
+        <div className="board-sort-controls">
+          <label className="board-sort-field">
+            <span className="board-sort-label">{t('Sort')}</span>
+            <select
+              className="toolbar-select"
+              data-testid="board-sort-field"
+              aria-label={t('Sort')}
+              value={effectiveSortField}
+              onChange={(event) => setSortField(event.target.value)}
+            >
+              <option value="name">{t('Name')}</option>
+              {visibleFields.map((field) => (
+                <option key={field.key} value={field.key}>
+                  {field.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="board-sort-field">
+            <span className="board-sort-label">{t('Direction')}</span>
+            <select
+              className="toolbar-select"
+              data-testid="board-sort-direction"
+              aria-label={t('Direction')}
+              value={effectiveSortDirection}
+              onChange={(event) => {
+                if (sortField !== 'name' && !visibleFieldKeys.has(sortField)) setSortField('name');
+                setSortDirection(event.target.value === 'desc' ? 'desc' : 'asc');
+              }}
+            >
+              <option value="asc">{t('Ascending')}</option>
+              <option value="desc">{t('Descending')}</option>
+            </select>
+          </label>
+        </div>
       </div>
       <div className="board">
         {columns.map((column) => {
@@ -104,16 +225,16 @@ export function BoardView({ entities, schema, onOpenTagSettings }: Props) {
                     </span>
                     <span>{entity.name}</span>
                   </div>
-                  {extraDefs.length > 0 ? (
+                  {visibleExtraDefs.length > 0 ? (
                     <p className="card-meta">
-                      {extraDefs
+                      {visibleExtraDefs
                         .map((def) => `${def.label}: ${String(entity.fields[def.key] ?? '—') || '—'}`)
                         .join(' · ')}
                     </p>
                   ) : null}
                   <div className="card-foot">
                     <span className={`tag tag-${schema.name}`}>#{schema.name}</span>
-                    {ratingDef ? <span className="card-rating">{stars(entity.fields[ratingDef.key])}</span> : null}
+                    {visibleRatingDef ? <span className="card-rating">{stars(entity.fields[visibleRatingDef.key])}</span> : null}
                   </div>
                 </article>
               ))}

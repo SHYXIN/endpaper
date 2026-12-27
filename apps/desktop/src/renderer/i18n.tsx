@@ -94,6 +94,16 @@ const zh: Record<string, string> = {
   Sortable: '可排序',
   '{label} for {name}': '{name} 的 {label}',
   'No #{tag} entities match this filter.': '没有 #{tag} 实体匹配此筛选条件。',
+  'Saved views': '已保存的视图',
+  'No saved views yet.': '还没有已保存的视图。',
+  'Save view': '保存视图',
+  'View name': '视图名称',
+  Columns: '列',
+  'Visible columns': '可见列',
+  'Always shown': '始终显示',
+  'Delete view {name}': '删除视图 {name}',
+  'Could not update saved views on this device.': '无法在此设备上更新已保存的视图。',
+  'Enter a view name of 1 to {max} characters.': '请输入 1 到 {max} 个字符的视图名称。',
 
   // Connections
   'Agent access': '代理访问',
