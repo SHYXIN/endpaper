@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Backlink, BlockInput, ConnectionPolicy, EditorBlock, ImportResult, NotebookState, PageInfo, SearchHit, SyncConfigInput, SyncConfigView, SyncResult, TagMeta, TagSchema, TrashEntry } from '@endpaper/core';
+import type { Backlink, BlockInput, ConnectionPolicy, EditorBlock, ImportResult, NotebookState, PageInfo, SearchHit, SyncConfigInput, SyncConfigView, SyncResult, SyncWatchStatus, TagMeta, TagSchema, TrashEntry } from '@endpaper/core';
 import type { AppInfo, PagePayload } from '../preload/index';
 import { BoardView } from './components/BoardView';
 import { CalendarView } from './components/CalendarView';
+import { CommentsPanel } from './components/CommentsPanel';
 import { ConnectionsDrawer } from './components/ConnectionsDrawer';
 import { FieldDialog } from './components/FieldDialog';
 import { GalleryView } from './components/GalleryView';
@@ -153,8 +154,11 @@ export function App() {
   const [syncOpen, setSyncOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [syncConfig, setSyncConfig] = useState<SyncConfigView | null>(null);
+  const [watchStatus, setWatchStatus] = useState<SyncWatchStatus | null>(null);
+  const [syncWatchEpoch, setSyncWatchEpoch] = useState(0);
   const [syncConflict, setSyncConflict] = useState<string | null>(null);
   const [tagSettingsTag, setTagSettingsTag] = useState<string | null>(null);
+  const [commentsOpen, setCommentsOpen] = useState(false);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
   const [toast, setToast] = useState<string | null>(null);
   const [bootError, setBootError] = useState('');
@@ -171,6 +175,9 @@ export function App() {
   const autoSyncBlockedRef = useRef(false);
   const conflictNotifiedRef = useRef<string | null>(null);
   const scrollRequestRef = useRef(0);
+  const liveSyncPendingRef = useRef(false);
+  const revisionSignalRef = useRef(0);
+  const runAutoSyncRef = useRef<(() => Promise<void>) | null>(null);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -272,6 +279,7 @@ export function App() {
             setPageData(res.page);
             pendingSaveRef.current = false;
             setSaveStatus('saved');
+            if (liveSyncPendingRef.current) void runAutoSyncRef.current?.();
           }
         } catch (error) {
           pendingSaveRef.current = false;
@@ -291,6 +299,15 @@ export function App() {
     }
     return payload;
   }, []);
+
+  const handleAddComment = useCallback(
+    async (pageId: string, body: string) => {
+      const res = await window.endpaper.addComment(pageId, body);
+      applyState(res.state);
+      return res.comment;
+    },
+    [applyState],
+  );
 
   const handleSetBlockTag = useCallback(
     async (blockId: string, newTag: string | null) => {
@@ -731,6 +748,9 @@ export function App() {
       const res = await window.endpaper.configureSync(input);
       applyState(res.state);
       setSyncConfig(res.config);
+      setSyncWatchEpoch((n) => n + 1);
+      setWatchStatus(null);
+      liveSyncPendingRef.current = false;
       autoSyncBlockedRef.current = false;
       conflictNotifiedRef.current = null;
       setSyncConflict(null);
@@ -742,6 +762,9 @@ export function App() {
     const res = await window.endpaper.disableSync();
     applyState(res.state);
     setSyncConfig(res.config);
+    setSyncWatchEpoch((n) => n + 1);
+    setWatchStatus(null);
+    liveSyncPendingRef.current = false;
     autoSyncBlockedRef.current = false;
     conflictNotifiedRef.current = null;
     setSyncConflict(null);
@@ -788,6 +811,9 @@ export function App() {
         return res.result;
       } finally {
         syncInFlightRef.current = false;
+        if (liveSyncPendingRef.current && !autoSyncBlockedRef.current) {
+          window.setTimeout(() => void runAutoSyncRef.current?.(), 0);
+        }
       }
     },
     [reloadAfterSync],
@@ -797,6 +823,7 @@ export function App() {
     const res = await window.endpaper.setSyncAutoSync(enabled);
     setSyncConfig(res.config);
     if (enabled) autoSyncBlockedRef.current = false;
+    else liveSyncPendingRef.current = false;
   }, []);
 
   const activeSchema: TagSchema | null = useMemo(() => {
@@ -816,6 +843,11 @@ export function App() {
   const tagSettingsSchema = tagSettingsTag ? state?.tags.find((tag) => tag.name === tagSettingsTag) ?? null : null;
   const pendingCount = state ? state.ops.filter((op) => op.status === 'pending').length : 0;
   const pageRows = useMemo(() => buildPageTree(state?.pages ?? []), [state?.pages]);
+  const activeComments = useMemo(
+    () =>
+      state && pageData ? state.comments.filter((comment) => comment.pageId === pageData.page.id) : [],
+    [state, pageData],
+  );
 
   const editorContext = useMemo<EditorContextValue>(
     () => ({
@@ -851,39 +883,110 @@ export function App() {
     [entityMap, state?.tags, state?.pages, activePageId, patchEntity, showToast, t, handleOpenMention],
   );
 
+  const runAutoSync = useCallback(async () => {
+    if (syncInFlightRef.current || autoSyncBlockedRef.current) return;
+    if (pendingSaveRef.current || saveTimerRef.current) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active.closest('input, select, textarea, .endpaper-editor')) return;
+    const signalAtStart = revisionSignalRef.current;
+    syncInFlightRef.current = true;
+    try {
+      const res = await window.endpaper.syncNow({});
+      setSyncConfig(res.config);
+      if (res.result.action === 'conflict') {
+        autoSyncBlockedRef.current = true;
+        liveSyncPendingRef.current = false;
+        setSyncConflict(res.result.message);
+        if (conflictNotifiedRef.current !== res.result.message) {
+          conflictNotifiedRef.current = res.result.message;
+          showToast(t('Sync conflict: {message}', { message: res.result.message }));
+        }
+      } else {
+        autoSyncBlockedRef.current = false;
+        conflictNotifiedRef.current = null;
+        setSyncConflict(null);
+        if (res.result.action === 'pulled' || res.result.action === 'pushed') {
+          await reloadAfterSync(res.state);
+        }
+        if (revisionSignalRef.current === signalAtStart) liveSyncPendingRef.current = false;
+      }
+    } catch {
+      // Auto-sync retries on the next timer tick or revision notification and stays quiet on transient errors.
+      liveSyncPendingRef.current = false;
+    } finally {
+      syncInFlightRef.current = false;
+      if (liveSyncPendingRef.current && !autoSyncBlockedRef.current) {
+        window.setTimeout(() => void runAutoSyncRef.current?.(), 0);
+      }
+    }
+  }, [reloadAfterSync, showToast, t]);
+
+  useEffect(() => {
+    runAutoSyncRef.current = runAutoSync;
+  }, [runAutoSync]);
+
   useEffect(() => {
     if (!syncConfig?.configured || syncConfig.autoSync === false) return;
     const interval = Math.max(250, info?.syncIntervalMs ?? 15000);
-    const timer = setInterval(async () => {
-      if (syncInFlightRef.current || autoSyncBlockedRef.current) return;
-      if (pendingSaveRef.current || saveTimerRef.current) return;
-      const active = document.activeElement;
-      if (active instanceof HTMLElement && active.closest('input, select, textarea, .endpaper-editor')) return;
-      syncInFlightRef.current = true;
-      try {
-        const res = await window.endpaper.syncNow({});
-        setSyncConfig(res.config);
-        if (res.result.action === 'conflict') {
-          autoSyncBlockedRef.current = true;
-          setSyncConflict(res.result.message);
-          if (conflictNotifiedRef.current !== res.result.message) {
-            conflictNotifiedRef.current = res.result.message;
-            showToast(t('Sync conflict: {message}', { message: res.result.message }));
-          }
-        } else if (res.result.action === 'pulled' || res.result.action === 'pushed') {
-          autoSyncBlockedRef.current = false;
-          conflictNotifiedRef.current = null;
-          setSyncConflict(null);
-          await reloadAfterSync(res.state);
-        }
-      } catch {
-        // Auto-sync retries on the next tick and stays quiet on transient errors.
-      } finally {
-        syncInFlightRef.current = false;
-      }
+    const timer = setInterval(() => {
+      void runAutoSync();
     }, interval);
     return () => clearInterval(timer);
-  }, [syncConfig?.configured, syncConfig?.autoSync, info?.syncIntervalMs, reloadAfterSync, showToast, t]);
+  }, [syncConfig?.configured, syncConfig?.autoSync, info?.syncIntervalMs, runAutoSync]);
+
+  // A remote revision notification wakes the same auto-sync path without waiting for the timer.
+  useEffect(() => {
+    if (!syncConfig?.configured || syncConfig.autoSync === false) return;
+    return window.endpaper.onSyncRevision(() => {
+      revisionSignalRef.current += 1;
+      liveSyncPendingRef.current = true;
+      void runAutoSyncRef.current?.();
+    });
+  }, [syncConfig?.configured, syncConfig?.autoSync]);
+
+  useEffect(() => {
+    return window.endpaper.onSyncWatchStatus((status) => setWatchStatus(status));
+  }, []);
+
+  // Start the authenticated live watcher whenever auto-sync is on and a sync target exists.
+  // Re-run when the config changes (including token updates via syncWatchEpoch) and stop on dispose.
+  useEffect(() => {
+    if (
+      !syncConfig?.configured ||
+      syncConfig.autoSync === false ||
+      !syncConfig.serverUrl ||
+      !syncConfig.notebookId
+    ) {
+      return;
+    }
+    let active = true;
+    void window.endpaper.startSyncWatch().catch((error) => {
+      if (active) setWatchStatus({ state: 'error', error: errorText(error) });
+    });
+    return () => {
+      active = false;
+      void window.endpaper.stopSyncWatch().catch(() => {});
+    };
+  }, [
+    syncConfig?.configured,
+    syncConfig?.autoSync,
+    syncConfig?.serverUrl,
+    syncConfig?.notebookId,
+    syncConfig?.hasToken,
+    syncWatchEpoch,
+  ]);
+
+  // A revision that arrived while an input or the editor was focused is flushed as soon as focus leaves.
+  useEffect(() => {
+    const onFocusOut = () => {
+      if (!liveSyncPendingRef.current) return;
+      window.setTimeout(() => {
+        if (liveSyncPendingRef.current) void runAutoSyncRef.current?.();
+      }, 0);
+    };
+    document.addEventListener('focusout', onFocusOut);
+    return () => document.removeEventListener('focusout', onFocusOut);
+  }, []);
 
   if (bootError) {
     return (
@@ -1303,7 +1406,29 @@ export function App() {
                   <div className="title-row">
                     <h1 data-testid="page-title">{pageData.page.title}</h1>
                     <span className="tag tag-day">{t('Today')}</span>
+                    <button
+                      type="button"
+                      className={`comments-toggle${commentsOpen ? ' is-open' : ''}`}
+                      data-testid="comments-toggle"
+                      aria-expanded={commentsOpen}
+                      aria-controls="comments-panel"
+                      onClick={() => setCommentsOpen((open) => !open)}
+                    >
+                      <span aria-hidden="true">💬</span> {t('Comments')}
+                      <span className="comments-count" data-testid="comments-count">
+                        {activeComments.length}
+                      </span>
+                    </button>
                   </div>
+                  {commentsOpen ? (
+                    <CommentsPanel
+                      key={pageData.page.id}
+                      pageId={pageData.page.id}
+                      comments={activeComments}
+                      onAdd={handleAddComment}
+                      onClose={() => setCommentsOpen(false)}
+                    />
+                  ) : null}
                   <p className="editor-hint">
                     {t('Enter new block · Tab indent · Shift+Tab outdent · type #book or #task at the end of a block to make it an entity · type @ to mention a page or entity · start a block with > for a quote, ``` for code, or --- for a divider')}
                   </p>
@@ -1416,6 +1541,7 @@ export function App() {
         <SyncDrawer
           config={syncConfig}
           syncIntervalMs={info?.syncIntervalMs ?? 15000}
+          liveStatus={watchStatus}
           onClose={() => setSyncOpen(false)}
           onConfigure={handleConfigureSync}
           onDisable={handleDisableSync}

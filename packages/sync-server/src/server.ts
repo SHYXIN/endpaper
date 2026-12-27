@@ -16,6 +16,8 @@ export interface SyncServerOptions {
   host?: string;
   port?: number;
   accounts?: boolean;
+  /** Interval for SSE keepalive comments. Defaults to 15000 ms. */
+  heartbeatMs?: number;
 }
 
 export interface SyncServerHandle {
@@ -305,6 +307,10 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 8787;
   const accountsEnabled = options.accounts === true;
+  const heartbeatMs =
+    typeof options.heartbeatMs === 'number' && Number.isFinite(options.heartbeatMs) && options.heartbeatMs >= 10
+      ? Math.floor(options.heartbeatMs)
+      : 15000;
   const db = openStore(dataFile, accountsEnabled);
   const accounts = accountsEnabled ? new AccountsStore(db) : null;
   const latestStmt = db.prepare(
@@ -318,6 +324,37 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
   );
   const latestRow = (id: string): SnapshotRow | undefined =>
     latestStmt.get(id) as unknown as SnapshotRow | undefined;
+  const eventClients = new Map<string, Set<ServerResponse>>();
+  const heartbeatTimers = new Map<ServerResponse, ReturnType<typeof setInterval>>();
+
+  const revisionFrame = (revision: number): string =>
+    `event: revision\ndata: ${JSON.stringify({ revision })}\n\n`;
+
+  const removeEventClient = (notebookId: string, res: ServerResponse): void => {
+    const clients = eventClients.get(notebookId);
+    if (clients) {
+      clients.delete(res);
+      if (clients.size === 0) eventClients.delete(notebookId);
+    }
+    const timer = heartbeatTimers.get(res);
+    if (timer) {
+      clearInterval(timer);
+      heartbeatTimers.delete(res);
+    }
+  };
+
+  const broadcastRevision = (notebookId: string, revision: number): void => {
+    const clients = eventClients.get(notebookId);
+    if (!clients) return;
+    const frame = revisionFrame(revision);
+    for (const res of [...clients]) {
+      try {
+        res.write(frame);
+      } catch {
+        removeEventClient(notebookId, res);
+      }
+    }
+  };
 
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const method = req.method ?? 'GET';
@@ -394,7 +431,7 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
       return;
     }
 
-    const match = pathname.match(/^\/v1\/notebooks\/([^/]+)(?:\/(latest)|\/revisions\/(\d+))?$/);
+    const match = pathname.match(/^\/v1\/notebooks\/([^/]+)(?:\/(latest|events)|\/revisions\/(\d+))?$/);
     if (!match) {
       sendJson(res, 404, { error: 'not_found' });
       return;
@@ -464,8 +501,47 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
       }
     }
 
-    const wantsLatest = Boolean(match[2]);
+    const wantsLatest = match[2] === 'latest';
     const revisionParam = match[3] ? Number(match[3]) : null;
+
+    if (match[2] === 'events') {
+      if (method !== 'GET') {
+        sendMethodNotAllowed(res, ['GET']);
+        return;
+      }
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+        connection: 'keep-alive',
+        'x-accel-buffering': 'no',
+      });
+      let clients = eventClients.get(notebookId);
+      if (!clients) {
+        clients = new Set<ServerResponse>();
+        eventClients.set(notebookId, clients);
+      }
+      clients.add(res);
+      const heartbeat = setInterval(() => {
+        try {
+          res.write(': keepalive\n\n');
+        } catch {
+          removeEventClient(notebookId, res);
+        }
+      }, heartbeatMs);
+      heartbeat.unref?.();
+      heartbeatTimers.set(res, heartbeat);
+      let closed = false;
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        removeEventClient(notebookId, res);
+      };
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+      res.on('error', cleanup);
+      res.write(revisionFrame(latestRow(notebookId)?.revision ?? 0));
+      return;
+    }
 
     if (method === 'GET' && (wantsLatest || revisionParam !== null)) {
       const row = revisionParam !== null ? (revisionStmt.get(notebookId, revisionParam) as unknown as SnapshotRow | undefined) : latestRow(notebookId);
@@ -526,6 +602,7 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
       const revision = currentRevision + 1;
       const updatedAt = new Date().toISOString();
       insertStmt.run(notebookId, revision, deviceId.trim(), updatedAt, JSON.stringify(body.envelope));
+      broadcastRevision(notebookId, revision);
       sendJson(res, currentRevision === 0 ? 201 : 200, {
         notebookId,
         revision,
@@ -567,14 +644,35 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
     dataFile,
     close: () =>
       new Promise<void>((resolve) => {
-        server.close(() => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
           try {
             db.close();
           } catch {
             // ignore close errors
           }
           resolve();
+        };
+        server.close(() => {
+          finish();
         });
+        for (const [notebookId, clients] of eventClients) {
+          for (const res of [...clients]) {
+            try {
+              res.end();
+            } catch {
+              // ignore a socket that already closed
+            }
+            removeEventClient(notebookId, res);
+          }
+        }
+        eventClients.clear();
+        // Server-Sent Events keep connections open. End them above, then close
+        // any remaining keep-alive sockets so close() settles promptly.
+        server.closeIdleConnections?.();
+        server.closeAllConnections?.();
       }),
   };
 }

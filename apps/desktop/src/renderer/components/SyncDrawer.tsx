@@ -1,10 +1,11 @@
 import { useState } from 'react';
-import type { SyncConfigInput, SyncConfigView, SyncResult } from '@endpaper/core';
+import type { SyncConfigInput, SyncConfigView, SyncResult, SyncWatchStatus } from '@endpaper/core';
 import { languageLocale, useI18n, type Translate } from '../i18n';
 
 interface Props {
   config: SyncConfigView | null;
   syncIntervalMs: number;
+  liveStatus?: SyncWatchStatus | null;
   onClose: () => void;
   onConfigure: (input: SyncConfigInput) => Promise<void>;
   onDisable: () => Promise<void>;
@@ -22,7 +23,18 @@ function intervalLabel(ms: number, t: Translate): string {
   return ms < 1000 ? t('{value} ms', { value: ms }) : t('{value} s', { value: Math.round(ms / 1000) });
 }
 
-export function SyncDrawer({ config, syncIntervalMs, onClose, onConfigure, onDisable, onSync, onSetAutoSync }: Props) {
+function liveStatusLabel(status: SyncWatchStatus | null | undefined, t: Translate): string {
+  const state = status?.state;
+  if (state === 'live') return t('Live updates connected');
+  if (state === 'connecting') return t('Connecting live updates…');
+  if (state === 'retrying') return t('Live updates reconnecting…');
+  if (state === 'error') {
+    return t('Live updates stopped: {error}', { error: status?.error ?? t('Unknown error') });
+  }
+  return t('Live updates off');
+}
+
+export function SyncDrawer({ config, syncIntervalMs, liveStatus, onClose, onConfigure, onDisable, onSync, onSetAutoSync }: Props) {
   const { t, language } = useI18n();
   const locale = languageLocale(language);
   const [serverUrl, setServerUrl] = useState(config?.serverUrl ?? 'http://127.0.0.1:8787');
@@ -193,6 +205,14 @@ export function SyncDrawer({ config, syncIntervalMs, onClose, onConfigure, onDis
               />
               <span>{t('Auto-sync every {interval} while Endpaper is open', { interval: intervalLabel(syncIntervalMs, t) })}</span>
             </label>
+            <p
+              className={`sync-live state-${liveStatus?.state ?? 'off'}`}
+              data-testid="live-sync-status"
+              data-state={liveStatus?.state ?? 'off'}
+              role="status"
+            >
+              {liveStatusLabel(liveStatus, t)}
+            </p>
             {result ? (
               <p className={`sync-result action-${result.action}`} data-testid="sync-status" data-action={result.action} role="status">
                 {result.message}

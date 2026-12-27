@@ -7,15 +7,44 @@ import {
   Notebook,
   normalizeLinkUrl,
   parseAttachment,
+  watchSyncRevisions,
   type BlockInput,
   type ConnectionPolicy,
   type CsvImportInput,
   type SyncConfigInput,
+  type SyncWatchHandle,
+  type SyncWatchStatus,
+  type SyncWatchTarget,
   type TagMeta,
 } from '@endpaper/core';
 
 let notebook: Notebook | null = null;
 let mainWindow: BrowserWindow | null = null;
+let syncWatcher: SyncWatchHandle | null = null;
+
+function stopSyncWatcher(): void {
+  if (!syncWatcher) return;
+  try {
+    syncWatcher.stop();
+  } catch {
+    // ignore watcher shutdown errors
+  }
+  syncWatcher = null;
+}
+
+function startSyncWatcher(target: SyncWatchTarget): { started: boolean } {
+  stopSyncWatcher();
+  syncWatcher = watchSyncRevisions({
+    ...target,
+    onRevision: (revision) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('endpaper:syncRevision', revision);
+    },
+    onStatus: (status: SyncWatchStatus) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('endpaper:syncWatchStatus', status);
+    },
+  });
+  return { started: true };
+}
 
 function createNotebook(): Notebook {
   if (notebook) return notebook;
@@ -102,6 +131,15 @@ function registerIpc(): void {
   ipcMain.handle('endpaper:getState', () => nb().getState());
   ipcMain.handle('endpaper:getPage', (_event, pageId: string) => nb().getPage(pageId));
   ipcMain.handle('endpaper:getPageLinks', (_event, pageId: string) => nb().getPageLinks(pageId));
+  ipcMain.handle('endpaper:listComments', (_event, pageId?: string) => {
+    if (pageId !== undefined && typeof pageId !== 'string') throw new Error('Invalid page id.');
+    return nb().listComments(pageId);
+  });
+  ipcMain.handle('endpaper:addComment', (_event, pageId: string, body: string) => {
+    if (typeof pageId !== 'string' || typeof body !== 'string') throw new Error('Invalid comment.');
+    const comment = nb().addComment(pageId, body);
+    return { state: nb().getState(), comment };
+  });
   ipcMain.handle('endpaper:search', (_event, query: string, limit?: number) => nb().search(query, limit));
   ipcMain.handle('endpaper:savePage', (_event, pageId: string, blocks: BlockInput[]) => {
     nb().savePage(pageId, blocks);
@@ -199,11 +237,42 @@ function registerIpc(): void {
   ipcMain.handle('endpaper:getSyncConfig', () => nb().getSyncConfig());
   ipcMain.handle('endpaper:configureSync', (_event, input: SyncConfigInput) => {
     const config = nb().configureSync(input);
+    stopSyncWatcher();
     return { config, state: nb().getState() };
   });
   ipcMain.handle('endpaper:disableSync', () => {
+    stopSyncWatcher();
     const config = nb().disableSync();
     return { config, state: nb().getState() };
+  });
+  ipcMain.handle('endpaper:startSyncWatch', (_event, input?: unknown) => {
+    if (input === undefined || input === null) {
+      const state = nb().getSyncStateValues();
+      if (!state.serverUrl || !state.notebookId) {
+        throw new Error('Sync is not configured. Set the server URL, notebook id, and passphrase first.');
+      }
+      return startSyncWatcher({
+        serverUrl: state.serverUrl,
+        notebookId: state.notebookId,
+        token: state.token || undefined,
+      });
+    }
+    if (typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid sync watcher options.');
+    const record = input as Record<string, unknown>;
+    if (typeof record.serverUrl !== 'string' || typeof record.notebookId !== 'string') {
+      throw new Error('Invalid sync watcher options.');
+    }
+    if (record.token !== undefined && record.token !== null && typeof record.token !== 'string') {
+      throw new Error('Invalid sync watcher token.');
+    }
+    return startSyncWatcher({
+      serverUrl: record.serverUrl,
+      notebookId: record.notebookId,
+      token: typeof record.token === 'string' ? record.token : undefined,
+    });
+  });
+  ipcMain.handle('endpaper:stopSyncWatch', () => {
+    stopSyncWatcher();
   });
   ipcMain.handle('endpaper:syncNow', async (_event, options?: { force?: 'push' | 'pull' }) => {
     const result = await nb().syncNow(options);
@@ -274,6 +343,10 @@ async function createWindow(): Promise<void> {
     },
   });
   mainWindow.once('ready-to-show', () => mainWindow?.show());
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+    stopSyncWatcher();
+  });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//.test(url)) void shell.openExternal(url);
     return { action: 'deny' };
@@ -307,6 +380,7 @@ if (!gotLock) {
   });
 
   app.on('before-quit', () => {
+    stopSyncWatcher();
     try {
       notebook?.close();
     } catch {

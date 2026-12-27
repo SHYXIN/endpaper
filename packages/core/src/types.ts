@@ -86,6 +86,15 @@ export interface SearchHit {
   snippet: string;
 }
 
+/** A page-level comment. Comments are plain text and sync inside the encrypted snapshot. */
+export interface Comment {
+  id: string;
+  pageId: string;
+  author: string;
+  body: string;
+  createdAt: string;
+}
+
 export interface InlineQuerySpec {
   version: 1;
   tag: string;
@@ -183,7 +192,8 @@ export type OpAction =
   | 'update_tag_meta'
   | 'bulk_update_field'
   | 'bulk_set_tag'
-  | 'bulk_delete_entities';
+  | 'bulk_delete_entities'
+  | 'add_comment';
 
 /** Old and new values of one bulk field op, keyed by entity id. */
 export interface BulkUpdateFieldValue {
@@ -259,6 +269,7 @@ export interface NotebookState {
   entities: EntityRecord[];
   connections: ConnectionRecord[];
   ops: OpRecord[];
+  comments: Comment[];
 }
 
 export interface WriteResult {
@@ -337,6 +348,8 @@ export interface SyncSnapshotData {
   entities: Array<{ id: string; tag: string; fields: Record<string, unknown> }>;
   opLog: SyncSnapshotOp[];
   connections: ConnectionRecord[];
+  /** Page-level comments. Older snapshots without this field import as []. */
+  comments: Comment[];
 }
 
 export interface SyncConfigInput {

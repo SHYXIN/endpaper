@@ -194,4 +194,96 @@ describe('three-way snapshot merge', () => {
     expect(result.snapshot.pages.find((page) => page.id === 'page-today')?.parentId).toBeNull();
     expect(result.snapshot.pages.every((page) => typeof page.parentId === 'string' || page.parentId === null)).toBe(true);
   });
+
+  it('unions comments added on either side and tolerates snapshots made before comments existed', () => {
+    const oldBase = clone(base);
+    delete (oldBase as Partial<SyncSnapshotData>).comments;
+    const local = clone(base);
+    delete (local as Partial<SyncSnapshotData>).comments;
+    local.comments = [
+      { id: 'comment-local', pageId: 'page-today', author: 'You', body: 'Local comment', createdAt: '2026-01-01T00:00:00.000Z' },
+    ];
+    const remote = clone(oldBase);
+    remote.comments = [
+      { id: 'comment-remote', pageId: 'page-reading', author: 'Reviewer', body: 'Remote comment', createdAt: '2026-01-02T00:00:00.000Z' },
+    ];
+
+    const result = mergeSnapshots(oldBase, local, remote);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.snapshot.comments.map((comment) => comment.id)).toEqual(['comment-local', 'comment-remote']);
+    expect(result.mergedDetails).toContain('comments');
+
+    // A snapshot without comments (an older client or an older base) must not erase comments from the other sides.
+    const remoteWithout = clone(oldBase);
+    const union = mergeSnapshots(oldBase, local, remoteWithout);
+    expect(union.ok).toBe(true);
+    if (!union.ok) return;
+    expect(union.snapshot.comments.map((comment) => comment.id)).toEqual(['comment-local']);
+    expect(union.snapshot.comments[0].body).toBe('Local comment');
+  });
+
+  it('reports a conflict when the same comment id has different data', () => {
+    const local = clone(base);
+    local.comments = [
+      { id: 'comment-same', pageId: 'page-today', author: 'You', body: 'One version', createdAt: '2026-01-01T00:00:00.000Z' },
+    ];
+    const remote = clone(base);
+    remote.comments = [
+      { id: 'comment-same', pageId: 'page-today', author: 'You', body: 'Another version', createdAt: '2026-01-01T00:00:00.000Z' },
+    ];
+    const result = mergeSnapshots(base, local, remote);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.conflicts.some((line) => line.includes('comment-same'))).toBe(true);
+  });
+
+  it('merges colliding add_comment ops and keeps both comments usable after op ids are remapped', () => {
+    const local = clone(base);
+    const remote = clone(base);
+    const nextId = Math.max(0, ...base.opLog.map((op) => op.id)) + 1;
+    const localComment = {
+      id: 'comment-local-op',
+      pageId: 'page-today',
+      author: 'You',
+      body: 'Local comment with op',
+      createdAt: '2026-01-03T00:00:00.000Z',
+    };
+    const remoteComment = {
+      id: 'comment-remote-op',
+      pageId: 'page-today',
+      author: 'You',
+      body: 'Remote comment with op',
+      createdAt: '2026-01-04T00:00:00.000Z',
+    };
+    local.comments = [localComment];
+    local.opLog.push({
+      ...fakeOp(nextId, 'page-today'),
+      action: 'add_comment',
+      targetTable: 'comments',
+      newValue: localComment,
+    });
+    remote.comments = [remoteComment];
+    remote.opLog.push({
+      ...fakeOp(nextId, 'page-today'),
+      action: 'add_comment',
+      targetTable: 'comments',
+      newValue: remoteComment,
+    });
+
+    const result = mergeSnapshots(base, local, remote);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.snapshot.comments.map((comment) => comment.id)).toEqual(['comment-local-op', 'comment-remote-op']);
+    const ids = result.snapshot.opLog.map((op) => op.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    const commentIdOf = (op: SyncSnapshotOp): string | undefined =>
+      op.targetTable === 'comments' && op.newValue !== null && typeof op.newValue === 'object'
+        ? (op.newValue as { id?: string }).id
+        : undefined;
+    const localOp = result.snapshot.opLog.find((op) => commentIdOf(op) === localComment.id);
+    const remoteOp = result.snapshot.opLog.find((op) => commentIdOf(op) === remoteComment.id);
+    expect(Boolean(localOp && remoteOp)).toBe(true);
+    expect(remoteOp!.id).toBeGreaterThan(localOp!.id);
+  });
 });

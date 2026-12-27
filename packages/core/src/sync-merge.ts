@@ -1,4 +1,5 @@
 import type {
+  Comment,
   ConnectionRecord,
   SyncSnapshotBlock,
   SyncSnapshotData,
@@ -123,6 +124,35 @@ function mergeOpLog(
   return { ops: merged };
 }
 
+/**
+ * Comments are append-mostly records. Union by id keeps comments added on
+ * either side and never drops a comment that one side no longer lists (for
+ * example an older snapshot without comments). The same id with different
+ * content is a real conflict rather than a silent pick.
+ */
+function mergeComments(base: Comment[], local: Comment[], remote: Comment[], conflicts: string[]): Comment[] {
+  const byId = new Map<string, Comment>();
+  for (const list of [base, local, remote]) {
+    for (const comment of list) {
+      if (
+        !comment ||
+        typeof comment.id !== 'string' ||
+        typeof comment.pageId !== 'string' ||
+        typeof comment.author !== 'string' ||
+        typeof comment.body !== 'string' ||
+        typeof comment.createdAt !== 'string'
+      ) {
+        conflicts.push('comment has an invalid shape');
+        continue;
+      }
+      const existing = byId.get(comment.id);
+      if (!existing) byId.set(comment.id, clone(comment));
+      else if (!eq(existing, comment)) conflicts.push(`comment ${comment.id} has different data across snapshots`);
+    }
+  }
+  return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
+}
+
 export function mergeSnapshots(base: SyncSnapshotData, local: SyncSnapshotData, remote: SyncSnapshotData): SnapshotMergeResult {
   const conflicts: string[] = [];
   if (base.notebookId !== local.notebookId || base.notebookId !== remote.notebookId) {
@@ -191,6 +221,11 @@ export function mergeSnapshots(base: SyncSnapshotData, local: SyncSnapshotData, 
     conflicts,
   ).sort((a, b) => a.name.localeCompare(b.name));
 
+  const baseComments = base.comments ?? [];
+  const localComments = local.comments ?? [];
+  const remoteComments = remote.comments ?? [];
+  const comments = mergeComments(baseComments, localComments, remoteComments, conflicts);
+
   const opLogResult = mergeOpLog(base.opLog, local.opLog, remote.opLog);
   if ('conflict' in opLogResult) {
     conflicts.push(opLogResult.conflict);
@@ -208,11 +243,13 @@ export function mergeSnapshots(base: SyncSnapshotData, local: SyncSnapshotData, 
     entities,
     opLog: opLogResult.ops,
     connections,
+    comments,
   };
   const mergedDetails = [
     ...(eq(local.blocks, remote.blocks) ? [] : ['blocks']),
     ...(eq(local.entities, remote.entities) ? [] : ['entities']),
     ...(eq(local.opLog, remote.opLog) ? [] : ['op_log']),
+    ...(eq(localComments, remoteComments) ? [] : ['comments']),
   ];
   return { ok: true, snapshot, mergedDetails };
 }

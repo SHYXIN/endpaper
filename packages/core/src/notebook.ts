@@ -42,6 +42,7 @@ import type {
   BulkSetTagValue,
   BulkUpdateFieldValue,
   BulkWriteResult,
+  Comment,
   ConnectionPolicy,
   ConnectionRecord,
   ContentBlockKind,
@@ -75,6 +76,8 @@ import type {
 
 const HUMAN: Actor = { kind: 'human', name: 'you' };
 const TRASH_KEY = 'trash.pages';
+const MAX_COMMENT_LENGTH = 2000;
+const MAX_COMMENT_AUTHOR_LENGTH = 80;
 
 interface BlockRow {
   id: string;
@@ -111,6 +114,14 @@ interface TagRow {
   icon: string;
   color: string;
   schema_json: string;
+}
+
+interface CommentRow {
+  id: string;
+  page_id: string;
+  author: string;
+  body: string;
+  created_at: string;
 }
 
 interface RenameTagValue {
@@ -1795,6 +1806,76 @@ export class Notebook {
   }
 
   /* ------------------------------------------------------------------ */
+  /* page comments                                                       */
+  /* ------------------------------------------------------------------ */
+
+  private mapCommentRow(row: CommentRow): Comment {
+    return { id: row.id, pageId: row.page_id, author: row.author, body: row.body, createdAt: row.created_at };
+  }
+
+  listComments(pageId?: string): Comment[] {
+    const rows =
+      pageId === undefined
+        ? (this.db
+            .prepare('SELECT id, page_id, author, body, created_at FROM comments ORDER BY created_at, id')
+            .all() as unknown as CommentRow[])
+        : (this.db
+            .prepare('SELECT id, page_id, author, body, created_at FROM comments WHERE page_id = ? ORDER BY created_at, id')
+            .all(pageId) as unknown as CommentRow[]);
+    return rows.map((row) => this.mapCommentRow(row));
+  }
+
+  /**
+   * Add a plain-text comment to a page. The write appends one add_comment op
+   * that History can undo. Comments stay tied to the page id, so deleting a
+   * page keeps its comments and restoring the page shows them again.
+   */
+  addComment(pageId: string, body: string, author = 'You'): Comment {
+    return this.tx(() => {
+      this.requirePageRow(pageId);
+      const text = typeof body === 'string' ? body.trim() : '';
+      if (!text) throw new Error('Comment body is required');
+      if (text.length > MAX_COMMENT_LENGTH) {
+        throw new Error(`Comment body is too long (max ${MAX_COMMENT_LENGTH} characters)`);
+      }
+      const cleanAuthor = typeof author === 'string' ? author.trim() || 'You' : 'You';
+      if (cleanAuthor.length > MAX_COMMENT_AUTHOR_LENGTH) {
+        throw new Error(`Comment author is too long (max ${MAX_COMMENT_AUTHOR_LENGTH} characters)`);
+      }
+      const comment: Comment = {
+        id: randomUUID(),
+        pageId,
+        author: cleanAuthor,
+        body: text,
+        createdAt: new Date().toISOString(),
+      };
+      this.insertOp({
+        actor: HUMAN,
+        action: 'add_comment',
+        targetTable: 'comments',
+        targetId: pageId,
+        field: null,
+        oldValue: null,
+        newValue: comment,
+        status: 'applied',
+        batchId: randomUUID(),
+      });
+      this.applyDirection(
+        {
+          action: 'add_comment',
+          targetTable: 'comments',
+          targetId: pageId,
+          field: null,
+          oldValue: null,
+          newValue: comment,
+        },
+        'forward',
+      );
+      return comment;
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
   /* connections and agent writes                                        */
   /* ------------------------------------------------------------------ */
 
@@ -2098,6 +2179,16 @@ export class Notebook {
         return `${actor} deleted ${entityCount} ${entityCount === 1 ? 'entity' : 'entities'} and ${blockCount} ${
           blockCount === 1 ? 'block' : 'blocks'
         }`;
+      }
+      case 'add_comment': {
+        const comment = (newValue ?? oldValue) as Comment | null;
+        const page = this.db.prepare("SELECT text FROM blocks WHERE id = ? AND kind = 'page'").get(row.target_id) as
+          | { text: string }
+          | undefined;
+        return `${actor} commented on page "${truncate(page?.text ?? row.target_id, 40)}": "${truncate(
+          String(comment?.body ?? ''),
+          40,
+        )}"`;
       }
       default:
         return `${actor} changed ${row.target_id}`;
@@ -2487,6 +2578,27 @@ export class Notebook {
         }
         break;
       }
+      case 'add_comment': {
+        const comment = op.newValue as Comment | null;
+        if (
+          !comment ||
+          typeof comment.id !== 'string' ||
+          typeof comment.pageId !== 'string' ||
+          typeof comment.author !== 'string' ||
+          typeof comment.body !== 'string' ||
+          typeof comment.createdAt !== 'string'
+        ) {
+          throw new Error('Invalid comment change');
+        }
+        if (direction === 'forward') {
+          this.db
+            .prepare('INSERT OR REPLACE INTO comments (id, page_id, author, body, created_at) VALUES (?, ?, ?, ?, ?)')
+            .run(comment.id, comment.pageId, comment.author, comment.body, comment.createdAt);
+        } else {
+          this.db.prepare('DELETE FROM comments WHERE id = ?').run(comment.id);
+        }
+        break;
+      }
       default:
         throw new Error(`Unsupported op action: ${op.action}`);
     }
@@ -2720,6 +2832,9 @@ export class Notebook {
     const connections = this.listConnections()
       .map((connection) => ({ ...connection }))
       .sort((a, b) => a.name.localeCompare(b.name));
+    const commentRows = this.db
+      .prepare('SELECT id, page_id, author, body, created_at FROM comments ORDER BY id')
+      .all() as unknown as CommentRow[];
     return {
       format: 'endpaper-sync-snapshot',
       version: 1,
@@ -2730,6 +2845,7 @@ export class Notebook {
       entities,
       opLog,
       connections,
+      comments: commentRows.map((row) => this.mapCommentRow(row)),
     };
   }
 
@@ -2739,18 +2855,22 @@ export class Notebook {
     if (snapshot.format !== 'endpaper-sync-snapshot' || snapshot.version !== 1) throw new Error('Unsupported sync snapshot format.');
     if (snapshot.notebookId !== expectedNotebookId) throw new Error('Sync snapshot belongs to a different notebook id.');
     const { tags, pages, blocks, entities, opLog, connections } = snapshot;
+    const comments = snapshot.comments ?? [];
     if (
       !Array.isArray(tags) ||
       !Array.isArray(pages) ||
       !Array.isArray(blocks) ||
       !Array.isArray(entities) ||
       !Array.isArray(opLog) ||
-      !Array.isArray(connections)
+      !Array.isArray(connections) ||
+      !Array.isArray(comments)
     ) {
       throw new Error('Sync snapshot is incomplete.');
     }
     return this.tx(() => {
-      this.db.exec('DELETE FROM entities; DELETE FROM blocks; DELETE FROM op_log; DELETE FROM connections; DELETE FROM tags;');
+      this.db.exec(
+        'DELETE FROM entities; DELETE FROM blocks; DELETE FROM op_log; DELETE FROM connections; DELETE FROM tags; DELETE FROM comments;',
+      );
       const snapshotTags = new Map<string, TagSchema>();
       const insertTag = this.db.prepare('INSERT INTO tags (name, icon, color, schema_json) VALUES (?, ?, ?, ?)');
       for (const tag of tags as TagSchema[]) {
@@ -2825,6 +2945,22 @@ export class Notebook {
       for (const connection of connections as ConnectionRecord[]) {
         insertConnection.run(String(connection.name), String(connection.policy), String(connection.createdAt));
       }
+      const insertComment = this.db.prepare(
+        'INSERT INTO comments (id, page_id, author, body, created_at) VALUES (?, ?, ?, ?, ?)',
+      );
+      for (const comment of comments as Comment[]) {
+        if (
+          !comment ||
+          typeof comment.id !== 'string' ||
+          typeof comment.pageId !== 'string' ||
+          typeof comment.author !== 'string' ||
+          typeof comment.body !== 'string' ||
+          typeof comment.createdAt !== 'string'
+        ) {
+          throw new Error('Invalid comment in sync snapshot.');
+        }
+        insertComment.run(comment.id, comment.pageId, comment.author, comment.body, comment.createdAt);
+      }
       return { revision: this.getRevision() };
     });
   }
@@ -2858,6 +2994,7 @@ export class Notebook {
       entities: this.listEntities({ limit: 2000 }),
       connections: this.listConnections(),
       ops: this.listOps(100),
+      comments: this.listComments(),
     };
   }
 
@@ -3223,6 +3360,7 @@ export class Notebook {
       pages,
       blocksByPage,
       entities: this.listEntities({ limit: 100000 }),
+      comments: this.listComments(),
     };
   }
 

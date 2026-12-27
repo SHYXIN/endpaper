@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -199,5 +199,39 @@ describe('core sync client with real server', () => {
     expect(b.listPages().some((page) => page.id === temp.id)).toBe(false);
     expect(b.listTrash()).toEqual([]);
     expect(hashOf(a)).toBe(hashOf(b));
+  });
+
+  it('syncs comments between devices inside the encrypted snapshot and keeps comment plaintext out of server storage', async () => {
+    const a = device('device-a');
+    configure(a);
+    await a.syncNow();
+    const b = device('device-b');
+    configure(b);
+    await b.syncNow({ force: 'pull' });
+
+    const secret = 'DISTINCTIVE-LIVE-COMMENT-7f3a';
+    const comment = b.addComment('page-today', secret, 'Reviewer');
+    expect(comment.author).toBe('Reviewer');
+    const bPush = await b.syncNow();
+    expect(bPush).toMatchObject({ action: 'pushed', remoteRevision: 2 });
+
+    const aPull = await a.syncNow();
+    expect(aPull).toMatchObject({ action: 'pulled', remoteRevision: 2 });
+    expect(a.listComments('page-today')).toEqual([comment]);
+    expect(a.listComments('page-reading')).toEqual([]);
+    expect(hashOf(a)).toBe(hashOf(b));
+
+    const latest = await (
+      await fetch(`${handle.url}/v1/notebooks/${NOTEBOOK_ID}/latest`, {
+        headers: { authorization: `Bearer ${TOKEN}` },
+      })
+    ).text();
+    expect(latest).not.toContain(secret);
+    expect(latest).not.toContain('Reviewer');
+
+    const serverBytes = [dataFile, `${dataFile}-wal`, `${dataFile}-shm`]
+      .filter((candidate) => existsSync(candidate))
+      .map((candidate) => readFileSync(candidate));
+    expect(Buffer.concat(serverBytes).toString('latin1')).not.toContain(secret);
   });
 });

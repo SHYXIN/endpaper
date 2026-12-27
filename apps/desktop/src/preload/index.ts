@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type {
   BlockInput,
   BulkWriteResult,
+  Comment,
   ConnectionPolicy,
   CsvImportInput,
   ExportResult,
@@ -14,6 +15,8 @@ import type {
   SyncConfigInput,
   SyncConfigView,
   SyncResult,
+  SyncWatchStatus,
+  SyncWatchTarget,
   TagMeta,
   TagSchema,
   TrashEntry,
@@ -56,6 +59,9 @@ const api = {
   getState: (): Promise<NotebookState> => ipcRenderer.invoke('endpaper:getState'),
   getPage: (pageId: string): Promise<PagePayload> => ipcRenderer.invoke('endpaper:getPage', pageId),
   getPageLinks: (pageId: string): Promise<PageLinks> => ipcRenderer.invoke('endpaper:getPageLinks', pageId),
+  listComments: (pageId?: string): Promise<Comment[]> => ipcRenderer.invoke('endpaper:listComments', pageId),
+  addComment: (pageId: string, body: string): Promise<{ state: NotebookState; comment: Comment }> =>
+    ipcRenderer.invoke('endpaper:addComment', pageId, body),
   search: (query: string, limit?: number): Promise<SearchHit[]> => ipcRenderer.invoke('endpaper:search', query, limit),
   savePage: (pageId: string, blocks: BlockInput[]): Promise<{ state: NotebookState; page: PagePayload }> =>
     ipcRenderer.invoke('endpaper:savePage', pageId, blocks),
@@ -116,6 +122,25 @@ const api = {
     ipcRenderer.invoke('endpaper:syncNow', options),
   setSyncAutoSync: (enabled: boolean): Promise<{ config: SyncConfigView }> =>
     ipcRenderer.invoke('endpaper:setSyncAutoSync', enabled),
+  startSyncWatch: (target?: SyncWatchTarget): Promise<{ started: boolean }> =>
+    ipcRenderer.invoke('endpaper:startSyncWatch', target),
+  stopSyncWatch: (): Promise<void> => ipcRenderer.invoke('endpaper:stopSyncWatch'),
+  onSyncRevision: (callback: (revision: number) => void): (() => void) => {
+    const listener = (_event: unknown, revision: number) => {
+      if (typeof revision === 'number') callback(revision);
+    };
+    ipcRenderer.on('endpaper:syncRevision', listener);
+    return () => {
+      ipcRenderer.removeListener('endpaper:syncRevision', listener);
+    };
+  },
+  onSyncWatchStatus: (callback: (status: SyncWatchStatus) => void): (() => void) => {
+    const listener = (_event: unknown, status: SyncWatchStatus) => callback(status);
+    ipcRenderer.on('endpaper:syncWatchStatus', listener);
+    return () => {
+      ipcRenderer.removeListener('endpaper:syncWatchStatus', listener);
+    };
+  },
   exportNotebook: (): Promise<{ state: NotebookState; files: ExportResult }> =>
     ipcRenderer.invoke('endpaper:exportNotebook'),
   importCsv: (payload: CsvImportInput): Promise<{ state: NotebookState; result: ImportResult }> =>

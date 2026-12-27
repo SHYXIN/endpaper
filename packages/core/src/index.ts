@@ -36,6 +36,15 @@ export type { IsoDateParts } from './date.js';
 export { openDatabase, migrate, README_ROWS } from './db.js';
 export { deriveSyncKey, snapshotHash, encryptSnapshot, decryptSnapshot } from './sync.js';
 export { mergeSnapshots, type SnapshotMergeResult } from './sync-merge.js';
+export { SseParser, watchSyncRevisions } from './sync-watch.js';
+export type {
+  SseEvent,
+  SyncWatchTarget,
+  SyncWatchState,
+  SyncWatchStatus,
+  SyncWatchOptions,
+  SyncWatchHandle,
+} from './sync-watch.js';
 export { exportMarkdown, exportJson } from './export.js';
 export {
   MAX_IMPORT_ROWS,

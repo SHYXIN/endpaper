@@ -271,10 +271,10 @@ try {
     const remote = await page.evaluate(() => performance.getEntriesByType('resource').map((r) => r.name).filter((name) => /^https?:/i.test(name)));
     expect(remote.length === 0, `expected no network resources, found ${remote.join(', ')}`);
     const tables = raw.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((row) => row.name);
-    expect(JSON.stringify(tables) === JSON.stringify(['blocks', 'connections', 'entities', 'op_log', 'readme', 'sync_state', 'tags']), `unexpected tables ${tables.join(',')}`);
+    expect(JSON.stringify(tables) === JSON.stringify(['blocks', 'comments', 'connections', 'entities', 'op_log', 'readme', 'sync_state', 'tags']), `unexpected tables ${tables.join(',')}`);
     const readmeCount = raw.prepare('SELECT COUNT(*) AS n FROM readme').get().n;
     const blocksNote = raw.prepare("SELECT description FROM readme WHERE table_name='blocks'").get().description;
-    expect(Number(readmeCount) === 7, `readme rows=${readmeCount}`);
+    expect(Number(readmeCount) === 8, `readme rows=${readmeCount}`);
     expect(blocksNote.includes('Every editable block'), 'blocks readme row missing');
     await shot('01-document.png');
     return { notebookPath, tables, readmeRows: Number(readmeCount) };
@@ -5407,7 +5407,7 @@ try {
     expect(Array.isArray(json.opLog) && json.opLog.length > 0, 'json missing opLog');
     expect(existsSync(jsonPath), 'json export missing');
     const readmeRows = raw.prepare('SELECT table_name, description FROM readme ORDER BY table_name').all();
-    expect(readmeRows.length === 7, 'readme table incomplete');
+    expect(readmeRows.length === 8, 'readme table incomplete');
     const exportedDir = path.dirname(mdPath);
     expect(exportedDir.includes('Exports'), `exports not under Exports directory: ${exportedDir}`);
     return { mdPath, jsonPath, mdLines: md.split('\n').length, jsonEntities: json.entities.length };
@@ -6464,6 +6464,300 @@ try {
         server.child.kill();
       } catch {}
     }
+  });
+
+  await step('comments + live sync: two accounts share comments and field edits through authenticated SSE without server plaintext (P2-03)', async () => {
+    const liveData = path.join(tmp, 'sync-live.sqlite');
+    const server = await startSyncServer(liveData, null, ['--accounts']);
+    const notebookId = 'e2e-live-nb';
+    const passphrase = 'live collaboration passphrase';
+    const accountPassword = 'live account password 123';
+    const suffix = Date.now().toString(36);
+    const liveAuthor = `Live coauthor ${suffix}`;
+    const editorComment = `Editor live comment ${suffix}`;
+    const editorComment2 = `Editor follow-up comment ${suffix}`;
+    const ownerComment = `Owner live comment ${suffix}`;
+    const ownerBlockText = `Owner live block ${suffix}`;
+    let deviceB = null;
+    let sseController = null;
+    let sseReader = null;
+    let sseText = '';
+    let sseLoop = null;
+    let originalViewport = null;
+    let evidence = null;
+
+    try {
+      const liveCall = (pathname, options = {}) => syncApiCall(server.url, pathname, options);
+      const register = async (username) => {
+        const res = await liveCall('/api/register', { method: 'POST', body: { username, password: accountPassword } });
+        expect(res.status === 201 && res.body?.token, `live register ${username} failed: ${res.text}`);
+        return res.body;
+      };
+      const owner = await register('e2e-live-owner');
+      const editor = await register('e2e-live-editor');
+      const claim = await liveCall(`/api/notebooks/${notebookId}/claim`, { method: 'POST', token: owner.token });
+      expect(claim.status === 201 && claim.body.role === 'owner', `live owner claim failed: ${claim.text}`);
+      const invite = await liveCall(`/api/notebooks/${notebookId}/invitations`, { method: 'POST', token: owner.token, body: { role: 'editor' } });
+      expect(invite.status === 201 && invite.body?.code, `live editor invitation failed: ${invite.text}`);
+      const accepted = await liveCall(`/api/invitations/${invite.body.code}/accept`, { method: 'POST', token: editor.token });
+      expect(accepted.status === 200 && accepted.body.role === 'editor', `live invitation accept failed: ${accepted.text}`);
+
+      // Configure the main app's existing notebook with owner A's session token.
+      await page.locator('[data-testid="sync-button"]').click();
+      await page.waitForSelector('[data-testid="sync-drawer"]');
+      if ((await page.locator('[data-testid="sync-disable"]').count()) > 0) {
+        await page.locator('[data-testid="sync-disable"]').click();
+        await page.waitForSelector('[data-testid="sync-enable"]');
+      }
+      await page.locator('[data-testid="sync-server-url"]').fill(server.url);
+      await page.locator('[data-testid="sync-notebook-id"]').fill(notebookId);
+      await page.locator('[data-testid="sync-passphrase"]').fill(passphrase);
+      await page.locator('[data-testid="sync-token"]').fill(owner.token);
+      await page.locator('[data-testid="sync-enable"]').click();
+      await page.waitForSelector('[data-testid="sync-now"]');
+      await waitFor(async () => {
+        const meta = await liveCall(`/v1/notebooks/${notebookId}`, { token: owner.token });
+        return meta.status === 200 && meta.body.revision === 1;
+      }, 'auto-sync did not push the main notebook as live revision 1');
+      await page.locator('[data-testid="sync-close"]').click();
+
+      // Device B is a second Notebook with the same notebook id and passphrase, using B's editor session token.
+      deviceB = Notebook.open(path.join(tmp, 'LiveDeviceB.sqlite'));
+      deviceB.configureSync({ serverUrl: server.url, notebookId, passphrase, token: editor.token });
+      const bFirst = await deviceB.syncNow();
+      expect(bFirst.action === 'conflict', `fresh live device B should conflict with seed state: ${JSON.stringify(bFirst)}`);
+      const bPull = await deviceB.syncNow({ force: 'pull' });
+      expect(bPull.action === 'pulled' && bPull.remoteRevision === 1, `device B pull failed: ${JSON.stringify(bPull)}`);
+
+      // Raise the timer so only an SSE-triggered sync can update the app within the assertion window.
+      await electronApp.evaluate((_, value) => {
+        process.env.ENDPAPER_SYNC_INTERVAL_MS = value;
+      }, '60000');
+      await page.reload();
+      await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+      await waitFor(
+        async () => (await page.evaluate(() => window.endpaper.getInfo())).syncIntervalMs === 60000,
+        'sync interval was not raised to 60000 ms before the SSE-only check',
+      );
+      await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'reload did not open page-today');
+      const timerStartedAt = Date.now();
+
+      await page.locator('[data-testid="sync-button"]').click();
+      await page.waitForSelector('[data-testid="sync-drawer"]');
+      await waitFor(async () => (await page.locator('[data-testid="live-sync-status"]').getAttribute('data-state')) === 'live', 'live watcher did not report live after reload');
+      expect(((await page.locator('[data-testid="live-sync-status"]').textContent()) ?? '').includes('Live updates connected'), 'live status copy is missing');
+      await page.locator('[data-testid="sync-close"]').click();
+
+      // Comments panel: empty at first, Chinese copy, then back to English.
+      await page.locator('[data-testid="comments-toggle"]').click();
+      await page.waitForSelector('[data-testid="comments-panel"]');
+      await page.locator('[data-testid="comment-empty"]').waitFor();
+      expect((await page.locator('[data-testid="comments-count"]').textContent())?.trim() === '0', 'comments count should start at 0');
+      await page.locator('[data-testid="comment-submit"]').click();
+      await waitFor(async () => (await page.locator('[data-testid="comment-error"]').textContent())?.trim() === 'Write a comment first.', 'empty comment did not show the localized error');
+      await page.locator('[data-testid="language-select"]').selectOption('zh');
+      await waitFor(async () => ((await page.locator('[data-testid="comments-toggle"]').textContent()) ?? '').includes('评论'), 'comments toggle did not switch to Chinese');
+      expect(((await page.locator('[data-testid="comment-submit"]').textContent()) ?? '').trim() === '发表评论', 'comment submit copy did not switch to Chinese');
+      expect((await page.locator('[data-testid="comment-input"]').getAttribute('placeholder')) === '写下评论…', 'comment placeholder did not switch to Chinese');
+      await page.locator('[data-testid="language-select"]').selectOption('en');
+      await waitFor(async () => ((await page.locator('[data-testid="comments-toggle"]').textContent()) ?? '').includes('Comments'), 'comments toggle did not switch back to English');
+      await page.locator('[data-testid="page-title"]').click();
+
+      // Renderer listener evidence, including unsubscribe behavior.
+      await page.evaluate(() => {
+        window.__endpaperLiveRevisions = [];
+        window.__endpaperLiveUnsubscribed = [];
+        window.endpaper.onSyncRevision((revision) => window.__endpaperLiveRevisions.push(revision));
+        const off = window.endpaper.onSyncRevision((revision) => window.__endpaperLiveUnsubscribed.push(revision));
+        off();
+      });
+
+      // A raw encrypted-stream subscriber verifies event payloads and later plaintext absence.
+      sseController = new AbortController();
+      const sseResponse = await fetch(`${server.url}/v1/notebooks/${notebookId}/events`, {
+        headers: { accept: 'text/event-stream', authorization: `Bearer ${editor.token}` },
+        signal: sseController.signal,
+      });
+      expect(sseResponse.status === 200 && (sseResponse.headers.get('content-type') ?? '').includes('text/event-stream'), 'editor SSE stream did not open');
+      sseReader = sseResponse.body.getReader();
+      const sseDecoder = new TextDecoder();
+      sseLoop = (async () => {
+        try {
+          for (;;) {
+            const { value, done } = await sseReader.read();
+            if (done) break;
+            sseText += sseDecoder.decode(value, { stream: true });
+          }
+        } catch {
+          // The controller aborts this loop during cleanup.
+        }
+      })();
+      await waitFor(() => sseText.includes('data: {"revision":1}'), 'raw SSE stream did not receive the initial revision');
+
+      // Device B edits an entity field and adds a comment, then pushes.
+      const fieldResult = deviceB.updateEntityFields('book-hobbit', { author: liveAuthor });
+      expect(fieldResult.status === 'applied', 'device B field edit did not apply');
+      const bComment = deviceB.addComment('page-today', editorComment, 'Editor B');
+      const pushedAt = Date.now();
+      const bPush = await deviceB.syncNow();
+      expect(bPush.action === 'pushed' && bPush.remoteRevision === 2, `device B live push failed: ${JSON.stringify(bPush)}`);
+      expect(bComment.author === 'Editor B' && bComment.body === editorComment, 'device B comment shape is wrong');
+
+      await waitFor(async () => (await page.locator(`[data-testid="comment-body-${bComment.id}"]`).textContent())?.trim() === editorComment, 'SSE-driven pull did not show the device B comment without Sync now', 10000);
+      const commentNoticeMs = Date.now() - pushedAt;
+      await waitFor(async () => (await page.locator('[data-testid="chip-book-hobbit-author"]').textContent())?.trim() === liveAuthor, 'SSE-driven pull did not show the device B field edit', 10000);
+      const fieldNoticeMs = Date.now() - pushedAt;
+      await waitFor(async () => (await page.locator('[data-testid="comments-count"]').textContent())?.trim() === '1', 'comment count did not update after the SSE pull');
+      expect((await page.locator(`[data-testid="comment-author-${bComment.id}"]`).textContent())?.trim() === 'Editor B', 'synced comment author is wrong');
+      expect((await page.locator(`[data-testid="comment-time-${bComment.id}"]`).getAttribute('datetime')) === bComment.createdAt, 'synced comment time is wrong');
+      expect(commentNoticeMs < 10000 && fieldNoticeMs < 10000 && Date.now() - timerStartedAt < 59000, `the SSE-only timing is inconclusive: comment ${commentNoticeMs} ms, field ${fieldNoticeMs} ms, since timer start ${Date.now() - timerStartedAt} ms`);
+      await waitFor(async () => await page.evaluate(() => window.__endpaperLiveRevisions.includes(2)), 'renderer onSyncRevision did not receive revision 2', 5000);
+      expect((await page.evaluate(() => window.__endpaperLiveUnsubscribed.length)) === 0, 'onSyncRevision unsubscribe did not remove its listener');
+      await waitFor(() => sseText.includes('data: {"revision":2}'), 'raw SSE stream did not receive revision 2');
+
+      // The comments panel fits both required widths.
+      originalViewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+      for (const width of [1024, 1440]) {
+        await page.setViewportSize({ width, height: 900 });
+        await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === width, `window did not resize to ${width}px for comments`);
+        await page.waitForTimeout(100);
+        const metrics = await page.evaluate(() => {
+          const panel = document.querySelector('[data-testid="comments-panel"]')?.getBoundingClientRect() ?? null;
+          const toggle = document.querySelector('[data-testid="comments-toggle"]')?.getBoundingClientRect() ?? null;
+          return {
+            width: window.innerWidth,
+            documentWidth: document.documentElement.scrollWidth,
+            panel: panel ? { left: panel.left, right: panel.right, width: panel.width } : null,
+            toggle: toggle ? { left: toggle.left, right: toggle.right, width: toggle.width } : null,
+          };
+        });
+        expect(metrics.width === width, `comments viewport width ${metrics.width}, expected ${width}`);
+        expect(metrics.documentWidth <= width + 1, `comments panel scrolls the page sideways at ${width}px: ${JSON.stringify(metrics)}`);
+        expect(metrics.panel && metrics.panel.left >= -1 && metrics.panel.right <= width + 1 && metrics.panel.width > 200, `comments panel leaves the viewport at ${width}px: ${JSON.stringify(metrics.panel)}`);
+        expect(metrics.toggle && metrics.toggle.left >= -1 && metrics.toggle.right <= width + 1, `comments toggle leaves the viewport at ${width}px: ${JSON.stringify(metrics.toggle)}`);
+        for (const testId of ['comment-input', 'comment-submit', 'comment-list']) {
+          expect(await page.locator(`[data-testid="${testId}"]`).isVisible(), `comment control ${testId} is not visible at ${width}px`);
+        }
+        await shot(`12-live-comments-${width}.png`);
+      }
+      await page.setViewportSize(originalViewport);
+      await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width, 'window did not return to its original width after comments layout checks');
+
+      // Electron A adds a comment through the UI, then pushes it with Sync now.
+      await page.locator('[data-testid="comment-input"]').fill(ownerComment);
+      await page.locator('[data-testid="comment-submit"]').click();
+      await page.locator('.comment-body').filter({ hasText: ownerComment }).waitFor({ state: 'visible' });
+      await waitFor(() => nb.listComments('page-today').some((comment) => comment.body === ownerComment), 'owner comment was not stored');
+      const ownerCommentRecord = nb.listComments('page-today').find((comment) => comment.body === ownerComment);
+      expect(ownerCommentRecord?.author === 'You', 'locally added comment should have author You');
+      expect((await page.locator('[data-testid="comment-input"]').inputValue()) === '', 'comment input was not cleared after post');
+      expect((await page.locator('[data-testid="comments-count"]').textContent())?.trim() === '2', 'comment count did not reach 2 after local add');
+      const ownerAddOp = nb.listOps(20).find((op) => op.action === 'add_comment' && op.newValue?.body === ownerComment);
+      expect(Boolean(ownerAddOp && ownerAddOp.targetId === 'page-today'), 'owner comment did not write an add_comment op targeting page-today');
+
+      await page.locator('[data-testid="sync-button"]').click();
+      await page.waitForSelector('[data-testid="sync-drawer"]');
+      await page.locator('[data-testid="sync-now"]').click();
+      await waitFor(async () => {
+        const text = (await page.locator('[data-testid="sync-status"]').textContent())?.trim();
+        return text && text.includes('Pushed') ? text : null;
+      }, 'manual sync did not push the owner comment');
+      await page.locator('[data-testid="sync-close"]').click();
+      const bPullOwner = await deviceB.syncNow();
+      expect(bPullOwner.action === 'pulled' && bPullOwner.remoteRevision === 3, `device B did not pull the owner comment: ${JSON.stringify(bPullOwner)}`);
+      expect(deviceB.listComments('page-today').some((comment) => comment.id === ownerCommentRecord.id && comment.body === ownerComment && comment.author === 'You'), 'device B did not see the owner comment');
+      expect(deviceB.getEntity('book-hobbit')?.fields.author === liveAuthor, 'device B lost the live author field');
+
+      // Edit safety: keep the editor focused and typing while B pushes another revision.
+      await page.locator('[data-testid="add-block"]').click();
+      await page.waitForSelector('.endpaper-editor.ProseMirror-focused');
+      await page.waitForTimeout(150);
+      await page.keyboard.type(ownerBlockText, { delay: 5 });
+      await waitFor(() => nb.getPage('page-today').blocks.some((block) => block.text === ownerBlockText), 'owner editor text did not save locally');
+      const bComment2 = deviceB.addComment('page-today', editorComment2, 'Editor B');
+      const bPush2 = await deviceB.syncNow();
+      expect(bPush2.action === 'pushed' && bPush2.remoteRevision === 4, `device B follow-up push failed: ${JSON.stringify(bPush2)}`);
+      await waitFor(async () => await page.evaluate(() => window.__endpaperLiveRevisions.includes(4)), 'watcher did not deliver revision 4 while the editor was focused', 5000);
+      await page.waitForTimeout(600);
+      expect((await page.locator(`[data-testid="comment-body-${bComment2.id}"]`).count()) === 0, 'a remote revision replaced the document while the editor had focus');
+      expect((await page.locator('.endpaper-editor').innerText()).includes(ownerBlockText), 'the focused editor lost its text');
+
+      // Losing focus flushes the pending notification; the local block and remote comment merge and push.
+      await page.locator('[data-testid="page-title"]').click();
+      await waitFor(async () => (await page.locator(`[data-testid="comment-body-${bComment2.id}"]`).textContent())?.trim() === editorComment2, 'queued live pull did not run after the editor lost focus', 10000);
+      await waitFor(async () => (await liveCall(`/v1/notebooks/${notebookId}`, { token: owner.token })).body.revision === 5, 'the deferred live sync did not merge and push revision 5', 10000);
+      expect((await page.locator('[data-testid="comments-count"]').textContent())?.trim() === '3', 'comment count did not reach 3 after the merged pull');
+      expect((await page.locator('.endpaper-editor').innerText()).includes(ownerBlockText), 'the merged page lost the owner block');
+      const bFinalPull = await deviceB.syncNow();
+      expect(bFinalPull.action === 'pulled' && bFinalPull.remoteRevision === 5, `device B did not pull the merged revision 5: ${JSON.stringify(bFinalPull)}`);
+      expect(deviceB.getPage('page-today').blocks.some((block) => block.text === ownerBlockText), 'device B did not receive the owner block');
+      expect(deviceB.listComments('page-today').some((comment) => comment.id === ownerCommentRecord.id), 'device B did not keep the owner comment after merge');
+      expect(deviceB.listComments('page-today').some((comment) => comment.id === bComment2.id && comment.author === 'Editor B'), 'device B lost its own follow-up comment');
+
+      // SSE payload and server storage never carry notebook plaintext.
+      await waitFor(() => sseText.includes('data: {"revision":5}'), 'raw SSE stream did not receive revision 5');
+      const sseData = sseText.split('\n').filter((line) => line.startsWith('data: ')).map((line) => JSON.parse(line.slice('data: '.length)));
+      expect(sseData.length >= 5, `raw SSE stream had only ${sseData.length} data frames`);
+      expect(sseData.every((payload) => payload && Object.keys(payload).length === 1 && Object.prototype.hasOwnProperty.call(payload, 'revision') && Number.isInteger(payload.revision)), `SSE data lines carried more than a revision: ${JSON.stringify(sseData)}`);
+      expect(sseText.split('\n').filter((line) => line.startsWith('event:')).every((line) => line === 'event: revision'), 'SSE stream had a non-revision event type');
+      for (const secret of [liveAuthor, editorComment, editorComment2, ownerComment, ownerBlockText]) {
+        expect(!sseText.includes(secret), `SSE stream leaked notebook plaintext: ${secret}`);
+      }
+      expect(!sseText.includes('envelope') && !sseText.includes('aes-256-gcm'), 'SSE stream leaked envelope fields');
+      const serverRaw = Buffer.concat(
+        [liveData, `${liveData}-wal`, `${liveData}-shm`].filter((file) => existsSync(file)).map((file) => readFileSync(file)),
+      ).toString('latin1');
+      for (const secret of [liveAuthor, editorComment, editorComment2, ownerComment, ownerBlockText]) {
+        expect(!serverRaw.includes(secret), `server SQLite bytes leaked notebook plaintext: ${secret}`);
+      }
+      const latestResponse = await liveCall(`/v1/notebooks/${notebookId}/latest`, { token: owner.token });
+      expect(latestResponse.status === 200 && latestResponse.body.revision === 5, `final encrypted snapshot metadata is wrong: ${latestResponse.text.slice(0, 200)}`);
+      expect(!latestResponse.text.includes(editorComment) && !latestResponse.text.includes(ownerComment) && !latestResponse.text.includes(liveAuthor), 'encrypted snapshot response leaked plaintext');
+
+      evidence = {
+        users: { owner: owner.user.id, editor: editor.user.id, editorRole: 'editor' },
+        liveTimerMs: 60000,
+        commentNoticeMs,
+        fieldNoticeMs,
+        rendererRevisions: await page.evaluate(() => window.__endpaperLiveRevisions),
+        sseFrames: sseData.map((payload) => payload.revision),
+        sseOnlyRevision: true,
+        commentCount: nb.listComments('page-today').length,
+        mergeRevision: 5,
+        layoutWidths: [1024, 1440],
+        serverPlaintextLeaked: false,
+        ownerCommentPushedWithManualSync: true,
+        deferredPullRespectedEditorFocus: true,
+      };
+    } finally {
+      try { sseController?.abort(); } catch {}
+      try { await sseLoop; } catch {}
+      try { await sseReader?.cancel(); } catch {}
+      if (originalViewport) {
+        try { await page.setViewportSize(originalViewport); } catch {}
+      }
+      try { deviceB?.close(); } catch {}
+      try {
+        await page.evaluate(async () => {
+          try { await window.endpaper.stopSyncWatch(); } catch {}
+          try { await window.endpaper.disableSync(); } catch {}
+        });
+      } catch {}
+      try {
+        await electronApp.evaluate((_, value) => {
+          process.env.ENDPAPER_SYNC_INTERVAL_MS = value;
+        }, env.ENDPAPER_SYNC_INTERVAL_MS);
+      } catch {}
+      try {
+        await page.reload();
+        await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+      } catch {}
+      try { server.child.kill(); } catch {}
+    }
+
+    expect(nb.getSyncConfig().configured === false, 'cleanup did not disable live sync configuration');
+    expect((await page.evaluate(() => window.endpaper.getInfo())).syncIntervalMs === 400, 'cleanup did not restore the E2E sync interval');
+    return evidence;
   });
 
   const failed = results.filter((r) => !r.ok);

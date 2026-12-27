@@ -422,6 +422,25 @@ const zh: Record<string, string> = {
     '已导入 {imported} 个块。页面：{pages}。跳过：{skipped}。警告：{warnings}。',
   'Row {row}: {message}': '第 {row} 行：{message}',
   'Line {row}: {message}': '第 {row} 行：{message}',
+
+  // Comments and live updates
+  Comments: '评论',
+  'Close comments': '关闭评论',
+  'Page comments. They sync inside the encrypted snapshot.': '页面评论会随加密快照同步。',
+  'No comments on this page yet.': '此页面还没有评论。',
+  'Add a comment': '添加评论',
+  'Write a comment…': '写下评论…',
+  'Write a comment first.': '请先写下评论。',
+  'Comments can be up to 2000 characters.': '评论最多 2000 个字符。',
+  'Could not post comment: {error}': '无法发表评论：{error}',
+  'Post comment': '发表评论',
+  'Posting…': '正在发表…',
+  '{count}/2000 characters': '{count}/2000 个字符',
+  'Live updates connected': '实时更新已连接',
+  'Connecting live updates…': '正在连接实时更新…',
+  'Live updates reconnecting…': '正在重新连接实时更新…',
+  'Live updates stopped: {error}': '实时更新已停止：{error}',
+  'Live updates off': '实时更新已关闭',
 };
 
 export function languageLocale(language: Language): string {
