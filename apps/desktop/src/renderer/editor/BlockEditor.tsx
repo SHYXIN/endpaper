@@ -1,11 +1,17 @@
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useEditor, EditorContent } from '@tiptap/react';
 import { TextSelection } from '@tiptap/pm/state';
-import type { BlockInput, EditorBlock } from '@endpaper/core';
+import type { AttachmentSpec, BlockInput, EditorBlock } from '@endpaper/core';
+import {
+  DEFAULT_ATTACHMENT_MIME_TYPE,
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_FILE_NAME_LENGTH,
+} from '@endpaper/core/attachments';
 import { BlockExtension, Doc, TextNode } from './blockExtension';
 import { EditorContext } from './EditorContext';
 import { makeBlockId } from './ids';
 import { appendInlineQuery } from './inlineQuery';
+import { appendAttachment } from './attachment';
 import {
   MENTION_MENU_WIDTH,
   MentionMenu,
@@ -25,6 +31,15 @@ function emptyBlock(): EditorBlock {
   return { id: `b-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, kind: 'paragraph', text: '', tag: null, depth: 0, position: 0 };
 }
 
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
+  }
+  return btoa(binary);
+}
+
 export function blocksToDoc(blocks: EditorBlock[]) {
   const list = blocks.length > 0 ? blocks : [emptyBlock()];
   return {
@@ -39,7 +54,7 @@ export function blocksToDoc(blocks: EditorBlock[]) {
         folded: false,
       },
       content:
-        block.kind === 'query'
+        block.kind === 'query' || block.kind === 'attachment'
           ? block.text
             ? [{ type: 'text', text: block.text }]
             : []
@@ -90,6 +105,9 @@ export function BlockEditor({
   const ctx = useContext(EditorContext);
   const [menu, setMenu] = useState<MentionMenuState | null>(null);
   const [menuPosition, setMenuPosition] = useState<MentionMenuPosition | null>(null);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [attaching, setAttaching] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const menuRef = useRef<MentionMenuState | null>(null);
   const dismissedKeyRef = useRef<string | null>(null);
   const ctxRef = useRef(ctx);
@@ -199,6 +217,39 @@ export function BlockEditor({
     setMenu(null);
   };
 
+  const attachFile = async (file: File) => {
+    if (!editor) return;
+    setAttachError(null);
+    const fileName = file.name.trim();
+    if (fileName.length === 0 || fileName.length > MAX_ATTACHMENT_FILE_NAME_LENGTH) {
+      setAttachError(t('The file name must be 1 to 200 characters.'));
+      return;
+    }
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      setAttachError(t('File is too large. The limit is 5 MB.'));
+      return;
+    }
+    setAttaching(true);
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+        setAttachError(t('File is too large. The limit is 5 MB.'));
+        return;
+      }
+      const spec: AttachmentSpec = {
+        version: 1,
+        fileName,
+        mimeType: file.type.trim() || DEFAULT_ATTACHMENT_MIME_TYPE,
+        data: bytesToBase64(bytes),
+      };
+      appendAttachment(editor, spec);
+    } catch {
+      setAttachError(t('Could not read the file.'));
+    } finally {
+      setAttaching(false);
+    }
+  };
+
   useLayoutEffect(() => {
     if (!editor || !menu) {
       setMenuPosition(null);
@@ -300,7 +351,35 @@ export function BlockEditor({
         >
           {t('＋ Inline view')}
         </button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          className="attach-file-input"
+          data-testid="attach-file-input"
+          aria-label={t('Attach a file to this page')}
+          tabIndex={-1}
+          onChange={(event) => {
+            const file = event.currentTarget.files?.[0];
+            event.currentTarget.value = '';
+            if (file) void attachFile(file);
+          }}
+        />
+        <button
+          type="button"
+          className="add-block-btn add-attachment-btn"
+          data-testid="attach-file-button"
+          disabled={attaching}
+          title={t('Attach a file to this page')}
+          onClick={() => fileInputRef.current?.click()}
+        >
+          {t('＋ Attach file')}
+        </button>
       </div>
+      {attachError ? (
+        <p className="attachment-error" role="alert" data-testid="attachment-error">
+          {attachError}
+        </p>
+      ) : null}
     </>
   );
 }

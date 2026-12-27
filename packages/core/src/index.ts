@@ -16,6 +16,15 @@ export { mergeSnapshots, type SnapshotMergeResult } from './sync-merge.js';
 export { exportMarkdown, exportJson } from './export.js';
 export { parseInlineQuery, runInlineQuery, INLINE_QUERY_DEFAULT_LIMIT, INLINE_QUERY_MAX_LIMIT } from './inline-query.js';
 export {
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_FILE_NAME_LENGTH,
+  DEFAULT_ATTACHMENT_MIME_TYPE,
+  parseAttachment,
+  attachmentText,
+  attachmentByteLength,
+  isImageAttachment,
+} from './attachments.js';
+export {
   mentionToken,
   parseMentions,
   splitMentions,

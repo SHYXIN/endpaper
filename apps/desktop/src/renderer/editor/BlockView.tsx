@@ -3,6 +3,7 @@ import { NodeViewContent, NodeViewWrapper, type NodeViewProps } from '@tiptap/re
 import { EditorContext } from './EditorContext';
 import { useI18n } from '../i18n';
 import { InlineQueryBlock } from './InlineQueryBlock';
+import { AttachmentBlock } from './AttachmentBlock';
 
 function stars(value: unknown): string {
   const n = Math.max(0, Math.min(5, Number(value) || 0));
@@ -11,7 +12,9 @@ function stars(value: unknown): string {
 
 export function BlockView(props: NodeViewProps) {
   const attrs = props.node.attrs as { kind: string };
-  return attrs.kind === 'query' ? <InlineQueryBlock {...props} /> : <TextBlockView {...props} />;
+  if (attrs.kind === 'query') return <InlineQueryBlock {...props} />;
+  if (attrs.kind === 'attachment') return <AttachmentBlock {...props} />;
+  return <TextBlockView {...props} />;
 }
 
 function TextBlockView({ node, updateAttributes }: NodeViewProps) {

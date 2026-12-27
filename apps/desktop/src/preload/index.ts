@@ -28,6 +28,18 @@ export interface AppInfo {
   syncIntervalMs: number;
 }
 
+export interface OpenAttachmentPayload {
+  fileName: string;
+  mimeType: string;
+  data: string;
+}
+
+export interface OpenAttachmentResult {
+  ok: boolean;
+  path?: string;
+  error?: string;
+}
+
 const api = {
   getState: (): Promise<NotebookState> => ipcRenderer.invoke('endpaper:getState'),
   getPage: (pageId: string): Promise<PagePayload> => ipcRenderer.invoke('endpaper:getPage', pageId),
@@ -67,6 +79,8 @@ const api = {
     ipcRenderer.invoke('endpaper:setSyncAutoSync', enabled),
   exportNotebook: (): Promise<{ state: NotebookState; files: ExportResult }> =>
     ipcRenderer.invoke('endpaper:exportNotebook'),
+  openAttachment: (payload: OpenAttachmentPayload): Promise<OpenAttachmentResult> =>
+    ipcRenderer.invoke('endpaper:openAttachment', payload),
   getRevision: (): Promise<number> => ipcRenderer.invoke('endpaper:getRevision'),
   getInfo: (): Promise<AppInfo> => ipcRenderer.invoke('endpaper:getInfo'),
 };

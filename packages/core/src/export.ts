@@ -1,5 +1,6 @@
 import type { EditorBlock, EntityRecord, PageInfo, TagSchema } from './types.js';
 import { parseInlineQuery } from './inline-query.js';
+import { parseAttachment } from './attachments.js';
 import { renderMentions } from './mentions.js';
 
 export interface ExportSnapshot {
@@ -39,6 +40,12 @@ export function exportMarkdown(snapshot: ExportSnapshot): string {
     lines.push('');
     for (const block of blocks) {
       const indent = '  '.repeat(block.depth);
+      if (block.kind === 'attachment') {
+        const spec = parseAttachment(block.text);
+        lines.push(`${indent}Attachment: ${spec ? spec.fileName : '(invalid attachment)'}`);
+        lines.push('');
+        continue;
+      }
       const entity = block.tag ? entityById.get(block.id) : undefined;
       const text = block.kind === 'query' ? block.text : readable(block.text);
       const tagSuffix = block.tag

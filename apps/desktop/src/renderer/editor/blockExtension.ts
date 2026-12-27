@@ -6,6 +6,7 @@ import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import { BlockView } from './BlockView';
 import { makeBlockId } from './ids';
 import { QUERY_ACTION_META } from './inlineQuery';
+import { ATTACHMENT_ACTION_META } from './attachment';
 import { blockText } from './MentionExtension';
 
 export const Doc = Node.create({
@@ -56,7 +57,7 @@ const normalizePlugin = new Plugin({
       const currentDepth = Number(attrs.depth) || 0;
       const depth = Math.max(0, Math.min(currentDepth, index === 0 ? 0 : previousDepth + 1));
 
-      if (!attrs.tag && attrs.kind !== 'query') {
+      if (!attrs.tag && attrs.kind !== 'query' && attrs.kind !== 'attachment') {
         let markdownKind: string | null = null;
         let removeLength = 0;
         if (text.startsWith('# ') && text.length > 2) {
@@ -132,20 +133,27 @@ const foldPlugin = new Plugin({
 });
 
 /**
- * Query JSON is an implementation detail. Apart from the explicit block
- * actions, a transaction may not rewrite a query block's text, drop the
- * block, add one, or give it a tag. Structural edits such as indent and fold
- * still pass through.
+ * Query and attachment JSON is an implementation detail. Apart from the
+ * explicit block actions, a transaction may not rewrite a protected block's
+ * text or kind, drop the block, add one, or give it a tag. Structural edits
+ * such as indent and fold still pass through.
  */
 const queryGuardPlugin = new Plugin({
   key: queryGuardKey,
   filterTransaction(tr, state) {
     if (!tr.docChanged) return true;
-    if (tr.getMeta(QUERY_ACTION_META) === true) return true;
+    if (tr.getMeta(QUERY_ACTION_META) === true || tr.getMeta(ATTACHMENT_ACTION_META) === true) return true;
+    const guarded = (kind: unknown) => kind === 'query' || kind === 'attachment';
     const snapshot = (doc: typeof state.doc) => {
-      const blocks = new Map<string, { text: string; tag: unknown }>();
+      const blocks = new Map<string, { text: string; tag: unknown; kind: unknown }>();
       doc.forEach((node) => {
-        if (node.attrs.kind === 'query') blocks.set(String(node.attrs.id), { text: node.textContent, tag: node.attrs.tag });
+        if (guarded(node.attrs.kind)) {
+          blocks.set(String(node.attrs.id), {
+            text: node.textContent,
+            tag: node.attrs.tag,
+            kind: node.attrs.kind,
+          });
+        }
       });
       return blocks;
     };
@@ -154,7 +162,7 @@ const queryGuardPlugin = new Plugin({
     if (after.size !== before.size) return false;
     for (const [id, block] of before) {
       const next = after.get(id);
-      if (!next || next.text !== block.text || next.tag !== null) return false;
+      if (!next || next.text !== block.text || next.tag !== block.tag || next.kind !== block.kind) return false;
     }
     return true;
   },
@@ -177,7 +185,7 @@ function findTopBlock(editor: any): { node: any; pos: number } | null {
 function finalizeTrailingTag(editor: any): boolean {
   const target = findTopBlock(editor);
   if (!target) return false;
-  if (target.node.attrs.kind === 'query') return false;
+  if (target.node.attrs.kind === 'query' || target.node.attrs.kind === 'attachment') return false;
   if (target.node.attrs.tag) return false;
   if (!/(?:^|\s)#([\p{L}\p{N}_-]+)\s*$/u.test(blockText(target.node))) return false;
   editor.view.dispatch(editor.state.tr.setMeta('endpaperCommitTags', true));
@@ -203,7 +211,7 @@ function splitTopBlock(editor: any): boolean {
   const target = findTopBlock(editor);
   if (!target) return false;
   const { node, pos } = target;
-  if (node.attrs.kind === 'query') return false;
+  if (node.attrs.kind === 'query' || node.attrs.kind === 'attachment') return false;
   const offset: number = selection.$from.parentOffset;
   const beforeContent = node.content.cut(0, offset);
   const afterContent = node.content.cut(offset);
@@ -231,7 +239,7 @@ function removeEmptyBlock(editor: any): boolean {
   if (!selection.empty) return false;
   const target = findTopBlock(editor);
   if (!target) return false;
-  if (target.node.attrs.kind === 'query') return false;
+  if (target.node.attrs.kind === 'query' || target.node.attrs.kind === 'attachment') return false;
   if (blockText(target.node) !== '') return false;
   if (state.doc.childCount <= 1) return false;
   const { pos, node } = target;
@@ -276,7 +284,7 @@ export const BlockExtension = Node.create({
       Enter: () => {
         if (controlHasFocus()) return false;
         const target = findTopBlock(this.editor);
-        if (target?.node.attrs.kind === 'query') return true;
+        if (target?.node.attrs.kind === 'query' || target?.node.attrs.kind === 'attachment') return true;
         finalizeTrailingTag(this.editor);
         return splitTopBlock(this.editor);
       },
@@ -293,7 +301,7 @@ export const BlockExtension = Node.create({
       Backspace: () => {
         if (controlHasFocus()) return false;
         const target = findTopBlock(this.editor);
-        if (target?.node.attrs.kind === 'query') return true;
+        if (target?.node.attrs.kind === 'query' || target?.node.attrs.kind === 'attachment') return true;
         return removeEmptyBlock(this.editor);
       },
     };

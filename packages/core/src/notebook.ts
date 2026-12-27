@@ -3,6 +3,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { openDatabase } from './db.js';
+import { attachmentText, parseAttachment } from './attachments.js';
 import { exportJson, exportMarkdown, type ExportSnapshot } from './export.js';
 import { parseInlineQuery } from './inline-query.js';
 import { parseMentions, renderMentions, type Backlink, type MentionRef, type OutgoingLink, type PageLinks } from './mentions.js';
@@ -540,7 +541,7 @@ export class Notebook {
     const outgoing: OutgoingLink[] = [];
     const seen = new Set<string>();
     walk(pageId, (row) => {
-      if (row.kind === 'query' || row.kind === 'page') return;
+      if (row.kind === 'query' || row.kind === 'page' || row.kind === 'attachment') return;
       for (const ref of parseMentions(row.text)) {
         const key = `${ref.kind}:${ref.id}`;
         if (seen.has(key)) continue;
@@ -553,7 +554,7 @@ export class Notebook {
     const backlinks: Backlink[] = [];
     for (const page of pages) {
       walk(page.id, (row) => {
-        if (row.kind === 'query' || row.kind === 'page') return;
+        if (row.kind === 'query' || row.kind === 'page' || row.kind === 'attachment') return;
         const mentionsPage = parseMentions(row.text).some((ref) => ref.kind === 'page' && ref.id === pageId);
         if (!mentionsPage) return;
         const readable = renderMentions(row.text, labelFor);
@@ -616,7 +617,7 @@ export class Notebook {
     const blockHits: SearchHit[] = [];
     const walk = (page: PageInfo, parentId: string) => {
       for (const row of children.get(parentId) ?? []) {
-        const entity = entityRows.get(row.id);
+        const entity = row.kind === 'attachment' ? undefined : entityRows.get(row.id);
         if (entity) {
           const fields = parseJson<Record<string, unknown>>(entity.fields_json) ?? {};
           const nameMatch = row.text.toLowerCase().includes(lower);
@@ -641,7 +642,12 @@ export class Notebook {
               snippet,
             });
           }
-        } else if (row.kind !== 'page' && row.kind !== 'query' && row.text.toLowerCase().includes(lower)) {
+        } else if (
+          row.kind !== 'page' &&
+          row.kind !== 'query' &&
+          row.kind !== 'attachment' &&
+          row.text.toLowerCase().includes(lower)
+        ) {
           blockHits.push({
             kind: 'block',
             id: row.id,
@@ -794,6 +800,12 @@ export class Notebook {
         const spec = parseInlineQuery(String(raw.text ?? ''));
         if (!spec) throw new Error(`Invalid inline query in block ${id}`);
         return { id, kind, text: JSON.stringify(spec), tag: null, depth };
+      }
+      if (kind === 'attachment') {
+        if (tag) throw new Error(`Attachment block ${id} cannot have a tag`);
+        const spec = parseAttachment(String(raw.text ?? ''));
+        if (!spec) throw new Error(`Invalid attachment in block ${id}`);
+        return { id, kind, text: attachmentText(spec), tag: null, depth };
       }
       return { id, kind, text: String(raw.text ?? ''), tag, depth };
     });

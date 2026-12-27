@@ -157,7 +157,7 @@ export function detectMentionQuery(state: EditorState): MentionQuery | null {
   if (!selection.empty) return null;
   const $from = selection.$from;
   if ($from.depth !== 1 || $from.parent.type.name !== 'block') return null;
-  if ($from.parent.attrs.kind === 'query') return null;
+  if ($from.parent.attrs.kind === 'query' || $from.parent.attrs.kind === 'attachment') return null;
   const limit = $from.parentOffset;
   const segments: Array<{ type: 'text'; text: string; start: number } | { type: 'other' }> = [];
   $from.parent.forEach((child, offset) => {

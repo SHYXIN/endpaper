@@ -1,7 +1,15 @@
-import { existsSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { app, BrowserWindow, ipcMain, Menu, shell } from 'electron';
-import { Notebook, type BlockInput, type ConnectionPolicy, type SyncConfigInput } from '@endpaper/core';
+import {
+  Notebook,
+  parseAttachment,
+  type BlockInput,
+  type ConnectionPolicy,
+  type SyncConfigInput,
+} from '@endpaper/core';
 
 let notebook: Notebook | null = null;
 let mainWindow: BrowserWindow | null = null;
@@ -18,6 +26,54 @@ function createNotebook(): Notebook {
 function nb(): Notebook {
   if (!notebook) throw new Error('Notebook is not open yet');
   return notebook;
+}
+
+interface AttachmentOpenPayload {
+  fileName: unknown;
+  mimeType: unknown;
+  data: unknown;
+}
+
+interface AttachmentOpenResult {
+  ok: boolean;
+  path?: string;
+  error?: string;
+}
+
+/** Remove directory parts and characters that are invalid in Windows file names. */
+function safeAttachmentFileName(fileName: string): string {
+  const base = path.win32.basename(fileName.replace(/\//g, '\\'));
+  const cleaned = base
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+    .replace(/[. ]+$/g, '')
+    .trim();
+  if (!cleaned || cleaned === '.' || cleaned === '..') return 'attachment';
+  return cleaned;
+}
+
+async function openAttachment(payload: AttachmentOpenPayload): Promise<AttachmentOpenResult> {
+  if (!payload || typeof payload !== 'object') return { ok: false, error: 'Invalid attachment.' };
+  try {
+    const spec = parseAttachment(
+      JSON.stringify({
+        version: 1,
+        fileName: payload.fileName,
+        mimeType: payload.mimeType,
+        data: payload.data,
+      }),
+    );
+    if (!spec) return { ok: false, error: 'Invalid attachment.' };
+    const dir = path.join(os.tmpdir(), 'endpaper-attachments');
+    mkdirSync(dir, { recursive: true });
+    const filePath = path.join(dir, `${randomUUID()}-${safeAttachmentFileName(spec.fileName)}`);
+    writeFileSync(filePath, Buffer.from(spec.data, 'base64'));
+    if (process.env.ENDPAPER_DISABLE_EXTERNAL_OPEN === '1') return { ok: true, path: filePath };
+    const error = await shell.openPath(filePath);
+    if (error) return { ok: false, path: filePath, error };
+    return { ok: true, path: filePath };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 function registerIpc(): void {
@@ -94,6 +150,7 @@ function registerIpc(): void {
     return { state: nb().getState(), files };
   });
   ipcMain.handle('endpaper:getRevision', () => nb().getRevision());
+  ipcMain.handle('endpaper:openAttachment', (_event, payload: AttachmentOpenPayload) => openAttachment(payload));
   ipcMain.handle('endpaper:getInfo', () => {
     const root = path.resolve(__dirname, '../../../..');
     const mcpCliPath = path.join(root, 'packages', 'mcp', 'dist', 'cli.js');

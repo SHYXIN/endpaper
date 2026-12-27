@@ -40,7 +40,14 @@ export interface InlineQuerySpec {
   limit: number;
 }
 
-export type BlockKind = 'page' | 'paragraph' | 'heading' | 'bullet' | 'task' | 'query';
+export interface AttachmentSpec {
+  version: 1;
+  fileName: string;
+  mimeType: string;
+  data: string;
+}
+
+export type BlockKind = 'page' | 'paragraph' | 'heading' | 'bullet' | 'task' | 'query' | 'attachment';
 export type ContentBlockKind = Exclude<BlockKind, 'page'>;
 
 export interface EditorBlock {

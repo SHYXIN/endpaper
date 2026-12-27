@@ -1,11 +1,12 @@
 // End-to-end acceptance for Endpaper v0.1. Drives the real Electron app and a real stdio MCP client.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { deflateSync } from 'node:zlib';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { Notebook } from '@endpaper/core';
@@ -23,6 +24,7 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([, value]) =>
 delete env.ELECTRON_RUN_AS_NODE;
 env.ENDPAPER_NOTEBOOK = notebookPath;
 env.ENDPAPER_SYNC_INTERVAL_MS = '400';
+env.ENDPAPER_DISABLE_EXTERNAL_OPEN = '1';
 
 const results = [];
 const consoleErrors = [];
@@ -91,6 +93,57 @@ async function mcpCall(name, args = {}) {
 
 async function typeSlow(text) {
   await page.keyboard.type(text, { delay: 25 });
+}
+
+let crcTable = null;
+
+function crc32(buffer) {
+  if (!crcTable) {
+    crcTable = new Uint32Array(256);
+    for (let index = 0; index < 256; index += 1) {
+      let value = index;
+      for (let bit = 0; bit < 8; bit += 1) {
+        value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+      }
+      crcTable[index] = value >>> 0;
+    }
+  }
+  let crc = 0xffffffff;
+  for (const byte of buffer) crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length, 0);
+  const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+  const checksum = Buffer.alloc(4);
+  checksum.writeUInt32BE(crc32(body), 0);
+  return Buffer.concat([length, body, checksum]);
+}
+
+function tinyPng(width, height) {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 2;
+  const rows = [];
+  for (let y = 0; y < height; y += 1) {
+    const row = Buffer.alloc(1 + width * 3);
+    for (let x = 0; x < width; x += 1) {
+      row[1 + x * 3] = 42;
+      row[2 + x * 3] = (y * 80 + 120) & 0xff;
+      row[3 + x * 3] = 157;
+    }
+    rows.push(row);
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', header),
+    pngChunk('IDAT', deflateSync(Buffer.concat(rows))),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
 }
 
 function startSyncServer(dataFile, token) {
@@ -1202,6 +1255,194 @@ try {
       entityOwner: 'page-today',
       layoutWidths: [1024, 1440],
       cleanup: 'page list, page blocks, and entities restored',
+    };
+  });
+
+  await step('criterion 1g: attachments insert, preview, rename, open and remove image and file blocks', async () => {
+    expect((await page.locator('[data-testid="document-view"]').count()) === 1, 'attachment check should start in document view');
+    expect((await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'attachment check should start on page-today');
+    expect((await page.locator('[data-testid="attach-file-button"]').count()) === 1, 'the attach file button should be visible');
+
+    const todayBefore = JSON.stringify(nb.getPage('page-today').blocks);
+    const originalViewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+    const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const renamedName = `renamed-preview-${stamp}.png`;
+    const fileInput = page.locator('[data-testid="attach-file-input"]');
+    expect((await fileInput.count()) === 1, 'the attach file input should be present');
+
+    const findAttachment = (fileName) =>
+      nb.getPage('page-today').blocks.find((block) => {
+        if (block.kind !== 'attachment') return false;
+        try {
+          return JSON.parse(block.text).fileName === fileName;
+        } catch {
+          return false;
+        }
+      });
+
+    const checkAttachmentLayout = async (width, shotName) => {
+      await page.setViewportSize({ width, height: 900 });
+      await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === width, `window did not resize to ${width}px for attachments`);
+      await page.waitForTimeout(150);
+      const metrics = await page.evaluate(() => {
+        const wrap = document.querySelector('.doc-wrap');
+        const card = document.querySelector('.attachment-card');
+        const image = document.querySelector('.attachment-image');
+        const edges = (element) => {
+          const box = element.getBoundingClientRect();
+          return { left: box.left, right: box.right, width: box.width };
+        };
+        return {
+          innerWidth: window.innerWidth,
+          docScroll: document.documentElement.scrollWidth,
+          wrapScroll: wrap ? wrap.scrollWidth : 0,
+          wrapClient: wrap ? wrap.clientWidth : 0,
+          card: card ? edges(card) : null,
+          image: image ? edges(image) : null,
+        };
+      });
+      expect(metrics.docScroll <= width + 1, `attachment page scrolls sideways at ${width}px: ${JSON.stringify(metrics)}`);
+      expect(metrics.wrapScroll <= metrics.wrapClient + 1, `attachment content overflows at ${width}px: ${JSON.stringify(metrics)}`);
+      if (metrics.card) {
+        expect(
+          metrics.card.left >= 0 && metrics.card.right <= width + 1,
+          `attachment card leaves the viewport at ${width}px: ${JSON.stringify(metrics.card)}`,
+        );
+      }
+      if (metrics.image) {
+        expect(
+          metrics.image.left >= 0 && metrics.image.right <= width + 1,
+          `attachment image leaves the viewport at ${width}px: ${JSON.stringify(metrics.image)}`,
+        );
+      }
+      await shot(shotName);
+      return metrics;
+    };
+
+    // Image attachment: insert from the hidden file input, then verify the stored JSON and the inline preview.
+    const png = tinyPng(2, 2);
+    const pngName = 'tiny-preview.png';
+    await fileInput.setInputFiles({ name: pngName, mimeType: 'image/png', buffer: png });
+    const imageBlock = await waitFor(() => findAttachment(pngName), 'the image attachment block was not saved');
+    expect(imageBlock.kind === 'attachment', `image block kind=${imageBlock.kind}`);
+    const imageSpec = JSON.parse(imageBlock.text);
+    expect(
+      imageSpec.version === 1 &&
+        imageSpec.fileName === pngName &&
+        imageSpec.mimeType === 'image/png' &&
+        imageSpec.data === png.toString('base64'),
+      `stored image attachment JSON is wrong: ${JSON.stringify({ ...imageSpec, data: imageSpec.data?.slice(0, 16) })}`,
+    );
+    const imagePreview = page.locator(`[data-testid="attachment-image-${imageBlock.id}"]`);
+    await imagePreview.waitFor();
+    await waitFor(async () => (await imagePreview.evaluate((element) => element.naturalWidth)) > 0, 'the inline image preview did not load');
+    expect((await imagePreview.getAttribute('src'))?.startsWith('data:image/png;base64,'), 'the inline image preview should use a data URL');
+    const imageCardText = (await page.locator(`[data-testid="attachment-${imageBlock.id}"]`).textContent()) ?? '';
+    expect(imageCardText.includes(pngName), `the image card is missing its name: ${imageCardText}`);
+    expect(!imageCardText.includes('"base64"') && !imageCardText.includes('"mimeType"'), 'the attachment card exposed its stored JSON');
+    await shot('01g-attachment-image.png');
+
+    // Rename through the UI, then verify the JSON and the card both change.
+    await page.locator(`[data-testid="attachment-rename-${imageBlock.id}"]`).click();
+    const renameInput = page.locator(`[data-testid="attachment-rename-input-${imageBlock.id}"]`);
+    await renameInput.waitFor();
+    expect((await renameInput.inputValue()) === pngName, 'the rename input should start with the current file name');
+    await renameInput.fill(renamedName);
+    await page.locator(`[data-testid="attachment-rename-save-${imageBlock.id}"]`).click();
+    const renamedBlock = await waitFor(() => findAttachment(renamedName), 'the rename did not update the stored attachment JSON');
+    expect(renamedBlock.id === imageBlock.id, 'the rename changed the attachment block id');
+    const renamedSpec = JSON.parse(renamedBlock.text);
+    expect(
+      renamedSpec.version === 1 && renamedSpec.mimeType === 'image/png' && renamedSpec.data === png.toString('base64'),
+      'the rename changed the attachment bytes or mime type',
+    );
+    await waitFor(
+      async () => (await page.locator(`[data-testid="attachment-name-${imageBlock.id}"]`).textContent())?.trim() === renamedName,
+      'the card did not show the renamed file name',
+    );
+    await waitFor(async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved', 'the renamed attachment did not finish saving');
+
+    // Opening uses the current (renamed) name and writes the original bytes to the temp directory.
+    const attachmentDir = path.join(tmpdir(), 'endpaper-attachments');
+    const waitForOpened = (fileName) =>
+      waitFor(() => {
+        if (!existsSync(attachmentDir)) return null;
+        const entry = readdirSync(attachmentDir).find((candidate) => candidate.endsWith(`-${fileName}`));
+        return entry ? path.join(attachmentDir, entry) : null;
+      }, `Open did not write a temp file ending in -${fileName}`);
+    await page.locator(`[data-testid="attachment-open-${imageBlock.id}"]`).click();
+    const openedImage = await waitForOpened(renamedName);
+    expect(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-/.test(path.basename(openedImage)), `temp file name is not uuid-prefixed: ${openedImage}`);
+    expect(readFileSync(openedImage).equals(png), 'the opened image temp file does not match the original bytes');
+
+    // Text attachment: unique per run, shown as a file card with name and size, then opened.
+    const textName = `attachment-note-${stamp}.txt`;
+    const textBytes = Buffer.from(`Endpaper attachment check ${stamp}\n`, 'utf8');
+    await fileInput.setInputFiles({ name: textName, mimeType: 'text/plain', buffer: textBytes });
+    const textBlock = await waitFor(() => findAttachment(textName), 'the text attachment block was not saved');
+    expect(textBlock.kind === 'attachment', `text block kind=${textBlock.kind}`);
+    const textSpec = JSON.parse(textBlock.text);
+    expect(
+      textSpec.version === 1 &&
+        textSpec.fileName === textName &&
+        textSpec.mimeType === 'text/plain' &&
+        textSpec.data === textBytes.toString('base64'),
+      'stored text attachment JSON is wrong',
+    );
+    await page.locator(`[data-testid="attachment-${textBlock.id}"]`).waitFor();
+    await waitFor(
+      async () => (await page.locator(`[data-testid="attachment-name-${textBlock.id}"]`).textContent())?.trim() === textName,
+      'the file card did not show the text file name',
+    );
+    const textSize = (await page.locator(`[data-testid="attachment-size-${textBlock.id}"]`).textContent())?.trim();
+    expect(textSize === `${textBytes.length} B`, `the text file card size is wrong: ${textSize}`);
+    expect((await page.locator(`[data-testid="attachment-image-${textBlock.id}"]`).count()) === 0, 'a text attachment should not render an image preview');
+
+    await page.locator(`[data-testid="attachment-open-${textBlock.id}"]`).click();
+    const openedText = await waitForOpened(textName);
+    expect(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-/.test(path.basename(openedText)), `temp file name is not uuid-prefixed: ${openedText}`);
+    expect(readFileSync(openedText).equals(textBytes), 'the opened text temp file does not match the original bytes');
+
+    // Both cards keep the document inside the viewport at the supported narrow and wide widths.
+    const layout1024 = await checkAttachmentLayout(1024, '01g-attachment-1024.png');
+    const layout1440 = await checkAttachmentLayout(1440, '01g-attachment-1440.png');
+    expect(Boolean(layout1024.card && layout1440.card && layout1024.image && layout1440.image), 'attachment cards were missing during layout checks');
+    await page.setViewportSize(originalViewport);
+    await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width, 'window did not return to its original width after attachment layout checks');
+
+    // Remove both attachments through their own controls and confirm page-today is back to its prior data.
+    await page.locator(`[data-testid="attachment-remove-${imageBlock.id}"]`).click();
+    await waitFor(() => !nb.getPage('page-today').blocks.some((block) => block.id === imageBlock.id), 'removing the image attachment did not delete its block');
+    await page.locator(`[data-testid="attachment-remove-${textBlock.id}"]`).click();
+    await waitFor(() => !nb.getPage('page-today').blocks.some((block) => block.id === textBlock.id), 'removing the text attachment did not delete its block');
+    await waitFor(() => !nb.getPage('page-today').blocks.some((block) => block.kind === 'attachment'), 'attachment blocks remain after Remove');
+    expect(JSON.stringify(nb.getPage('page-today').blocks) === todayBefore, 'removing attachments did not restore page-today block data');
+    await waitFor(async () => (await page.locator('.endpaper-editor .blk').count()) === 13, 'the editor did not return to its original 13 blocks');
+    expect((await page.locator('.attachment-card').count()) === 0, 'attachment cards remain in the editor after removal');
+    await waitFor(async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved', 'save status did not settle after removing attachments');
+    expect(
+      (await page.locator('[data-testid="document-view"]').count()) === 1 &&
+        (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'page-today document view was not ready for the next checks',
+    );
+    await shot('01g-attachments-removed.png');
+
+    try {
+      rmSync(openedImage, { force: true });
+      rmSync(openedText, { force: true });
+    } catch {
+      // temp file cleanup is best effort
+    }
+
+    return {
+      imageBlockId: imageBlock.id,
+      renamedTo: renamedName,
+      textBlockId: textBlock.id,
+      textFileName: textName,
+      textFileBytes: textBytes.length,
+      openedFiles: [path.basename(openedImage), path.basename(openedText)],
+      layoutWidths: [1024, 1440],
+      cleanup: 'both attachments removed; page-today blocks restored',
     };
   });
 
