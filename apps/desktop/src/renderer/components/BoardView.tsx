@@ -9,6 +9,8 @@ interface Props {
   notebookPath: string;
   entities: EntityRecord[];
   schema: TagSchema;
+  entityLookup: Map<string, EntityRecord>;
+  onOpenEntity: (entityId: string) => void;
   onOpenTagSettings: () => void;
 }
 
@@ -17,7 +19,7 @@ function stars(value: unknown): string {
   return '★'.repeat(n) + '☆'.repeat(5 - n);
 }
 
-export function BoardView({ notebookPath, entities, schema, onOpenTagSettings }: Props) {
+export function BoardView({ notebookPath, entities, schema, entityLookup, onOpenEntity, onOpenTagSettings }: Props) {
   const { t, language } = useI18n();
   const [filter, setFilter] = useState('');
   const [sortField, setSortField] = useState('name');
@@ -63,7 +65,14 @@ export function BoardView({ notebookPath, entities, schema, onOpenTagSettings }:
     if (needle) {
       rows = entities.filter((entity) => {
         if (entity.name.toLowerCase().includes(needle)) return true;
-        return Object.values(entity.fields).some((value) => String(value).toLowerCase().includes(needle));
+        return Object.entries(entity.fields).some(([key, value]) => {
+          const def = schema.fields.find((field) => field.key === key);
+          const text =
+            def?.type === 'relation' && typeof value === 'string' && value
+              ? (entityLookup.get(value)?.name ?? value)
+              : String(value);
+          return text.toLowerCase().includes(needle);
+        });
       });
     }
     const sortDef = effectiveSortField === 'name' ? null : columnFields.find((field) => field.key === effectiveSortField);
@@ -72,6 +81,9 @@ export function BoardView({ notebookPath, entities, schema, onOpenTagSettings }:
     const valueOf = (entity: EntityRecord) => {
       if (effectiveSortField === 'name') return entity.name;
       const raw = entity.fields[effectiveSortField];
+      if (sortDef?.type === 'relation') {
+        return typeof raw === 'string' && raw ? (entityLookup.get(raw)?.name ?? '') : '';
+      }
       return numeric ? Number(raw) || 0 : String(raw ?? '');
     };
     return [...rows].sort((a, b) => {
@@ -84,7 +96,7 @@ export function BoardView({ notebookPath, entities, schema, onOpenTagSettings }:
       if (a.id === b.id) return 0;
       return factor * (a.id < b.id ? -1 : 1);
     });
-  }, [entities, filter, effectiveSortField, effectiveSortDirection, columnFields, collator]);
+  }, [entities, filter, effectiveSortField, effectiveSortDirection, columnFields, collator, schema, entityLookup]);
 
   function toggleColumn(key: string) {
     if (key === 'name') return;
@@ -235,9 +247,41 @@ export function BoardView({ notebookPath, entities, schema, onOpenTagSettings }:
                   </div>
                   {visibleExtraDefs.length > 0 ? (
                     <p className="card-meta">
-                      {visibleExtraDefs
-                        .map((def) => `${def.label}: ${String(entity.fields[def.key] ?? '—') || '—'}`)
-                        .join(' · ')}
+                      {visibleExtraDefs.map((def, index) => {
+                        const raw = entity.fields[def.key];
+                        const isRelation = def.type === 'relation';
+                        const target =
+                          isRelation && typeof raw === 'string' && raw ? entityLookup.get(raw) : undefined;
+                        const display = isRelation
+                          ? raw === '' || raw === undefined || raw === null
+                            ? '—'
+                            : target
+                              ? target.name
+                              : t('Missing entity')
+                          : String(raw ?? '—') || '—';
+                        return (
+                          <span key={def.key} className="card-meta-item">
+                            {index > 0 ? ' · ' : ''}
+                            {def.label}:{' '}
+                            {isRelation && target ? (
+                              <button
+                                type="button"
+                                className="relation-link"
+                                data-testid={`board-relation-${entity.id}-${def.key}`}
+                                title={t('Open {label}', { label: target.name })}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  onOpenEntity(target.id);
+                                }}
+                              >
+                                {target.name}
+                              </button>
+                            ) : (
+                              <span className={isRelation && raw ? 'relation-missing' : undefined}>{display}</span>
+                            )}
+                          </span>
+                        );
+                      })}
                     </p>
                   ) : null}
                   <div className="card-foot">

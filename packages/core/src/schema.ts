@@ -51,7 +51,7 @@ export const BLOCK_KINDS = [
   'quote',
   'divider',
 ] as const;
-export const FIELD_TYPES = ['text', 'number', 'choice', 'rating', 'checkbox'] as const;
+export const FIELD_TYPES = ['text', 'number', 'choice', 'rating', 'checkbox', 'relation'] as const;
 
 export function emptyTagSchema(name: string): TagSchema {
   return { name, icon: 'tag', color: 'gray', fields: [] };
@@ -63,6 +63,7 @@ export function defaultFieldsFor(tag: TagSchema): Record<string, unknown> {
     if (def.type === 'choice') fields[def.key] = def.default ?? def.options?.[0] ?? '';
     else if (def.type === 'rating' || def.type === 'number') fields[def.key] = def.default ?? 0;
     else if (def.type === 'checkbox') fields[def.key] = def.default ?? false;
+    else if (def.type === 'relation') fields[def.key] = def.default ?? '';
     else fields[def.key] = def.default ?? '';
   }
   return fields;
@@ -93,6 +94,10 @@ export function coerceFieldValue(def: FieldDef, value: unknown): unknown {
     }
     return value;
   }
+  if (def.type === 'relation') {
+    if (typeof value !== 'string') throw new Error(`Field "${def.key}" expects an entity id or empty text`);
+    return value;
+  }
   throw new Error(`Unknown field type for "${def.key}"`);
 }
 
@@ -106,7 +111,7 @@ export function coerceFieldValue(def: FieldDef, value: unknown): unknown {
  */
 export function fieldsForTagChange(
   oldFields: Record<string, unknown> | null | undefined,
-  _oldSchema: TagSchema | undefined,
+  oldSchema: TagSchema | undefined,
   newSchema: TagSchema,
 ): Record<string, unknown> {
   const defaults = defaultFieldsFor(newSchema);
@@ -115,6 +120,20 @@ export function fieldsForTagChange(
   for (const def of newSchema.fields) {
     if (source[def.key] === undefined) {
       fields[def.key] = defaults[def.key];
+      continue;
+    }
+    if (def.type === 'relation') {
+      const oldDef = oldSchema?.fields.find((field) => field.key === def.key);
+      const sameTarget =
+        oldDef?.type === 'relation' &&
+        oldDef.targetTag === def.targetTag &&
+        typeof source[def.key] === 'string' &&
+        source[def.key] !== '';
+      if (sameTarget) {
+        fields[def.key] = source[def.key];
+      } else {
+        fields[def.key] = defaults[def.key];
+      }
       continue;
     }
     try {
@@ -182,8 +201,18 @@ export function normalizeTagFields(raw: unknown): FieldDef[] {
       if (options.length > 40) throw new Error(`Choice field "${key}" has too many options`);
       def.options = options;
       def.default = options[0];
+    } else if (type === 'relation') {
+      if (typeof source.targetTag !== 'string' || source.targetTag.trim() === '') {
+        throw new Error(`Relation field "${key}" needs a target tag`);
+      }
+      const targetTag = normalizeTagName(source.targetTag);
+      def.targetTag = targetTag;
+      def.default = '';
     } else if (source.default !== undefined) {
       def.default = coerceFieldValue(def, source.default) as string | number | boolean;
+    }
+    if (type !== 'relation' && source.targetTag !== undefined) {
+      throw new Error(`Field "${key}" can only set targetTag on a relation field`);
     }
     fields.push(def);
   }

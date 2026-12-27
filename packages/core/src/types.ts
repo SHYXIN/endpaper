@@ -1,4 +1,4 @@
-export type FieldType = 'text' | 'number' | 'choice' | 'rating' | 'checkbox';
+export type FieldType = 'text' | 'number' | 'choice' | 'rating' | 'checkbox' | 'relation';
 
 export interface FieldDef {
   key: string;
@@ -6,6 +6,8 @@ export interface FieldDef {
   type: FieldType;
   options?: string[];
   default?: string | number | boolean;
+  /** Normalized name of the tag whose entities a relation field may point to. */
+  targetTag?: string;
 }
 
 export interface TagSchema {

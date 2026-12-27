@@ -209,6 +209,7 @@ const zh: Record<string, string> = {
   // Tag settings
   'Field {number} needs a label': '字段 {number} 需要一个标签',
   'Choice field "{label}" needs at least one option': '选择字段“{label}”至少需要一个选项',
+  'Relation field "{label}" needs a target tag': '关联字段“{label}”需要一个目标标签',
   'Tag schema': '标签结构',
   'Fields for #{tag}': '#{tag} 的字段',
   'Close tag settings': '关闭标签设置',
@@ -221,6 +222,8 @@ const zh: Record<string, string> = {
   Status: '状态',
   auto: '自动',
   'Options (comma separated)': '选项（用逗号分隔）',
+  'Target tag': '目标标签',
+  'Choose a tag': '选择标签',
   '＋ Add field': '＋ 添加字段',
   'Changes are logged in History and can be undone.': '更改会记录在历史中，并可撤销。',
   'Save fields': '保存字段',
@@ -255,6 +258,7 @@ const zh: Record<string, string> = {
   choice: '选择',
   rating: '评分',
   checkbox: '复选框',
+  relation: '关联',
 
   // Editor
   'Page editor': '页面编辑器',

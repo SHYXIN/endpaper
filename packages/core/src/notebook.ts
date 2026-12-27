@@ -98,6 +98,8 @@ interface RenameTagValue {
   blocks: string[];
   entities: string[];
   queryBlocks: string[];
+  /** Schemas whose relation targetTag names follow the rename, on this side of the op. */
+  schemas?: Array<{ tag: string; fields: FieldDef[] }>;
 }
 
 interface DeletedTagValue {
@@ -234,12 +236,15 @@ function snippetAround(text: string, needle: string, maxLength = SEARCH_SNIPPET_
 function searchFieldEntries(
   fields: Record<string, unknown>,
   schema: TagSchema | undefined,
+  resolveRelation?: (id: string) => string | undefined,
 ): Array<{ label: string; value: string }> {
   const keys: string[] = [];
   const labels = new Map<string, string>();
+  const defs = new Map<string, FieldDef>();
   for (const def of schema?.fields ?? []) {
     keys.push(def.key);
     labels.set(def.key, def.label);
+    defs.set(def.key, def);
   }
   for (const key of Object.keys(fields)) {
     if (!labels.has(key)) keys.push(key);
@@ -248,7 +253,12 @@ function searchFieldEntries(
   for (const key of keys) {
     const raw = fields[key];
     if (raw === undefined || raw === null) continue;
-    entries.push({ label: labels.get(key) ?? key, value: String(raw) });
+    const def = defs.get(key);
+    const value =
+      def?.type === 'relation' && typeof raw === 'string' && raw !== ''
+        ? (resolveRelation?.(raw) ?? raw)
+        : String(raw);
+    entries.push({ label: labels.get(key) ?? key, value });
   }
   return entries;
 }
@@ -506,7 +516,47 @@ export class Notebook {
       const spec = parseInlineQuery(row.text);
       if (spec?.tag === source) updateQuery.run(JSON.stringify({ ...spec, tag: destination }), row.id);
     }
+    const schemaRows = this.db.prepare('SELECT name, schema_json FROM tags').all() as unknown as Array<{
+      name: string;
+      schema_json: string;
+    }>;
+    const updateSchema = this.db.prepare('UPDATE tags SET schema_json = ? WHERE name = ?');
+    for (const row of schemaRows) {
+      const parsed = parseJson<unknown>(row.schema_json);
+      const fields = Array.isArray(parsed)
+        ? (parsed as FieldDef[])
+        : ((parsed as { fields?: FieldDef[] } | null)?.fields ?? []);
+      if (!Array.isArray(fields)) continue;
+      let changed = false;
+      const nextFields = fields.map((field) => {
+        if (field && field.type === 'relation' && field.targetTag === source) {
+          changed = true;
+          return { ...field, targetTag: destination };
+        }
+        return field;
+      });
+      if (changed) updateSchema.run(JSON.stringify(nextFields), row.name);
+    }
     this.db.prepare('DELETE FROM tags WHERE name = ?').run(source);
+  }
+
+  private relationSchemasForRename(
+    from: string,
+    to: string,
+  ): { oldSchemas: Array<{ tag: string; fields: FieldDef[] }>; newSchemas: Array<{ tag: string; fields: FieldDef[] }> } {
+    const oldSchemas: Array<{ tag: string; fields: FieldDef[] }> = [];
+    const newSchemas: Array<{ tag: string; fields: FieldDef[] }> = [];
+    for (const tag of this.listTags()) {
+      if (!tag.fields.some((field) => field.type === 'relation' && field.targetTag === from)) continue;
+      oldSchemas.push({ tag: tag.name, fields: tag.fields });
+      newSchemas.push({
+        tag: tag.name === from ? to : tag.name,
+        fields: tag.fields.map((field) =>
+          field.type === 'relation' && field.targetTag === from ? { ...field, targetTag: to } : field,
+        ),
+      });
+    }
+    return { oldSchemas, newSchemas };
   }
 
   renameTag(oldName: string, newName: string, actor: Actor = HUMAN): TagSchema {
@@ -516,8 +566,9 @@ export class Notebook {
       const to = normalizeTagName(newName);
       if (to === from) return existing;
       if (this.getTag(to)) throw new Error(`A tag named #${to} already exists`);
-      const oldValue = this.tagReferenceValue(from);
-      const newValue: RenameTagValue = { ...oldValue, name: to };
+      const { oldSchemas, newSchemas } = this.relationSchemasForRename(from, to);
+      const oldValue: RenameTagValue = { ...this.tagReferenceValue(from), schemas: oldSchemas };
+      const newValue: RenameTagValue = { ...oldValue, name: to, schemas: newSchemas };
       this.insertOp({
         actor,
         action: 'rename_tag',
@@ -851,7 +902,7 @@ export class Notebook {
           const fields = parseJson<Record<string, unknown>>(entity.fields_json) ?? {};
           const nameMatch = row.text.toLowerCase().includes(lower);
           let fieldMatch: { label: string; value: string } | null = null;
-          for (const entry of searchFieldEntries(fields, tagMap.get(entity.tag))) {
+          for (const entry of searchFieldEntries(fields, tagMap.get(entity.tag), (id) => entityNames.get(id))) {
             if (entry.value.toLowerCase().includes(lower)) {
               fieldMatch = entry;
               break;
@@ -1329,6 +1380,21 @@ export class Notebook {
     return row ? this.entityRowToRecord(row) : null;
   }
 
+  private assertRelationTarget(def: FieldDef, value: unknown): void {
+    if (def.type !== 'relation' || typeof value !== 'string' || value === '') return;
+    const target = this.db.prepare('SELECT tag FROM entities WHERE id = ?').get(value) as { tag: string } | undefined;
+    if (!target) throw new Error(`Field "${def.key}" points to a missing entity: ${value}`);
+    if (def.targetTag && target.tag !== def.targetTag) {
+      throw new Error(`Field "${def.key}" must point to a #${def.targetTag} entity; ${value} is #${target.tag}`);
+    }
+  }
+
+  private assertRelationTargets(tag: TagSchema, fields: Record<string, unknown>): void {
+    for (const def of tag.fields) {
+      if (def.type === 'relation') this.assertRelationTarget(def, fields[def.key]);
+    }
+  }
+
   private tagChangeValues(blockId: string, oldTag: string | null, newTag: string | null): {
     oldValue: TagChangeValue;
     newValue: TagChangeValue;
@@ -1336,9 +1402,11 @@ export class Notebook {
     const oldFields = oldTag ? (this.getEntity(blockId)?.fields ?? null) : null;
     const oldSchema = oldTag ? (this.getTag(oldTag) ?? undefined) : undefined;
     const newSchema = newTag ? this.getTagOrThrow(newTag) : undefined;
+    const nextFields = newSchema ? fieldsForTagChange(oldFields, oldSchema, newSchema) : null;
+    if (newSchema && nextFields) this.assertRelationTargets(newSchema, nextFields);
     return {
       oldValue: { tag: oldTag, fields: oldFields },
-      newValue: { tag: newTag, fields: newSchema ? fieldsForTagChange(oldFields, oldSchema, newSchema) : null },
+      newValue: { tag: newTag, fields: nextFields },
     };
   }
 
@@ -1392,6 +1460,10 @@ export class Notebook {
       .map(([key, value]) => ({ key, oldValue: current[key] ?? null, newValue: value }));
     if (changes.length === 0) {
       return { status, opIds: [], entity: this.getEntity(entityId) };
+    }
+    for (const change of changes) {
+      const def = tag.fields.find((field) => field.key === change.key);
+      if (def?.type === 'relation') this.assertRelationTarget(def, change.newValue);
     }
     const batchId = randomUUID();
     const opIds: number[] = [];
@@ -1505,6 +1577,7 @@ export class Notebook {
       if (!text) throw new Error('Entity text is required');
       const tag = this.ensureTag(tagName);
       const fields = { ...defaultFieldsFor(tag), ...validatePatch(tag, input.fields ?? {}) };
+      this.assertRelationTargets(tag, fields);
       const pages = this.listPages();
       if (pages.length === 0) throw new Error('Notebook has no pages');
       const pageId = (pages.find((page) => page.parentId === null) ?? pages[0]).id;
@@ -1952,6 +2025,13 @@ export class Notebook {
         const source = (direction === 'forward' ? op.oldValue : op.newValue) as RenameTagValue | null;
         if (!target?.name || !source?.name) throw new Error('Invalid tag rename');
         this.renameTagReferences(source.name, target.name);
+        if (Array.isArray(target.schemas)) {
+          const updateSchema = this.db.prepare('UPDATE tags SET schema_json = ? WHERE name = ?');
+          for (const snapshot of target.schemas) {
+            if (!snapshot || typeof snapshot.tag !== 'string' || !Array.isArray(snapshot.fields)) continue;
+            updateSchema.run(JSON.stringify(snapshot.fields), snapshot.tag);
+          }
+        }
         break;
       }
       case 'delete_tag': {

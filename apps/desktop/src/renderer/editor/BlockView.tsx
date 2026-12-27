@@ -132,6 +132,28 @@ function TextBlockView({ node, updateAttributes }: NodeViewProps) {
               {entity && schema
                 ? schema.fields.map((def) => {
                     const value = entity.fields[def.key];
+                    if (def.type === 'relation') {
+                      const raw = typeof value === 'string' ? value : '';
+                      const target = raw ? ctx.entities.get(raw) : undefined;
+                      const missing = raw !== '' && !target;
+                      return (
+                        <button
+                          key={def.key}
+                          type="button"
+                          className={`chip chip-relation${missing ? ' is-missing' : ''}`}
+                          contentEditable={false}
+                          data-testid={`chip-${attrs.id}-${def.key}`}
+                          aria-label={target ? t('Open {label}', { label: target.name }) : def.label}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            if (target) ctx.onEditEntity(target.id);
+                            else ctx.onEditEntity(entity.id);
+                          }}
+                        >
+                          {raw === '' ? '—' : target ? target.name : t('Missing entity')}
+                        </button>
+                      );
+                    }
                     if (def.type === 'choice') {
                       return (
                         <button

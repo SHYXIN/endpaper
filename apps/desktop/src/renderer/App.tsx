@@ -1287,6 +1287,8 @@ export function App() {
                 notebookPath={state.path}
                 entities={activeEntities}
                 schema={activeSchema}
+                entityLookup={entityMap}
+                onOpenEntity={(entityId) => setDialogEntityId(entityId)}
                 onOpenTagSettings={() => setTagSettingsTag(activeSchema.name)}
                 onPatchField={async (entityId, field, value) => {
                   await patchEntity(entityId, { [field]: value });
@@ -1303,6 +1305,8 @@ export function App() {
                 notebookPath={state.path}
                 entities={activeEntities}
                 schema={activeSchema}
+                entityLookup={entityMap}
+                onOpenEntity={(entityId) => setDialogEntityId(entityId)}
                 onOpenTagSettings={() => setTagSettingsTag(activeSchema.name)}
               />
             </div>
@@ -1351,6 +1355,7 @@ export function App() {
           entity={dialogEntity}
           schema={dialogSchema}
           tags={state.tags}
+          entities={state.entities}
           onClose={() => setDialogEntityId(null)}
           onSave={async (patch) => {
             await patchEntity(dialogEntity.id, patch);
@@ -1364,6 +1369,7 @@ export function App() {
       {tagSettingsSchema ? (
         <TagSettingsDialog
           schema={tagSettingsSchema}
+          tags={state.tags}
           onClose={() => setTagSettingsTag(null)}
           onSave={async (fields) => {
             const res = await window.endpaper.updateTagSchema(tagSettingsSchema.name, fields);

@@ -3088,6 +3088,316 @@ try {
     };
   });
 
+  await step('criterion 4c: relation fields link an entity to a target-tag entity in the document, table and board', async () => {
+    const bookTagBefore = nb.getTag('book');
+    expect(Boolean(bookTagBefore), '#book tag is missing before the relation checks');
+    const bookFieldsBefore = JSON.stringify(bookTagBefore.fields);
+    const bookEntitiesBefore = JSON.stringify(
+      nb.listEntities({ tag: 'book', limit: 100000 }).map((entity) => ({ id: entity.id, fields: entity.fields })),
+    );
+    const hobbitBefore = readEntity('book-hobbit');
+    expect(
+      hobbitBefore?.fields.nextTask === undefined && hobbitBefore?.fields.status === 'Finished',
+      `hobbit fields before the relation check=${JSON.stringify(hobbitBefore?.fields)}`,
+    );
+    expect(Boolean(nb.getEntity('task-library')), 'task-library target entity is missing');
+
+    await page.locator('[data-testid="side-tag-book"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(
+      async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#book',
+      'sidebar #book did not open its table for the relation check',
+    );
+    await page.locator('[data-testid="tag-settings-button"]').click();
+    await page.waitForSelector('[data-testid="tag-settings-dialog"]');
+    await page.locator('[data-testid="tag-field-add"]').click();
+    await page.locator('[data-testid="field-label-3"]').fill('Next task');
+    await page.locator('[data-testid="field-key-3"]').fill('nextTask');
+    await page.locator('[data-testid="field-type-3"]').selectOption('relation');
+    const relationTarget = page.locator('[data-testid="field-relation-target-3"]');
+    await relationTarget.waitFor();
+    const targetOptions = await relationTarget
+      .locator('option')
+      .evaluateAll((options) => options.map((option) => option.value));
+    expect(
+      targetOptions[0] === '' &&
+        ['book', 'project', 'spark', 'task'].every((name) => targetOptions.includes(name)),
+      `relation target options=${JSON.stringify(targetOptions)}`,
+    );
+    await page.locator('[data-testid="tag-settings-save"]').click();
+    await waitFor(
+      async () =>
+        ((await page.locator('[data-testid="tag-settings-error"]').textContent()) ?? '').includes(
+          'needs a target tag',
+        ),
+      'a relation field without a target tag should not save',
+    );
+    expect(nb.getTag('book').fields.length === 3, 'a relation field without a target tag changed the schema');
+    await relationTarget.selectOption('task');
+    await page.locator('[data-testid="tag-settings-save"]').click();
+    await waitFor(
+      () =>
+        nb
+          .getTag('book')
+          ?.fields.some(
+            (field) => field.key === 'nextTask' && field.type === 'relation' && field.targetTag === 'task',
+          ),
+      'the relation field was not saved',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="tag-settings-dialog"]').count()) === 0,
+      'tag settings stayed open after saving the relation field',
+    );
+    const bookAfterAdd = nb.getTag('book');
+    expect(
+      JSON.stringify(bookAfterAdd.fields.slice(0, 3)) === bookFieldsBefore,
+      `existing #book fields changed when the relation was added: ${JSON.stringify(bookAfterAdd.fields)}`,
+    );
+    expect(
+      bookAfterAdd.fields[3].default === '' && bookAfterAdd.fields[3].targetTag === 'task',
+      `new relation definition=${JSON.stringify(bookAfterAdd.fields[3])}`,
+    );
+    expect(readEntity('book-hobbit')?.fields.nextTask === '', 'existing entities should get the empty relation default');
+    await waitFor(
+      async () => (await page.locator('[data-testid="table-book-hobbit-nextTask"]').count()) === 1,
+      'the table did not show the relation column',
+    );
+    expect(
+      (await page.locator('[data-testid="table-book-hobbit-nextTask"]').inputValue()) === '',
+      'the new relation column should start empty',
+    );
+
+    await page.locator('[data-testid="view-doc"]').click();
+    await page.waitForSelector('[data-testid="document-view"]');
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'the relation check should return to page-today',
+    );
+    await page.locator('[data-testid="chip-book-hobbit-status"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'visible' });
+    const relationSelect = page.locator('[data-testid="field-relation-select"][data-field="nextTask"]');
+    expect((await relationSelect.inputValue()) === '', 'the relation select should start on None');
+    await relationSelect.selectOption('task-library');
+    await page.locator('[data-testid="field-save"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'hidden' });
+    await waitFor(
+      () => readEntity('book-hobbit')?.fields.nextTask === 'task-library',
+      'the relation value did not persist',
+    );
+    const storedHobbit = JSON.parse(
+      raw.prepare('SELECT fields_json FROM entities WHERE id = ?').get('book-hobbit').fields_json,
+    );
+    expect(storedHobbit.nextTask === 'task-library', `raw stored relation=${JSON.stringify(storedHobbit)}`);
+    await waitFor(
+      async () =>
+        (await page.locator('[data-testid="chip-book-hobbit-nextTask"]').textContent())?.trim() ===
+        'Return the library books',
+      'the document chip did not show the target name',
+    );
+    await page.locator('[data-testid="chip-book-hobbit-nextTask"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'visible' });
+    expect(
+      (await page.locator('#field-dialog-title').textContent())?.trim() === 'Return the library books',
+      'the relation chip did not open the target entity dialog',
+    );
+    expect(
+      (await page.locator('[data-testid="field-tag-select"]').inputValue()) === 'task',
+      'the relation chip should open a #task entity',
+    );
+    await page.locator('[data-testid="field-close"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'hidden' });
+
+    await page.locator('[data-testid="view-table"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(
+      async () => (await page.locator('[data-testid="relation-book-hobbit-nextTask"]').count()) === 1,
+      'the table relation link is missing',
+    );
+    expect(
+      (await page.locator('[data-testid="relation-book-hobbit-nextTask"]').textContent())?.trim() ===
+        'Return the library books',
+      'the table relation link should show the target name',
+    );
+    expect(
+      (await page.locator('[data-testid="table-book-hobbit-nextTask"]').inputValue()) === 'task-library',
+      'the table relation select should hold the target id',
+    );
+    await page.locator('[data-testid="relation-book-hobbit-nextTask"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'visible' });
+    expect(
+      (await page.locator('#field-dialog-title').textContent())?.trim() === 'Return the library books',
+      'the table relation link did not open the target dialog',
+    );
+    await page.locator('[data-testid="field-close"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'hidden' });
+    const relationFilter = page.locator('[data-testid="table-filter"]');
+    await relationFilter.fill('Return the library');
+    await waitFor(
+      async () => (await page.locator('#bookTable tbody tr').count()) === 1,
+      'the table filter did not match the rendered relation target name',
+    );
+    expect(
+      (await page.locator('#bookTable tbody tr').getAttribute('data-entity-id')) === 'book-hobbit',
+      'the relation filter should keep The Hobbit row',
+    );
+    await relationFilter.fill('');
+    await waitFor(
+      async () => (await page.locator('#bookTable tbody tr').count()) === 5,
+      'clearing the relation filter did not restore 5 rows',
+    );
+
+    await page.locator('[data-testid="view-board"]').click();
+    await page.waitForSelector('[data-testid="board-view"]');
+    await waitFor(
+      async () => (await page.locator('[data-testid="board-relation-book-hobbit-nextTask"]').count()) === 1,
+      'the board relation link is missing',
+    );
+    expect(
+      (await page.locator('[data-testid="board-relation-book-hobbit-nextTask"]').textContent())?.trim() ===
+        'Return the library books',
+      'the board relation should show the target name',
+    );
+    expect(
+      ((await page.locator('[data-testid="board-card-book-hobbit"] .card-meta').textContent()) ?? '').includes(
+        'Next task:',
+      ),
+      'the board card should label its relation',
+    );
+    await page.locator('[data-testid="board-relation-book-hobbit-nextTask"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'visible' });
+    expect(
+      (await page.locator('#field-dialog-title').textContent())?.trim() === 'Return the library books',
+      'the board relation link did not open the target dialog',
+    );
+    await page.locator('[data-testid="field-close"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'hidden' });
+
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'the relation reload did not return to page-today',
+    );
+    await waitFor(
+      async () =>
+        (await page.locator('[data-testid="chip-book-hobbit-nextTask"]').textContent())?.trim() ===
+        'Return the library books',
+      'the relation chip did not survive the reload',
+    );
+    expect(readEntity('book-hobbit')?.fields.nextTask === 'task-library', 'the relation id did not survive reload');
+
+    nb.deleteTag('task');
+    const deleteTaskRow = raw
+      .prepare("SELECT id FROM op_log WHERE action = 'delete_tag' AND target_id = 'task' ORDER BY id DESC LIMIT 1")
+      .get();
+    expect(Boolean(deleteTaskRow), 'delete_tag op for #task is missing');
+    await waitFor(
+      async () =>
+        (await page.locator('[data-testid="chip-book-hobbit-nextTask"]').textContent())?.trim() === 'Missing entity',
+      'a deleted relation target should render Missing entity',
+      8000,
+    );
+    expect(
+      nb.getEntity('book-hobbit')?.fields.nextTask === 'task-library',
+      'deleting the target must keep the stored relation id',
+    );
+    expect(nb.getEntity('task-library') === null, 'the deleted task entity should be gone');
+    await page.locator('[data-testid="chip-book-hobbit-nextTask"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'visible' });
+    expect(
+      (await page.locator('#field-dialog-title').textContent())?.trim() === 'The Hobbit',
+      'a missing relation chip should open the owning entity dialog',
+    );
+    const missingSelect = page.locator('[data-testid="field-relation-select"][data-field="nextTask"]');
+    expect((await missingSelect.inputValue()) === 'task-library', 'the field dialog should keep the missing id selected');
+    const missingOptionText = (await missingSelect.locator('option:checked').textContent()) ?? '';
+    expect(
+      missingOptionText.includes('Missing entity'),
+      `the missing relation option label=${missingOptionText}`,
+    );
+    await page.locator('[data-testid="field-save"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'hidden' });
+    expect(
+      readEntity('book-hobbit')?.fields.nextTask === 'task-library',
+      'saving the field dialog with a missing relation must not clear it',
+    );
+    nb.undoOp(deleteTaskRow.id);
+    await waitFor(() => nb.getTag('task') !== null, 'undo did not restore the #task tag');
+    await waitFor(
+      async () =>
+        (await page.locator('[data-testid="chip-book-hobbit-nextTask"]').textContent())?.trim() ===
+        'Return the library books',
+      'undo did not restore the relation label',
+      8000,
+    );
+
+    await page.locator('[data-testid="chip-book-hobbit-status"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'visible' });
+    await page.locator('[data-testid="field-relation-select"][data-field="nextTask"]').selectOption('');
+    await page.locator('[data-testid="field-save"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'hidden' });
+    await waitFor(() => readEntity('book-hobbit')?.fields.nextTask === '', 'clearing the relation did not persist');
+    await waitFor(
+      async () => (await page.locator('[data-testid="chip-book-hobbit-nextTask"]').textContent())?.trim() === '—',
+      'the cleared relation chip should show an em dash',
+    );
+
+    await page.locator('[data-testid="view-table"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(
+      async () => (await page.locator('[data-testid="table-book-hobbit-nextTask"]').count()) === 1,
+      'the relation table select is missing after clearing',
+    );
+    expect(
+      (await page.locator('[data-testid="table-book-hobbit-nextTask"]').inputValue()) === '',
+      'the cleared relation select should be empty',
+    );
+    expect(
+      (await page.locator('[data-testid="relation-book-hobbit-nextTask"]').count()) === 0,
+      'a cleared relation should not render a target link',
+    );
+
+    await page.locator('[data-testid="tag-settings-button"]').click();
+    await page.waitForSelector('[data-testid="tag-settings-dialog"]');
+    await page.locator('[data-testid="field-remove-3"]').click();
+    await page.locator('[data-testid="tag-settings-save"]').click();
+    await waitFor(() => nb.getTag('book')?.fields.length === 3, 'the temporary relation field was not removed');
+    await waitFor(
+      async () => (await page.locator('[data-testid="tag-settings-dialog"]').count()) === 0,
+      'tag settings stayed open after removing the relation field',
+    );
+    expect(
+      JSON.stringify(nb.getTag('book').fields) === bookFieldsBefore,
+      `#book schema did not return to its previous state: ${JSON.stringify(nb.getTag('book').fields)}`,
+    );
+    expect(
+      JSON.stringify(
+        nb.listEntities({ tag: 'book', limit: 100000 }).map((entity) => ({ id: entity.id, fields: entity.fields })),
+      ) === bookEntitiesBefore,
+      '#book entity fields did not return to their previous state',
+    );
+    expect(
+      (await page.locator('[data-testid="table-book-hobbit-nextTask"]').count()) === 0,
+      'the removed relation field still shows a table column',
+    );
+
+    await page.locator('[data-testid="page-page-today"]').click();
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'the relation check did not return to page-today',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved',
+      'save status did not settle after the relation checks',
+    );
+    return {
+      relationField: { key: 'nextTask', type: 'relation', targetTag: 'task', default: '' },
+      storedTargetId: 'task-library',
+      missingTarget: 'Missing entity',
+      cleaned: true,
+    };
+  });
+
   let pendingOpId = null;
 
   await step('criterion 5: MCP reads entities; approval connection queues writes in History; approve applies them', async () => {

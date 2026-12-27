@@ -11,12 +11,23 @@ export interface ExportSnapshot {
   entities: EntityRecord[];
 }
 
-function fieldSummary(entity: EntityRecord | undefined, tag: TagSchema | undefined): string {
+function fieldSummary(
+  entity: EntityRecord | undefined,
+  tag: TagSchema | undefined,
+  entityNames?: Map<string, string>,
+): string {
   if (!entity) return '';
   const defs = tag?.fields ?? [];
   const parts = defs
     .filter((def) => entity.fields[def.key] !== undefined && entity.fields[def.key] !== '')
-    .map((def) => `${def.label}: ${String(entity.fields[def.key])}`);
+    .map((def) => {
+      const value = entity.fields[def.key];
+      const shown =
+        def.type === 'relation' && typeof value === 'string' && value !== ''
+          ? (entityNames?.get(value) ?? value)
+          : String(value);
+      return `${def.label}: ${shown}`;
+    });
   return parts.length ? ` [${parts.join(', ')}]` : '';
 }
 
@@ -44,6 +55,7 @@ function codeFence(text: string): string {
 export function exportMarkdown(snapshot: ExportSnapshot): string {
   const tagBySlug = new Map(snapshot.tags.map((t) => [t.name, t]));
   const entityById = new Map(snapshot.entities.map((e) => [e.id, e]));
+  const entityNames = new Map(snapshot.entities.map((e) => [e.id, e.name]));
   const pageTitles = new Map(snapshot.pages.map((page) => [page.id, page.title]));
   const readable = (text: string) =>
     renderMentions(text, (ref) => (ref.kind === 'page' ? pageTitles.get(ref.id) : entityById.get(ref.id)?.name));
@@ -76,7 +88,7 @@ export function exportMarkdown(snapshot: ExportSnapshot): string {
       const entity = block.tag ? entityById.get(block.id) : undefined;
       const text = block.kind === 'query' ? block.text : readable(block.text);
       const tagSuffix = block.tag
-        ? ` #${block.tag}${fieldSummary(entity, tagBySlug.get(block.tag))}`
+        ? ` #${block.tag}${fieldSummary(entity, tagBySlug.get(block.tag), entityNames)}`
         : '';
       if (block.kind === 'query') {
         lines.push(`${indent}> ${readable(inlineQuerySummary(block.text))}`);

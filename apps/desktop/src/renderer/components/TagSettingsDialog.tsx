@@ -14,9 +14,11 @@ interface DraftField {
   key: string;
   type: FieldDef['type'];
   optionsText: string;
+  targetTag: string;
+  defaultValue?: FieldDef['default'];
 }
 
-const FIELD_TYPES: FieldDef['type'][] = ['text', 'number', 'choice', 'rating', 'checkbox'];
+const FIELD_TYPES: FieldDef['type'][] = ['text', 'number', 'choice', 'rating', 'checkbox', 'relation'];
 
 function slugify(text: string): string {
   let slug = text.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
@@ -41,6 +43,7 @@ function errorText(error: unknown): string {
 
 interface Props {
   schema: TagSchema;
+  tags: TagSchema[];
   onClose: () => void;
   onSave: (fields: FieldDef[]) => Promise<void>;
   onRename: (name: string) => Promise<TagSchema>;
@@ -48,7 +51,7 @@ interface Props {
   onDelete: () => Promise<void>;
 }
 
-export function TagSettingsDialog({ schema, onClose, onSave, onRename, onUpdateMeta, onDelete }: Props) {
+export function TagSettingsDialog({ schema, tags, onClose, onSave, onRename, onUpdateMeta, onDelete }: Props) {
   const { t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [rows, setRows] = useState<DraftField[]>(() =>
@@ -57,6 +60,8 @@ export function TagSettingsDialog({ schema, onClose, onSave, onRename, onUpdateM
       key: def.key,
       type: def.type,
       optionsText: (def.options ?? []).join(', '),
+      targetTag: def.targetTag ?? '',
+      defaultValue: def.default,
     })),
   );
   const [error, setError] = useState('');
@@ -111,7 +116,12 @@ export function TagSettingsDialog({ schema, onClose, onSave, onRename, onUpdateM
       prev.map((row, i) => {
         if (i !== index) return row;
         if (type === 'choice') return { ...row, type, optionsText: row.optionsText || 'Option 1, Option 2' };
-        return { ...row, type, optionsText: '' };
+        return {
+          ...row,
+          type,
+          optionsText: '',
+          defaultValue: type === row.type ? row.defaultValue : undefined,
+        };
       }),
     );
   }
@@ -131,9 +141,17 @@ export function TagSettingsDialog({ schema, onClose, onSave, onRename, onUpdateM
           if (options.length === 0) throw new Error(t('Choice field "{label}" needs at least one option', { label }));
           return { key, label, type: 'choice', options, default: options[0] };
         }
-        if (row.type === 'number' || row.type === 'rating') return { key, label, type: row.type };
-        if (row.type === 'checkbox') return { key, label, type: 'checkbox' };
-        return { key, label, type: 'text' };
+        if (row.type === 'relation') {
+          if (!row.targetTag) {
+            throw new Error(t('Relation field "{label}" needs a target tag', { label }));
+          }
+          return { key, label, type: 'relation', targetTag: row.targetTag, default: '' };
+        }
+        const withDefault = (def: FieldDef): FieldDef =>
+          row.defaultValue !== undefined ? { ...def, default: row.defaultValue } : def;
+        if (row.type === 'number' || row.type === 'rating') return withDefault({ key, label, type: row.type });
+        if (row.type === 'checkbox') return withDefault({ key, label, type: 'checkbox' });
+        return withDefault({ key, label, type: 'text' });
       });
       await onSave(fields);
       dialogRef.current?.close();
@@ -345,6 +363,29 @@ export function TagSettingsDialog({ schema, onClose, onSave, onRename, onUpdateM
                   />
                 </label>
               ) : null}
+              {row.type === 'relation' ? (
+                <label className="field tag-field-relation-target">
+                  <span className="field-label">{t('Target tag')}</span>
+                  <select
+                    data-testid={`field-relation-target-${index}`}
+                    aria-label={t('Target tag')}
+                    value={row.targetTag}
+                    onChange={(event) => updateRow(index, { targetTag: event.target.value })}
+                  >
+                    <option value="">{t('Choose a tag')}</option>
+                    {tags.map((tag) => (
+                      <option key={tag.name} value={tag.name}>
+                        #{tag.name}
+                      </option>
+                    ))}
+                    {row.targetTag && !tags.some((tag) => tag.name === row.targetTag) ? (
+                      <option value={row.targetTag}>
+                        {t('{value} (current)', { value: `#${row.targetTag}` })}
+                      </option>
+                    ) : null}
+                  </select>
+                </label>
+              ) : null}
               <button
                 type="button"
                 className="btn-small tag-field-remove"
@@ -360,7 +401,9 @@ export function TagSettingsDialog({ schema, onClose, onSave, onRename, onUpdateM
           type="button"
           className="btn-secondary tag-field-add"
           data-testid="tag-field-add"
-          onClick={() => setRows((prev) => [...prev, { label: '', key: '', type: 'text', optionsText: '' }])}
+          onClick={() =>
+            setRows((prev) => [...prev, { label: '', key: '', type: 'text', optionsText: '', targetTag: '' }])
+          }
         >
           {t('＋ Add field')}
         </button>

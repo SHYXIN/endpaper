@@ -11,12 +11,13 @@ interface Props {
   entity: EntityRecord;
   schema: TagSchema;
   tags: TagSchema[];
+  entities: EntityRecord[];
   onClose: () => void;
   onSave: (patch: Record<string, unknown>) => Promise<void>;
   onChangeTag: (newTag: string | null) => Promise<void>;
 }
 
-export function FieldDialog({ entity, schema, tags, onClose, onSave, onChangeTag }: Props) {
+export function FieldDialog({ entity, schema, tags, entities, onClose, onSave, onChangeTag }: Props) {
   const { t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [draft, setDraft] = useState<Record<string, unknown>>(() => ({ ...entity.fields }));
@@ -123,6 +124,35 @@ export function FieldDialog({ entity, schema, tags, onClose, onSave, onChangeTag
         <div className="field-grid">
           {schema.fields.map((def) => {
             const value = draft[def.key];
+            if (def.type === 'relation') {
+              const raw = typeof value === 'string' ? value : '';
+              const candidates = entities.filter((candidate) => candidate.tag === def.targetTag);
+              const current = raw ? entities.find((candidate) => candidate.id === raw) : undefined;
+              const currentIsCandidate = raw !== '' && candidates.some((candidate) => candidate.id === raw);
+              return (
+                <label className="field" key={def.key}>
+                  <span className="field-label">{def.label}</span>
+                  <select
+                    data-field={def.key}
+                    data-testid="field-relation-select"
+                    value={raw}
+                    onChange={(event) => setField(def.key, event.target.value)}
+                  >
+                    <option value="">{t('None')}</option>
+                    {candidates.map((candidate) => (
+                      <option key={candidate.id} value={candidate.id}>
+                        {candidate.name}
+                      </option>
+                    ))}
+                    {raw !== '' && !currentIsCandidate ? (
+                      <option value={raw}>
+                        {current ? `${current.name} (#${current.tag})` : t('Missing entity')}
+                      </option>
+                    ) : null}
+                  </select>
+                </label>
+              );
+            }
             if (def.type === 'choice') {
               return (
                 <label className="field" key={def.key}>

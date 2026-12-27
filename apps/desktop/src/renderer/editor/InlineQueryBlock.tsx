@@ -1,7 +1,7 @@
 import { useContext, useMemo, useState } from 'react';
 import { NodeViewContent, NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
 import { parseInlineQuery, runInlineQuery } from '@endpaper/core/inline-query';
-import type { FieldDef, InlineQuerySpec } from '@endpaper/core';
+import type { EntityRecord, FieldDef, InlineQuerySpec } from '@endpaper/core';
 import { EditorContext } from './EditorContext';
 import { useI18n } from '../i18n';
 import { removeInlineQuery, updateInlineQuery } from './inlineQuery';
@@ -13,10 +13,18 @@ function stars(value: unknown): string {
   return '★'.repeat(n) + '☆'.repeat(5 - n);
 }
 
-function displayValue(value: unknown, type: FieldDef['type'] | undefined): string {
+function displayValue(
+  value: unknown,
+  type: FieldDef['type'] | undefined,
+  entityById: Map<string, EntityRecord>,
+  missingLabel: string,
+): string {
   if (value === null || value === undefined || value === '') return '—';
   if (type === 'rating') return stars(value);
   if (type === 'checkbox') return value ? '✓' : '—';
+  if (type === 'relation') {
+    return typeof value === 'string' ? (entityById.get(value)?.name ?? missingLabel) : missingLabel;
+  }
   return String(value);
 }
 
@@ -222,11 +230,40 @@ export function InlineQueryBlock({ node, editor, getPos, updateAttributes }: Nod
                           {entity.name}
                         </button>
                       </td>
-                      {fieldDefs.map((field) => (
-                        <td key={field.key} className="iq-cell">
-                          {displayValue(entity.fields[field.key], field.type)}
-                        </td>
-                      ))}
+                      {fieldDefs.map((field) => {
+                        const raw = entity.fields[field.key];
+                        const target =
+                          field.type === 'relation' && typeof raw === 'string' && raw
+                            ? ctx.entities.get(raw)
+                            : undefined;
+                        const missing =
+                          field.type === 'relation' &&
+                          typeof raw === 'string' &&
+                          raw !== '' &&
+                          !target;
+                        return (
+                          <td key={field.key} className="iq-cell">
+                            {target ? (
+                              <button
+                                type="button"
+                                className="relation-link"
+                                contentEditable={false}
+                                data-testid={`inline-query-relation-${attrs.id}-${entity.id}-${field.key}`}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  ctx.onEditEntity(target.id);
+                                }}
+                              >
+                                {target.name}
+                              </button>
+                            ) : missing ? (
+                              <span className="relation-missing">{t('Missing entity')}</span>
+                            ) : (
+                              displayValue(raw, field.type, ctx.entities, t('Missing entity'))
+                            )}
+                          </td>
+                        );
+                      })}
                     </tr>
                   ))}
                 </tbody>

@@ -9,6 +9,8 @@ interface Props {
   notebookPath: string;
   entities: EntityRecord[];
   schema: TagSchema;
+  entityLookup: Map<string, EntityRecord>;
+  onOpenEntity: (entityId: string) => void;
   onOpenTagSettings: () => void;
   onPatchField: (entityId: string, field: string, value: unknown) => Promise<void>;
   onError: (message: string) => void;
@@ -29,7 +31,16 @@ function formatValue(value: unknown): string {
   return String(value);
 }
 
-export function TableView({ notebookPath, entities, schema, onOpenTagSettings, onPatchField, onError }: Props) {
+export function TableView({
+  notebookPath,
+  entities,
+  schema,
+  entityLookup,
+  onOpenEntity,
+  onOpenTagSettings,
+  onPatchField,
+  onError,
+}: Props) {
   const { t, language } = useI18n();
   const [filter, setFilter] = useState('');
   const [sort, setSort] = useState<SortState>({ key: 'name', dir: 'ascending' });
@@ -79,7 +90,14 @@ export function TableView({ notebookPath, entities, schema, onOpenTagSettings, o
     if (needle) {
       rows = rows.filter((entity) => {
         if (entity.name.toLowerCase().includes(needle)) return true;
-        return Object.values(entity.fields).some((value) => String(value).toLowerCase().includes(needle));
+        return Object.entries(entity.fields).some(([key, value]) => {
+          const def = schema.fields.find((field) => field.key === key);
+          const text =
+            def?.type === 'relation' && typeof value === 'string' && value
+              ? (entityLookup.get(value)?.name ?? value)
+              : String(value);
+          return text.toLowerCase().includes(needle);
+        });
       });
     }
     const factor = effectiveSort.dir === 'ascending' ? 1 : -1;
@@ -88,6 +106,9 @@ export function TableView({ notebookPath, entities, schema, onOpenTagSettings, o
       const def = schema.fields.find((f) => f.key === effectiveSort.key);
       const raw = entity.fields[effectiveSort.key];
       if (def?.type === 'rating' || def?.type === 'number') return Number(raw) || 0;
+      if (def?.type === 'relation') {
+        return typeof raw === 'string' && raw ? (entityLookup.get(raw)?.name ?? '') : '';
+      }
       return String(raw ?? '');
     };
     const numeric =
@@ -99,7 +120,7 @@ export function TableView({ notebookPath, entities, schema, onOpenTagSettings, o
       if (numeric) return factor * (Number(av) - Number(bv));
       return factor * collator.compare(String(av), String(bv));
     });
-  }, [entities, filter, effectiveSort, schema, collator]);
+  }, [entities, filter, effectiveSort, schema, collator, entityLookup]);
 
   function toggleSort(key: string) {
     setSort({ key, dir: effectiveSort.key === key && effectiveSort.dir === 'ascending' ? 'descending' : 'ascending' });
@@ -205,6 +226,55 @@ export function TableView({ notebookPath, entities, schema, onOpenTagSettings, o
                 </td>
                 {visibleFields.map((def) => {
                   const value = entity.fields[def.key];
+                  if (def.type === 'relation') {
+                    const raw = typeof value === 'string' ? value : '';
+                    const target = raw ? entityLookup.get(raw) : undefined;
+                    const candidates = [...entityLookup.values()].filter((candidate) => candidate.tag === def.targetTag);
+                    const currentIsCandidate = raw !== '' && candidates.some((candidate) => candidate.id === raw);
+                    return (
+                      <td key={def.key} data-field={def.key} className="cell-relation">
+                        <div className="relation-cell">
+                          {raw === '' ? (
+                            <span className="relation-empty">—</span>
+                          ) : target ? (
+                            <button
+                              type="button"
+                              className="relation-link"
+                              data-testid={`relation-${entity.id}-${def.key}`}
+                              title={t('Open {label}', { label: target.name })}
+                              onClick={() => onOpenEntity(target.id)}
+                            >
+                              {target.name}
+                            </button>
+                          ) : (
+                            <span className="relation-missing" data-testid={`relation-${entity.id}-${def.key}`}>
+                              {t('Missing entity')}
+                            </span>
+                          )}
+                          <select
+                            className="cell-select cell-select-relation"
+                            data-field={def.key}
+                            data-testid={`table-${entity.id}-${def.key}`}
+                            aria-label={t('{label} for {name}', { label: def.label, name: entity.name })}
+                            value={raw}
+                            onChange={(event) => patch(entity.id, def.key, event.target.value)}
+                          >
+                            <option value="">{t('None')}</option>
+                            {candidates.map((candidate) => (
+                              <option key={candidate.id} value={candidate.id}>
+                                {candidate.name}
+                              </option>
+                            ))}
+                            {raw !== '' && !currentIsCandidate ? (
+                              <option value={raw}>
+                                {target ? `${target.name} (#${target.tag})` : t('Missing entity')}
+                              </option>
+                            ) : null}
+                          </select>
+                        </div>
+                      </td>
+                    );
+                  }
                   if (def.type === 'choice') {
                     return (
                       <td key={def.key} data-field={def.key}>

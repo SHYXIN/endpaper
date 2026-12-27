@@ -184,6 +184,46 @@ describe('MCP server', () => {
     expect(found.entities[0].fields.author).toBe('Ursula K. Le Guin');
   });
 
+  it('validates relation targets through the MCP field and entity write tools', async () => {
+    nb.updateTagSchema('book', [
+      ...nb.getTag('book')!.fields,
+      { key: 'nextTask', label: 'Next task', type: 'relation', targetTag: 'task' },
+    ]);
+    const client = await connect('codex');
+    const missing = await call(client, 'update_entity_fields', {
+      id: 'book-hobbit',
+      fields: { nextTask: 'ghost' },
+    });
+    expect(missing.error).toMatch(/points to a missing entity/);
+    const wrongTag = await call(client, 'update_entity_fields', {
+      id: 'book-hobbit',
+      fields: { nextTask: 'book-left-hand' },
+    });
+    expect(wrongTag.error).toMatch(/must point to a #task entity/);
+    expect(nb.getEntity('book-hobbit')?.fields.nextTask).toBe('');
+
+    const applied = await call(client, 'update_entity_fields', {
+      id: 'book-hobbit',
+      fields: { nextTask: 'task-library' },
+    });
+    expect(applied.status).toBe('applied');
+    expect(applied.entity.fields.nextTask).toBe('task-library');
+
+    const badCreate = await call(client, 'create_entity', {
+      tag: 'book',
+      text: 'Bad link',
+      fields: { nextTask: 'ghost' },
+    });
+    expect(badCreate.error).toMatch(/points to a missing entity/);
+    const created = await call(client, 'create_entity', {
+      tag: 'book',
+      text: 'Linked book',
+      fields: { nextTask: 'task-library' },
+    });
+    expect(created.status).toBe('applied');
+    expect(created.entity.fields.nextTask).toBe('task-library');
+  });
+
   it('fails fast when the connection is not registered', () => {
     const result = spawnSync(process.execPath, [cliPath, '--notebook', file, '--connection', 'ghost'], {
       encoding: 'utf8',

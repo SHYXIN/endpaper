@@ -45,7 +45,7 @@ Captured on 2026-12-27 at commit `a995ba0` before starting the parity work:
 
 ### P1: database depth
 
-- [ ] **P1-01 Relation fields.** An entity field can point to another entity and render as a link.
+- [x] **P1-01 Relation fields.** An entity field can point to another entity and render as a link. Evidence: 11 new core relation tests, one MCP relation test, E2E criterion 4c, README What works. Verified 2026-12-27 with `pnpm typecheck`, 115 unit tests, 23 E2E checks, 0 console errors. Relation fields are single-target with a targetTag, validate existing entities, render links in document/table/board/inline queries, and follow tag renames.
 - [ ] **P1-02 Formula and rollup fields.** Entities can derive values from their own fields or linked entities.
 - [ ] **P1-03 More views.** Calendar and gallery layouts exist alongside table and board.
 - [ ] **P1-04 Import.** Markdown and CSV notebooks can be imported without losing typed entities or stopping on malformed rows.
