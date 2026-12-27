@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { BlockInput, ConnectionPolicy, EditorBlock, NotebookState, SearchHit, SyncConfigInput, SyncConfigView, SyncResult, TagSchema } from '@endpaper/core';
+import type { Backlink, BlockInput, ConnectionPolicy, EditorBlock, NotebookState, SearchHit, SyncConfigInput, SyncConfigView, SyncResult, TagSchema } from '@endpaper/core';
 import type { AppInfo, PagePayload } from '../preload/index';
 import { BoardView } from './components/BoardView';
 import { ConnectionsDrawer } from './components/ConnectionsDrawer';
 import { FieldDialog } from './components/FieldDialog';
 import { GlobalSearch } from './components/GlobalSearch';
 import { HistoryDrawer } from './components/HistoryDrawer';
+import { PageLinksPanel } from './components/PageLinksPanel';
 import { TableView } from './components/TableView';
 import { TagSettingsDialog } from './components/TagSettingsDialog';
 import { SyncDrawer } from './components/SyncDrawer';
@@ -200,6 +201,22 @@ export function App() {
     setView('doc');
   }, []);
 
+  const revealBlock = useCallback((pageId: string, blockId: string, request: number) => {
+    const started = Date.now();
+    const tryReveal = () => {
+      if (scrollRequestRef.current !== request || activePageIdRef.current !== pageId) return;
+      const target = document.querySelector<HTMLElement>(`[data-testid="${CSS.escape(`block-${blockId}`)}"]`);
+      if (target) {
+        target.scrollIntoView({ block: 'center', inline: 'nearest' });
+        target.classList.add('search-target');
+        window.setTimeout(() => target.classList.remove('search-target'), 2200);
+        return;
+      }
+      if (Date.now() - started < 2500) requestAnimationFrame(tryReveal);
+    };
+    requestAnimationFrame(tryReveal);
+  }, []);
+
   const handleSearchHit = useCallback(
     async (hit: SearchHit) => {
       const request = ++scrollRequestRef.current;
@@ -210,21 +227,52 @@ export function App() {
         return;
       }
       if (hit.kind === 'page') return;
-      const started = Date.now();
-      const revealBlock = () => {
-        if (scrollRequestRef.current !== request || activePageIdRef.current !== hit.pageId) return;
-        const target = document.querySelector<HTMLElement>(`[data-testid="${CSS.escape(`block-${hit.id}`)}"]`);
-        if (target) {
-          target.scrollIntoView({ block: 'center', inline: 'nearest' });
-          target.classList.add('search-target');
-          window.setTimeout(() => target.classList.remove('search-target'), 2200);
+      revealBlock(hit.pageId, hit.id, request);
+    },
+    [openPage, revealBlock, showToast, t],
+  );
+
+  const revealPageBlock = useCallback(
+    async (pageId: string, blockId: string) => {
+      const request = ++scrollRequestRef.current;
+      try {
+        await openPage(pageId);
+      } catch (error) {
+        showToast(t('Could not open link: {error}', { error: errorText(error) }));
+        return;
+      }
+      revealBlock(pageId, blockId, request);
+    },
+    [openPage, revealBlock, showToast, t],
+  );
+
+  const handleOpenMention = useCallback(
+    (kind: 'page' | 'entity', id: string) => {
+      if (kind === 'page') {
+        if (!state?.pages.some((page) => page.id === id)) {
+          showToast(t('This page no longer exists.'));
           return;
         }
-        if (Date.now() - started < 2500) requestAnimationFrame(revealBlock);
-      };
-      requestAnimationFrame(revealBlock);
+        void openPage(id).catch((error) =>
+          showToast(t('Could not open link: {error}', { error: errorText(error) })),
+        );
+        return;
+      }
+      const entity = state?.entities.find((candidate) => candidate.id === id);
+      if (!entity?.pageId) {
+        showToast(t('This entity no longer exists.'));
+        return;
+      }
+      void revealPageBlock(entity.pageId, entity.blockId);
     },
-    [openPage, showToast, t],
+    [state?.pages, state?.entities, openPage, revealPageBlock, showToast, t],
+  );
+
+  const handleOpenBacklink = useCallback(
+    (backlink: Backlink) => {
+      void revealPageBlock(backlink.pageId, backlink.blockId);
+    },
+    [revealPageBlock],
   );
 
   const handleNewPage = useCallback(async () => {
@@ -480,6 +528,8 @@ export function App() {
     () => ({
       entities: entityMap,
       tags: state?.tags ?? [],
+      pages: state?.pages ?? [],
+      activePageId,
       onEditEntity: (entityId) => setDialogEntityId(entityId),
       onOpenTag: (tag) => {
         setDataTag(tag);
@@ -493,8 +543,9 @@ export function App() {
           showToast(t('Update failed: {error}', { error: errorText(error) })),
         );
       },
+      onOpenMention: handleOpenMention,
     }),
-    [entityMap, state?.tags, patchEntity, showToast, t],
+    [entityMap, state?.tags, state?.pages, activePageId, patchEntity, showToast, t, handleOpenMention],
   );
 
   useEffect(() => {
@@ -788,13 +839,18 @@ export function App() {
                     <span className="tag tag-day">{t('Today')}</span>
                   </div>
                   <p className="editor-hint">
-                    {t('Enter new block · Tab indent · Shift+Tab outdent · type #book or #task at the end of a block to make it an entity')}
+                    {t('Enter new block · Tab indent · Shift+Tab outdent · type #book or #task at the end of a block to make it an entity · type @ to mention a page or entity')}
                   </p>
                   <EditorContext.Provider value={editorContext}>
                     <BlockEditor
                       key={`${activePageId}:${editorReload}`}
                       initialBlocks={pageData.blocks as EditorBlock[]}
                       onChange={handleEditorChange}
+                    />
+                    <PageLinksPanel
+                      pageId={pageData.page.id}
+                      refreshKey={state}
+                      onOpenBacklink={handleOpenBacklink}
                     />
                   </EditorContext.Provider>
                 </article>

@@ -6,6 +6,7 @@ import type {
   NotebookState,
   OpRecord,
   PageInfo,
+  PageLinks,
   SearchHit,
   SyncConfigInput,
   SyncConfigView,
@@ -30,6 +31,7 @@ export interface AppInfo {
 const api = {
   getState: (): Promise<NotebookState> => ipcRenderer.invoke('endpaper:getState'),
   getPage: (pageId: string): Promise<PagePayload> => ipcRenderer.invoke('endpaper:getPage', pageId),
+  getPageLinks: (pageId: string): Promise<PageLinks> => ipcRenderer.invoke('endpaper:getPageLinks', pageId),
   search: (query: string, limit?: number): Promise<SearchHit[]> => ipcRenderer.invoke('endpaper:search', query, limit),
   savePage: (pageId: string, blocks: BlockInput[]): Promise<{ state: NotebookState; page: PagePayload }> =>
     ipcRenderer.invoke('endpaper:savePage', pageId, blocks),

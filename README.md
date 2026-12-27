@@ -19,6 +19,7 @@ Status: **v0.2 alpha** under AGPL-3.0. Self-hosted encrypted sync and a Windows 
 - Append-only change log with per-change undo. History lists changes from you and from agents.
 - Pages can be created, renamed, and deleted. Page changes are logged and undoable.
 - **Global search** in the sidebar finds page titles, block text, entity names, and field values across the notebook. Results open their page in document view and scroll the matching block into view. Arrow keys move the active result, Enter opens it, and Escape clears the search.
+- **Mentions and backlinks** let a block mention a page or entity with `@`. Type `@` and a query to filter page titles and entity names, then choose with ArrowUp, ArrowDown, and Enter, or dismiss the menu with Escape. A mention renders as an inline pill. Click a page mention to open its page, or an entity mention to open its owning page and scroll to the entity block. The links panel below the editor lists outgoing page and entity targets and backlinks with their source page and readable snippet. Click a backlink to return to the source page with its block highlighted. Labels resolve from the current page title or entity name, and missing targets are marked.
 - Local stdio MCP server with six tools. Agent writes use a named connection, are attributed in History, and wait for approval by default.
 - Export the whole notebook to Markdown and JSON. The SQLite file includes a `readme` table that describes each table.
 - Optional self-hosted sync over encrypted snapshots. The server stores ciphertext only. **Sync now** pushes, pulls, or reports a conflict. Auto-sync runs on a timer while the app is open, and a conflict shows a banner under the top bar.
@@ -79,6 +80,7 @@ This starts `apps/desktop/release/win-unpacked/Endpaper.exe`, checks the Connect
 - Click **＋ Add block** below the editor to append a new top-level paragraph and place the caret in it.
 - Click the arrow in the block gutter to fold or unfold its children.
 - Type `#book`, `#task`, or `#project` at the end of a block, then press **Space**, **Tab**, **Enter**, or click outside the block. The tag moves into a pill and the block gets the tag fields. Any other `#tag` creates a tag with no fields yet.
+- Type `@` in a block to open page and entity suggestions. Keep typing to filter by page title or entity name, use **ArrowUp** and **ArrowDown** to choose, **Enter** to insert a mention, or **Escape** to dismiss. Click a mention to open its page or the owning page of an entity.
 - Start a block with `# ` and text to make a heading. Start a block with `- ` and text to make a bullet.
 - Click a field chip under a tagged block to open the field editor. Click a task checkbox to toggle `Status` between `To do` and `Done`.
 - Click a tag pill in the document or a tag in the sidebar to open that tag's table. Switch between **Table** and **Board** for the same tag.
@@ -242,7 +244,7 @@ Every notebook is one SQLite file in WAL mode. Open it with any SQLite tool. The
 | `sync_state` | Local-only sync settings: server URL, notebook id, optional token, derived key, base remote revision, and last local snapshot hash. Never included in sync snapshots. |
 | `readme` | One row per table with a short description. |
 
-Click **Export MD + JSON** to write both formats under `Exports/` next to the notebook file. Markdown keeps page headings, indentation, tasks, tags, and field values. An inline query block exports to Markdown as a readable summary line (tag, filter, sort, limit), not a computed result table. JSON keeps the stored block. JSON includes tags, pages, blocks, entities, the change log, and connections.
+Click **Export MD + JSON** to write both formats under `Exports/` next to the notebook file. Markdown keeps page headings, indentation, tasks, tags, field values, and readable `@Label` mention text. An inline query block exports to Markdown as a readable summary line (tag, filter, sort, limit), not a computed result table. JSON keeps the stored block. Mention tokens are stored in block text as `@[page:<pageId>]` and `@[entity:<entityId>]`; labels are not stored, so Markdown resolves them from the current names while JSON and sync snapshots keep the tokens. JSON includes tags, pages, blocks, entities, the change log, and connections.
 
 ## How it is put together
 
@@ -256,6 +258,7 @@ endpaper/
 ```
 
 - `packages/core` owns the schema, validation, change log, undo, approvals, connections, and exports. All writes go through one `Notebook` instance API.
+- `packages/core/src/mentions.ts` is the browser-safe mention module, exported from `@endpaper/core` and `@endpaper/core/mentions`. It owns `parseMentions`, `mentionToken`, `splitMentions`, label rendering, and the `MentionRef` and `PageLinks` shapes. `Notebook.getPageLinks` derives links and backlinks from block text without writing.
 - `packages/core/src/sync.ts` owns key derivation, snapshot encryption, local sync state, conflict detection, and push and pull calls.
 - `apps/desktop/src/main` opens one `Notebook`, registers IPC handlers, and creates the window. The preload script exposes a typed `window.endpaper` API through `contextBridge`.
 - `apps/desktop/src/renderer` is React. The editor is TipTap with one custom top-level `block` node. Depth values stay in the editor, and `savePage` turns the flat block list into `parent_id` and `position` rows.
@@ -273,22 +276,24 @@ pnpm package:win   # builds the Windows x64 installer under apps/desktop/release
 pnpm smoke:packaged  # starts the unpacked packaged app and its bundled MCP wrapper
 ```
 
-On 2026-12-27, `pnpm test` passed 56 tests: 34 core, 6 MCP, and 16 sync. `pnpm test:e2e` passed 15 checks with zero console errors. The E2E script covers these points:
+On 2026-12-27, `pnpm test` passed 64 tests: 42 core, 6 MCP, and 16 sync. `pnpm test:e2e` passed 16 checks with zero console errors. The E2E script covers these points:
 
 1. The app boots offline from one local SQLite file and the `readme` table lists all seven tables.
 2. The language selector switches the interface to Simplified Chinese and back to English. The choice is stored in `localStorage`, `document.documentElement.lang` follows it, and notebook data stays unchanged.
 3. **Global search** finds an entity by its text and by a field value, opens its page and scrolls its block into view. A page-title hit opens that page, a block hit scrolls its block into view, a nonsense query shows no results, and Escape, clearing the input, arrow keys, and Enter work.
 4. **Inline views** insert at the end of the page and show all `#book` entities. Editing the block's filter to `Tolkien` narrows it to The Hobbit. Changing the author through the field dialog makes the result empty, and restoring the author brings the row back. Remove deletes the block and leaves the page on its prior blocks. The open form fits at 1440 and 1024 widths, and Markdown export writes the query summary.
 5. **Enter** adds a block, **Tab** indents it, the saved row stores the new parent, and the fold arrow hides and restores the child.
-6. Typing `Dune #book` creates a `#book` entity with default fields. Editing `Status` in the chip dialog updates the table. Editing `Status` in the table updates the document chip.
-7. A task tag pill opens the `#task` table and board with the expected counts. The `#book` table filters, sorts with `aria-sort`, and restores all rows. The board groups by `Status` and filters cards.
-8. A new page accepts text, renames from the sidebar, deletes with confirmation, and returns with its block content after **Undo this** in History.
-9. A new `#idea` entity opens its table. **Tag settings** adds a choice field and a number field, existing entities get defaults, the table edits the new field, and the document chip shows the change.
-10. A connection added through the UI defaults to approval. The MCP server reads entities. A queued agent change waits in History, then applies after **Approve**.
-11. A direct connection applies an agent change at once. History shows the agent name, **Undo this** restores the old value, and an agent-created entity appears in the document.
-12. Export writes Markdown and JSON files under `Exports/` with the expected blocks and entities.
-13. Auto-sync pushes an encrypted snapshot to a real server without a manual click. A second device pulls it, edits an entity, and pushes the edit. The app pulls that edit. Concurrent edits to different fields auto-merge, including colliding op ids. Concurrent edits to the same field report a conflict that **Pull remote** resolves. Auto-sync pulls a later device edit and raises a conflict banner for a same-field clash; **Open Sync** plus **Pull remote** clears it. The server payload contains no notebook plaintext.
-14. **Saved views** keep separate Table and Board filters, sorts, and columns for one tag. Both views and their settings survive reloads, deleted views stay gone after another reload, and bad stored records or JSON do not crash the views.
+6. Typing `Dune #book` creates a `#book` entity with default fields.
+7. Editing `Status` in the chip dialog updates the table. Editing `Status` in the table updates the document chip.
+8. A task tag pill opens the `#task` table and board with the expected counts. The `#book` table filters, sorts with `aria-sort`, and restores all rows. The board groups by `Status` and filters cards.
+9. A new page accepts text, renames from the sidebar, deletes with confirmation, and returns with its block content after **Undo this** in History.
+10. A new `#idea` entity opens its table. **Tag settings** adds a choice field and a number field, existing entities get defaults, the table edits the new field, and the document chip shows the change.
+11. A connection added through the UI defaults to approval. The MCP server reads entities. A queued agent change waits in History, then applies after **Approve**.
+12. A direct connection applies an agent change at once. History shows the agent name, **Undo this** restores the old value, and an agent-created entity appears in the document.
+13. Export writes Markdown and JSON files under `Exports/` with the expected blocks and entities.
+14. Auto-sync pushes an encrypted snapshot to a real server without a manual click. A second device pulls it, edits an entity, and pushes the edit. The app pulls that edit. Concurrent edits to different fields auto-merge, including colliding op ids. Concurrent edits to the same field report a conflict that **Pull remote** resolves. Auto-sync pulls a later device edit and raises a conflict banner for a same-field clash; **Open Sync** plus **Pull remote** clears it. The server payload contains no notebook plaintext.
+15. **Saved views** keep separate Table and Board filters, sorts, and columns for one tag. Both views and their settings survive reloads, deleted views stay gone after another reload, and bad stored records or JSON do not crash the views.
+16. **Mentions and backlinks** create a temporary page, type `@` queries, and insert Reading list and The Hobbit with ArrowDown, ArrowUp, and Enter. The pills render from stored tokens; outgoing links and a target page's backlink appear; clicking the backlink returns to the highlighted source block, and the entity mention opens its owner with the entity block revealed. The mentions survive a reload, the menu and links panel stay within 1024 and 1440 widths, and deleting the temporary page restores the page list, blocks, and entities.
 
 The E2E run writes screenshots to `apps/desktop/e2e-artifacts/` (ignored by git). The README uses copies in `docs/screenshots/`.
 
@@ -308,6 +313,7 @@ The remaining Fennick parity gaps are tracked in [docs/PARITY.md](docs/PARITY.md
 - MCP relies on a local trust model. A connection name identifies the agent and sets its write policy. There is no per-connection token or user account. A source checkout runs the MCP server through Node; the installed app runs the bundled wrapper.
 - Only Windows x64 was packaged and tested. The installer is not code signed, uses the default Electron icon, and has no auto-update yet. The packaged app and its bundled MCP were smoke tested; the installer wizard itself has not been run in CI. The sync server is not in the installer.
 - Global search is a case-insensitive literal substring match over page titles, block text, entity names, and field values. There is no fuzzy ranking or full-text index yet.
+- Mentions use stable tokens in block text, not a separate table. Labels resolve from current page titles and entity names, so renames update the display and missing targets are marked; a deleted target is not restored by a mention. Markdown export writes readable `@Label` text rather than rich-text Markdown links. Backlinks are derived by scanning existing block text and ignore query blocks and page rows; there is no backlink index.
 - Inline views keep one declarative query in a document block and show the tag's schema columns. They have no nested queries or computed columns. An unknown sort field falls back to Name. Markdown export writes the query summary, not the computed result table.
 - Saved views live only in this app profile's `localStorage` under `endpaper.savedViews`, a JSON map keyed by the notebook path. They are not stored in SQLite, notebook export, or sync snapshots, and another device or profile will not see them. Moving the notebook to another path loses the association.
 

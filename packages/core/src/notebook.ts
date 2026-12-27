@@ -5,6 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { openDatabase } from './db.js';
 import { exportJson, exportMarkdown, type ExportSnapshot } from './export.js';
 import { parseInlineQuery } from './inline-query.js';
+import { parseMentions, renderMentions, type Backlink, type MentionRef, type OutgoingLink, type PageLinks } from './mentions.js';
 import { configureSync, disableSync, getSyncConfigView, setSyncAutoSync, syncNow } from './sync.js';
 import {
   BLOCK_KINDS,
@@ -512,6 +513,62 @@ export class Notebook {
   }
 
   /**
+   * Derived from existing block text. Callers get unique outgoing mention
+   * targets in first-seen order, plus every content block that mentions this
+   * page. This read never writes blocks or op_log rows.
+   */
+  getPageLinks(pageId: string): PageLinks {
+    const all = this.loadAllBlocks();
+    const pageRow = all.get(pageId);
+    if (!pageRow || pageRow.kind !== 'page') throw new Error(`Page not found: ${pageId}`);
+    const pages = this.listPages();
+    const pageTitles = new Map(pages.map((page) => [page.id, page.title]));
+    const entityRows = this.db
+      .prepare('SELECT e.id, b.text AS name FROM entities e JOIN blocks b ON b.id = e.id')
+      .all() as unknown as Array<{ id: string; name: string }>;
+    const entityNames = new Map(entityRows.map((entity) => [entity.id, entity.name]));
+    const labelFor = (ref: MentionRef): string | undefined =>
+      ref.kind === 'page' ? pageTitles.get(ref.id) : entityNames.get(ref.id);
+    const children = this.childrenMap(all);
+    const walk = (parentId: string, visit: (row: BlockRow) => void) => {
+      for (const row of children.get(parentId) ?? []) {
+        visit(row);
+        walk(row.id, visit);
+      }
+    };
+
+    const outgoing: OutgoingLink[] = [];
+    const seen = new Set<string>();
+    walk(pageId, (row) => {
+      if (row.kind === 'query' || row.kind === 'page') return;
+      for (const ref of parseMentions(row.text)) {
+        const key = `${ref.kind}:${ref.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const label = labelFor(ref);
+        outgoing.push({ ...ref, label: label ?? ref.id, exists: label !== undefined });
+      }
+    });
+
+    const backlinks: Backlink[] = [];
+    for (const page of pages) {
+      walk(page.id, (row) => {
+        if (row.kind === 'query' || row.kind === 'page') return;
+        const mentionsPage = parseMentions(row.text).some((ref) => ref.kind === 'page' && ref.id === pageId);
+        if (!mentionsPage) return;
+        const readable = renderMentions(row.text, labelFor);
+        backlinks.push({
+          blockId: row.id,
+          pageId: page.id,
+          pageTitle: page.title,
+          snippet: snippetAround(readable, `@${pageRow.text}`, SEARCH_SNIPPET_LENGTH),
+        });
+      });
+    }
+    return { outgoing, backlinks };
+  }
+
+  /**
    * Case-insensitive literal substring search over page titles, entity text and
    * field values, and other block text. Results come back as pages, then
    * entities, then blocks, each in notebook order.
@@ -528,10 +585,19 @@ export class Notebook {
     const all = this.loadAllBlocks();
     const children = this.childrenMap(all);
     const tagMap = new Map(this.listTags().map((tag) => [tag.name, tag]));
+    const pageTitles = new Map(pages.map((page) => [page.id, page.title]));
     const entityRows = new Map<string, EntityRow>();
     for (const row of this.db.prepare('SELECT id, tag, fields_json FROM entities').all() as unknown as EntityRow[]) {
       entityRows.set(row.id, row);
     }
+    const entityNames = new Map(
+      [...entityRows.keys()].flatMap((id) => {
+        const block = all.get(id);
+        return block ? [[id, block.text] as [string, string]] : [];
+      }),
+    );
+    const readableMentions = (text: string) =>
+      renderMentions(text, (ref) => (ref.kind === 'page' ? pageTitles.get(ref.id) : entityNames.get(ref.id)));
 
     const pageHits: SearchHit[] = [];
     for (const page of pages) {
@@ -563,7 +629,7 @@ export class Notebook {
           }
           if (nameMatch || fieldMatch) {
             const snippet = nameMatch
-              ? snippetAround(row.text, needle)
+              ? snippetAround(readableMentions(row.text), needle)
               : snippetAround(`${fieldMatch!.label}: ${fieldMatch!.value}`, needle);
             entityHits.push({
               kind: 'entity',
@@ -582,7 +648,7 @@ export class Notebook {
             pageId: page.id,
             pageTitle: page.title,
             text: row.text,
-            snippet: snippetAround(row.text, needle),
+            snippet: snippetAround(readableMentions(row.text), needle),
           });
         }
         walk(page, row.id);

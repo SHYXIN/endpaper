@@ -1,5 +1,6 @@
 import type { EditorBlock, EntityRecord, PageInfo, TagSchema } from './types.js';
 import { parseInlineQuery } from './inline-query.js';
+import { renderMentions } from './mentions.js';
 
 export interface ExportSnapshot {
   exportedAt: string;
@@ -28,6 +29,9 @@ function inlineQuerySummary(text: string): string {
 export function exportMarkdown(snapshot: ExportSnapshot): string {
   const tagBySlug = new Map(snapshot.tags.map((t) => [t.name, t]));
   const entityById = new Map(snapshot.entities.map((e) => [e.id, e]));
+  const pageTitles = new Map(snapshot.pages.map((page) => [page.id, page.title]));
+  const readable = (text: string) =>
+    renderMentions(text, (ref) => (ref.kind === 'page' ? pageTitles.get(ref.id) : entityById.get(ref.id)?.name));
   const lines: string[] = [];
   for (const page of snapshot.pages) {
     const blocks = snapshot.blocksByPage[page.id] ?? [];
@@ -36,20 +40,21 @@ export function exportMarkdown(snapshot: ExportSnapshot): string {
     for (const block of blocks) {
       const indent = '  '.repeat(block.depth);
       const entity = block.tag ? entityById.get(block.id) : undefined;
+      const text = block.kind === 'query' ? block.text : readable(block.text);
       const tagSuffix = block.tag
         ? ` #${block.tag}${fieldSummary(entity, tagBySlug.get(block.tag))}`
         : '';
       if (block.kind === 'query') {
-        lines.push(`${indent}> ${inlineQuerySummary(block.text)}`);
+        lines.push(`${indent}> ${readable(inlineQuerySummary(block.text))}`);
       } else if (block.kind === 'heading') {
-        lines.push(`${indent}## ${block.text}`);
+        lines.push(`${indent}## ${text}`);
       } else if (block.kind === 'paragraph') {
-        lines.push(`${indent}${block.text}${tagSuffix}`);
+        lines.push(`${indent}${text}${tagSuffix}`);
       } else if (block.kind === 'task') {
         const done = entity?.fields.status === 'Done' ? 'x' : ' ';
-        lines.push(`${indent}- [${done}] ${block.text}${tagSuffix}`);
+        lines.push(`${indent}- [${done}] ${text}${tagSuffix}`);
       } else {
-        lines.push(`${indent}- ${block.text}${tagSuffix}`);
+        lines.push(`${indent}- ${text}${tagSuffix}`);
       }
       lines.push('');
     }

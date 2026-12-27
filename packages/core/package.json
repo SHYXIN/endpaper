@@ -13,6 +13,10 @@
     "./inline-query": {
       "types": "./dist/inline-query.d.ts",
       "import": "./dist/inline-query.js"
+    },
+    "./mentions": {
+      "types": "./dist/mentions.d.ts",
+      "import": "./dist/mentions.js"
     }
   },
   "files": ["dist"],

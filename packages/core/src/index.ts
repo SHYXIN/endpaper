@@ -15,4 +15,14 @@ export { deriveSyncKey, snapshotHash, encryptSnapshot, decryptSnapshot } from '.
 export { mergeSnapshots, type SnapshotMergeResult } from './sync-merge.js';
 export { exportMarkdown, exportJson } from './export.js';
 export { parseInlineQuery, runInlineQuery, INLINE_QUERY_DEFAULT_LIMIT, INLINE_QUERY_MAX_LIMIT } from './inline-query.js';
+export {
+  mentionToken,
+  parseMentions,
+  splitMentions,
+  renderMentions,
+  stripMentions,
+  isMentionKind,
+  isValidMentionId,
+} from './mentions.js';
+export type * from './mentions.js';
 export type * from './types.js';

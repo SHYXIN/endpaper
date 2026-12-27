@@ -6,6 +6,7 @@ import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import { BlockView } from './BlockView';
 import { makeBlockId } from './ids';
 import { QUERY_ACTION_META } from './inlineQuery';
+import { blockText } from './MentionExtension';
 
 export const Doc = Node.create({
   name: 'doc',
@@ -35,7 +36,7 @@ const normalizePlugin = new Plugin({
     newState.doc.forEach((node, offset) => {
       if (fixes.length > 0) return;
       const attrs = node.attrs as Record<string, unknown>;
-      const text = node.textContent;
+      const text = blockText(node);
       const id = attrs.id as string | null;
       const pos = offset;
       const duplicate = Boolean(id) && seen.has(id as string);
@@ -82,7 +83,10 @@ const normalizePlugin = new Plugin({
           const start = match.index;
           const newKind = tag === 'task' ? 'task' : attrs.kind === 'paragraph' ? 'bullet' : attrs.kind;
           fixes.push((tr) => {
-            tr.delete(pos + 1 + start, pos + 1 + text.length);
+            // Delete from the content end so earlier mention atoms do not
+            // shift the character offsets of the trailing tag.
+            const contentEnd = pos + 1 + node.content.size;
+            tr.delete(contentEnd - (text.length - start), contentEnd);
             tr.setNodeMarkup(pos, undefined, { ...attrs, id, tag, kind: newKind, depth, folded: false });
           });
           return;
@@ -175,7 +179,7 @@ function finalizeTrailingTag(editor: any): boolean {
   if (!target) return false;
   if (target.node.attrs.kind === 'query') return false;
   if (target.node.attrs.tag) return false;
-  if (!/(?:^|\s)#([\p{L}\p{N}_-]+)\s*$/u.test(target.node.textContent)) return false;
+  if (!/(?:^|\s)#([\p{L}\p{N}_-]+)\s*$/u.test(blockText(target.node))) return false;
   editor.view.dispatch(editor.state.tr.setMeta('endpaperCommitTags', true));
   return true;
 }
@@ -200,11 +204,10 @@ function splitTopBlock(editor: any): boolean {
   if (!target) return false;
   const { node, pos } = target;
   if (node.attrs.kind === 'query') return false;
-  const text: string = node.textContent;
   const offset: number = selection.$from.parentOffset;
-  const before = text.slice(0, offset);
-  const after = text.slice(offset);
-  const beforeNode = node.type.create(node.attrs, before ? [state.schema.text(before)] : []);
+  const beforeContent = node.content.cut(0, offset);
+  const afterContent = node.content.cut(offset);
+  const beforeNode = node.type.create(node.attrs, beforeContent);
   const afterNode = node.type.create(
     {
       id: makeBlockId(),
@@ -213,7 +216,7 @@ function splitTopBlock(editor: any): boolean {
       depth: Number(node.attrs.depth) || 0,
       folded: false,
     },
-    after ? [state.schema.text(after)] : [],
+    afterContent,
   );
   const tr = state.tr.replaceWith(pos, pos + node.nodeSize, [beforeNode, afterNode]);
   const cursor = pos + beforeNode.nodeSize + 1;
@@ -229,7 +232,7 @@ function removeEmptyBlock(editor: any): boolean {
   const target = findTopBlock(editor);
   if (!target) return false;
   if (target.node.attrs.kind === 'query') return false;
-  if (target.node.textContent !== '') return false;
+  if (blockText(target.node) !== '') return false;
   if (state.doc.childCount <= 1) return false;
   const { pos, node } = target;
   const tr = state.tr.delete(pos, pos + node.nodeSize);

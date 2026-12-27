@@ -963,6 +963,248 @@ try {
     };
   });
 
+  await step('criterion 1f: mentions link pages and entities, show backlinks across reloads, and clean up a temporary page', async () => {
+    expect((await page.locator('[data-testid="document-view"]').count()) === 1, 'mention check should start in document view');
+    expect((await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'mention check should start on page-today');
+
+    const pagesBefore = JSON.stringify(nb.listPages());
+    const todayBefore = JSON.stringify(nb.getPage('page-today').blocks);
+    const readingBefore = JSON.stringify(nb.getPage('page-reading').blocks);
+    const entitiesBefore = JSON.stringify(nb.listEntities({ limit: 100000 }));
+    const originalViewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+
+    const checkLayout = async (width, shotName) => {
+      await page.setViewportSize({ width, height: 900 });
+      await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === width, `window did not resize to ${width}px for mentions`);
+      await page.waitForTimeout(150);
+      const metrics = await page.evaluate(() => {
+        const wrap = document.querySelector('.doc-wrap');
+        const menu = document.querySelector('[data-testid="mention-menu"]');
+        const links = document.querySelector('[data-testid="page-links"]');
+        const rect = (element) => {
+          const box = element.getBoundingClientRect();
+          return { left: box.left, right: box.right, top: box.top, bottom: box.bottom };
+        };
+        return {
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          docScroll: document.documentElement.scrollWidth,
+          wrapScroll: wrap.scrollWidth,
+          wrapClient: wrap.clientWidth,
+          menu: menu ? rect(menu) : null,
+          links: links ? rect(links) : null,
+        };
+      });
+      expect(metrics.docScroll <= width + 1, `mention page scrolls sideways at ${width}px: ${JSON.stringify(metrics)}`);
+      expect(metrics.wrapScroll <= metrics.wrapClient + 1, `mention content overflows at ${width}px: ${JSON.stringify(metrics)}`);
+      if (metrics.menu) {
+        expect(
+          metrics.menu.left >= 0 &&
+            metrics.menu.right <= width + 1 &&
+            metrics.menu.top >= 0 &&
+            metrics.menu.bottom <= metrics.innerHeight + 1,
+          `mention menu leaves the viewport at ${width}px: ${JSON.stringify(metrics.menu)}`,
+        );
+      }
+      if (metrics.links) {
+        expect(
+          metrics.links.left >= 0 && metrics.links.right <= width + 1,
+          `page links panel leaves the viewport at ${width}px: ${JSON.stringify(metrics.links)}`,
+        );
+      }
+      await shot(shotName);
+      return metrics;
+    };
+
+    await page.locator('[data-testid="new-page"]').click();
+    await waitFor(() => nb.listPages().length === 3, 'temporary page for mentions was not created');
+    const temp = nb.listPages().find((candidate) => candidate.title === 'Untitled page');
+    expect(Boolean(temp), 'new temporary page should start as Untitled page');
+    const tempId = temp.id;
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Untitled page', 'new temporary page did not open');
+
+    await page.locator(`[data-testid="rename-page-${tempId}"]`).click();
+    const renameInput = page.locator('[data-testid="rename-page-input"]');
+    await renameInput.waitFor();
+    await renameInput.fill('Mention scratch');
+    await renameInput.press('Enter');
+    await waitFor(() => nb.listPages().find((candidate) => candidate.id === tempId)?.title === 'Mention scratch', 'temporary mention page was not renamed');
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Mention scratch', 'renamed mention page title did not appear');
+    const tempBlockId = nb.getPage(tempId).blocks[0].id;
+
+    await page.waitForTimeout(350);
+    await page.locator('.endpaper-editor .blk-text').first().click();
+    await page.waitForSelector('.endpaper-editor.ProseMirror-focused');
+    await page.waitForTimeout(150);
+
+    const menu = page.locator('[data-testid="mention-menu"]');
+    await typeSlow('@');
+    await menu.waitFor();
+    expect((await page.locator(`[data-testid="mention-option-page-${tempId}"]`).count()) === 0, 'the current page should be filtered from page suggestions');
+    await page.locator('[data-testid="mention-option-entity-book-hobbit"]').waitFor();
+    await page.keyboard.press('Escape');
+    await waitFor(async () => (await menu.count()) === 0, 'Escape did not dismiss the mention menu');
+    await page.keyboard.press('Backspace');
+    await waitFor(async () => ((await page.locator('.endpaper-editor .blk-text').first().textContent()) ?? '').trim() === '', 'could not clear the dismissed mention query');
+
+    const noMatchQuery = '@zzzz-no-such';
+    await typeSlow(noMatchQuery);
+    await menu.waitFor();
+    await page.locator('[data-testid="mention-menu-empty"]').waitFor();
+    expect((await menu.locator('[data-testid^="mention-option-"]').count()) === 0, 'a nonsense mention query should have no options');
+    await shot('01f-mention-menu-empty.png');
+    await page.keyboard.press('Escape');
+    await waitFor(async () => (await menu.count()) === 0, 'Escape did not dismiss the empty mention menu');
+    for (let index = 0; index < noMatchQuery.length; index += 1) await page.keyboard.press('Backspace');
+    await waitFor(async () => ((await page.locator('.endpaper-editor .blk-text').first().textContent()) ?? '').trim() === '', 'could not clear the empty mention query');
+
+    await typeSlow('Visit @r');
+    await menu.waitFor();
+    const firstPageOption = page.locator('[data-testid="mention-option-page-page-today"]');
+    const readingOption = page.locator('[data-testid="mention-option-page-page-reading"]');
+    await firstPageOption.waitFor();
+    await readingOption.waitFor();
+    expect((await firstPageOption.getAttribute('aria-selected')) === 'true', 'the first page suggestion should start active');
+    expect((await readingOption.getAttribute('aria-selected')) === 'false', 'the second page suggestion should start inactive');
+
+    const menuLayout1024 = await checkLayout(1024, '01f-mention-menu-1024.png');
+    const menuLayout1440 = await checkLayout(1440, '01f-mention-menu-1440.png');
+    expect(Boolean(menuLayout1024.menu && menuLayout1440.menu), 'mention menu was missing during layout checks');
+    await checkLayout(1024, '01f-mention-menu-1024.png');
+
+    await page.keyboard.press('ArrowDown');
+    await waitFor(async () => (await readingOption.getAttribute('aria-selected')) === 'true', 'ArrowDown did not select the Reading list page suggestion');
+    await page.keyboard.press('ArrowUp');
+    await waitFor(async () => (await firstPageOption.getAttribute('aria-selected')) === 'true', 'ArrowUp did not return to the first page suggestion');
+    await page.keyboard.press('ArrowDown');
+    await waitFor(async () => (await readingOption.getAttribute('aria-selected')) === 'true', 'ArrowDown did not move back to the Reading list suggestion');
+    await page.keyboard.press('Enter');
+    await waitFor(async () => (await page.locator('[data-testid="mention-menu"]').count()) === 0, 'Enter did not close the page mention menu');
+
+    const pagePill = page.locator('[data-testid="mention-page-page-reading"]');
+    await pagePill.waitFor();
+    expect((await pagePill.textContent())?.trim() === '@Reading list', 'the page mention pill should show the current page title');
+    await typeSlow(' then @Hobbit');
+    const entityOption = page.locator('[data-testid="mention-option-entity-book-hobbit"]');
+    await entityOption.waitFor();
+    const entityOptionText = (await entityOption.textContent()) ?? '';
+    expect(entityOptionText.includes('Entity') && entityOptionText.includes('#book'), `entity option should show its type and tag: ${entityOptionText}`);
+    await page.keyboard.press('ArrowDown');
+    await waitFor(async () => (await entityOption.getAttribute('aria-selected')) === 'true', 'the entity suggestion should stay active with one match');
+    await page.keyboard.press('Enter');
+    await waitFor(async () => (await page.locator('[data-testid="mention-menu"]').count()) === 0, 'Enter did not close the entity mention menu');
+
+    const entityPill = page.locator('[data-testid="mention-entity-book-hobbit"]');
+    await entityPill.waitFor();
+    expect((await entityPill.textContent())?.trim() === '@The Hobbit', 'the entity mention pill should show the current entity name');
+    expect((await page.locator('.endpaper-editor').textContent())?.includes('@[') === false, 'the editor exposed raw mention tokens');
+    const storedText = 'Visit @[page:page-reading] then @[entity:book-hobbit]';
+    await waitFor(() => nb.getPage(tempId).blocks.find((block) => block.id === tempBlockId)?.text === storedText, 'the DB block text should store both mention tokens');
+    await waitFor(async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved', 'mention block did not finish saving');
+
+    const linksPanel = page.locator('[data-testid="page-links"]');
+    await linksPanel.waitFor();
+    const outgoingPage = page.locator('[data-testid="outgoing-link-page-page-reading"]');
+    const outgoingEntity = page.locator('[data-testid="outgoing-link-entity-book-hobbit"]');
+    await outgoingPage.waitFor();
+    await outgoingEntity.waitFor();
+    const outgoingPageText = (await outgoingPage.textContent()) ?? '';
+    const outgoingEntityText = (await outgoingEntity.textContent()) ?? '';
+    expect(outgoingPageText.includes('@Reading list') && outgoingPageText.includes('Page'), `page outgoing link missing label or kind: ${outgoingPageText}`);
+    expect(outgoingEntityText.includes('@The Hobbit') && outgoingEntityText.includes('Entity'), `entity outgoing link missing label or kind: ${outgoingEntityText}`);
+    expect(!((await linksPanel.textContent()) ?? '').includes('@['), 'the links panel exposed raw mention tokens');
+    const ipcLinks = await page.evaluate((id) => window.endpaper.getPageLinks(id), tempId);
+    expect(
+      ipcLinks.outgoing.length === 2 &&
+        ipcLinks.outgoing.every((link) => link.exists) &&
+        ipcLinks.backlinks.length === 0,
+      `unexpected getPageLinks IPC result: ${JSON.stringify(ipcLinks)}`,
+    );
+
+    const panelLayout1024 = await checkLayout(1024, '01f-page-links-1024.png');
+    const panelLayout1440 = await checkLayout(1440, '01f-page-links-1440.png');
+    expect(Boolean(panelLayout1024.links && panelLayout1440.links), 'page links panel was missing during layout checks');
+    await page.setViewportSize(originalViewport);
+    await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width, 'window did not return to its original width after mention layout checks');
+
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'mention reload did not return to page-today');
+    await page.locator(`[data-testid="page-${tempId}"]`).click();
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Mention scratch', 'the temporary mention page did not reopen after reload');
+    await page.locator('[data-testid="mention-page-page-reading"]').waitFor();
+    await page.locator('[data-testid="mention-entity-book-hobbit"]').waitFor();
+    await linksPanel.waitFor();
+    await outgoingPage.waitFor();
+    expect(nb.getPage(tempId).blocks.find((block) => block.id === tempBlockId)?.text === storedText, 'reloading changed the stored mention tokens');
+
+    await page.locator('[data-testid="mention-page-page-reading"]').click();
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Reading list', 'clicking the page mention did not open Reading list');
+    const backlink = page.locator(`[data-testid="backlink-${tempBlockId}"]`);
+    await backlink.waitFor();
+    const backlinkText = (await backlink.textContent()) ?? '';
+    expect(backlinkText.includes('Mention scratch'), `backlink missing its source page title: ${backlinkText}`);
+    expect(backlinkText.includes('Visit @Reading list then @The Hobbit'), `backlink snippet is not readable: ${backlinkText}`);
+    expect(!backlinkText.includes('@['), 'backlink snippet exposed raw mention tokens');
+    expect(((await linksPanel.textContent()) ?? '').includes('Backlinks'), 'target page links panel should render its Backlinks heading');
+
+    const backlinkLayout1024 = await checkLayout(1024, '01f-backlink-1024.png');
+    const backlinkLayout1440 = await checkLayout(1440, '01f-backlink-1440.png');
+    expect(Boolean(backlinkLayout1024.links && backlinkLayout1440.links), 'backlinks panel was missing during layout checks');
+    await page.setViewportSize(originalViewport);
+    await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width, 'window did not return to its original width after backlink layout checks');
+
+    await backlink.click();
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Mention scratch', 'clicking the backlink did not return to the source page');
+    const sourceBlock = page.locator(`[data-testid="block-${tempBlockId}"]`);
+    await sourceBlock.waitFor();
+    await waitFor(async () => sourceBlock.evaluate((element) => element.classList.contains('search-target')), 'clicking the backlink did not highlight the source block');
+    await waitFor(async () => {
+      const box = await sourceBlock.boundingBox();
+      const height = await page.evaluate(() => window.innerHeight);
+      return Boolean(box && box.y >= 0 && box.y + box.height <= height);
+    }, 'clicking the backlink did not scroll the source block into view');
+
+    await page.locator('[data-testid="mention-entity-book-hobbit"]').click();
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'clicking the entity mention did not open its owning page');
+    expect(nb.getEntity('book-hobbit')?.pageId === 'page-today', 'The Hobbit should be owned by page-today');
+    const ownerBlock = page.locator('[data-testid="block-book-hobbit"]');
+    await ownerBlock.waitFor();
+    await waitFor(async () => ownerBlock.evaluate((element) => element.classList.contains('search-target')), 'the entity mention did not highlight its owning block');
+    await waitFor(async () => {
+      const box = await ownerBlock.boundingBox();
+      const height = await page.evaluate(() => window.innerHeight);
+      return Boolean(box && box.y >= 0 && box.y + box.height <= height);
+    }, 'the entity mention did not scroll its owning block into view');
+
+    await page.locator(`[data-testid="page-${tempId}"]`).click();
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Mention scratch', 'the temporary mention page did not reopen for cleanup');
+    await page.locator(`[data-testid="delete-page-${tempId}"]`).click();
+    await page.locator(`[data-testid="confirm-delete-page-${tempId}"]`).click();
+    await waitFor(() => !nb.listPages().some((candidate) => candidate.id === tempId), 'the temporary mention page was not deleted');
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'deleting the temporary mention page did not fall back to page-today');
+    expect((await page.locator(`[data-testid="page-${tempId}"]`).count()) === 0, 'the deleted temporary page is still in the sidebar');
+    expect(JSON.stringify(nb.listPages()) === pagesBefore, 'deleting the temporary mention page changed the page list or titles');
+    expect(JSON.stringify(nb.getPage('page-today').blocks) === todayBefore, 'the mention check changed page-today blocks after cleanup');
+    expect(JSON.stringify(nb.getPage('page-reading').blocks) === readingBefore, 'the mention check changed page-reading blocks after cleanup');
+    expect(JSON.stringify(nb.listEntities({ limit: 100000 })) === entitiesBefore, 'the mention check changed entities after cleanup');
+    expect(nb.getPageLinks('page-reading').backlinks.length === 0, 'the deleted temporary page left a backlink behind');
+    await waitFor(async () => (await page.locator('[data-testid="page-links-outgoing-empty"]').count()) === 1, 'the links panel did not refresh after deleting the temporary page');
+    await waitFor(async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved', 'save status did not settle after deleting the temporary mention page');
+
+    return {
+      tempPageId: tempId,
+      blockId: tempBlockId,
+      storedText,
+      suggestions: ['page:page-reading (ArrowDown, ArrowUp)', 'entity:book-hobbit'],
+      reloadKeptMentions: true,
+      backlinkFrom: 'Mention scratch',
+      entityOwner: 'page-today',
+      layoutWidths: [1024, 1440],
+      cleanup: 'page list, page blocks, and entities restored',
+    };
+  });
+
   let outlineId = null;
   let childId = null;
   let duneId = null;

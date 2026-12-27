@@ -1,4 +1,4 @@
-import { useContext, useEffect } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useEditor, EditorContent } from '@tiptap/react';
 import { TextSelection } from '@tiptap/pm/state';
 import type { BlockInput, EditorBlock } from '@endpaper/core';
@@ -6,6 +6,19 @@ import { BlockExtension, Doc, TextNode } from './blockExtension';
 import { EditorContext } from './EditorContext';
 import { makeBlockId } from './ids';
 import { appendInlineQuery } from './inlineQuery';
+import {
+  MENTION_MENU_WIDTH,
+  MentionMenu,
+  MentionNode,
+  blockText,
+  detectMentionQuery,
+  inlineMentionContent,
+  insertMention,
+  mentionOptions,
+  type MentionMenuPosition,
+  type MentionMenuState,
+  type MentionOption,
+} from './MentionExtension';
 import { useI18n } from '../i18n';
 
 function emptyBlock(): EditorBlock {
@@ -25,7 +38,12 @@ export function blocksToDoc(blocks: EditorBlock[]) {
         depth: block.depth,
         folded: false,
       },
-      content: block.text ? [{ type: 'text', text: block.text }] : [],
+      content:
+        block.kind === 'query'
+          ? block.text
+            ? [{ type: 'text', text: block.text }]
+            : []
+          : inlineMentionContent(block.text),
     })),
   };
 }
@@ -37,7 +55,7 @@ export function editorToBlocks(editor: any): BlockInput[] {
     blocks.push({
       id: attrs.id,
       kind: attrs.kind,
-      text: node.textContent,
+      text: blockText(node),
       tag: attrs.tag,
       depth: Number(attrs.depth) || 0,
     });
@@ -70,8 +88,42 @@ export function BlockEditor({
 }) {
   const { t } = useI18n();
   const ctx = useContext(EditorContext);
+  const [menu, setMenu] = useState<MentionMenuState | null>(null);
+  const [menuPosition, setMenuPosition] = useState<MentionMenuPosition | null>(null);
+  const menuRef = useRef<MentionMenuState | null>(null);
+  const dismissedKeyRef = useRef<string | null>(null);
+  const ctxRef = useRef(ctx);
+  const keyHandlerRef = useRef<(event: KeyboardEvent) => boolean>(() => false);
+  ctxRef.current = ctx;
+  menuRef.current = menu;
+
+  const syncMentionMenu = (target: any) => {
+    const next = detectMentionQuery(target.state);
+    if (!next) {
+      dismissedKeyRef.current = null;
+      setMenu(null);
+      return;
+    }
+    const key = `${next.from}:${next.query}`;
+    if (dismissedKeyRef.current === key) {
+      setMenu(null);
+      return;
+    }
+    setMenu((previous) => {
+      if (
+        previous &&
+        previous.from === next.from &&
+        previous.to === next.to &&
+        previous.query === next.query
+      ) {
+        return previous;
+      }
+      return { ...next, activeIndex: 0 };
+    });
+  };
+
   const editor = useEditor({
-    extensions: [Doc, TextNode, BlockExtension],
+    extensions: [Doc, TextNode, BlockExtension, MentionNode],
     content: blocksToDoc(initialBlocks),
     editorProps: {
       attributes: {
@@ -79,21 +131,129 @@ export function BlockEditor({
         'aria-label': t('Page editor'),
         spellcheck: 'false',
       },
+      handleKeyDown: (_view, event) => keyHandlerRef.current(event),
     },
     onUpdate: ({ editor }) => {
       onChange(editorToBlocks(editor));
+      syncMentionMenu(editor);
+    },
+    onSelectionUpdate: ({ editor }) => {
+      syncMentionMenu(editor);
     },
   });
+
+  if (editor) {
+    keyHandlerRef.current = (event) => {
+      const current = menuRef.current;
+      if (!current || !editor) return false;
+      const detected = detectMentionQuery(editor.state);
+      if (!detected) return false;
+      const options = mentionOptions(
+        detected.query,
+        ctxRef.current.pages,
+        ctxRef.current.entities,
+        ctxRef.current.activePageId,
+      );
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        dismissedKeyRef.current = `${detected.from}:${detected.query}`;
+        setMenu(null);
+        return true;
+      }
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (options.length === 0) return true;
+        const active = Math.min(Math.max(current.activeIndex, 0), options.length - 1);
+        const delta = event.key === 'ArrowDown' ? 1 : -1;
+        setMenu({ ...detected, activeIndex: (active + delta + options.length) % options.length });
+        return true;
+      }
+      if (event.key === 'Enter') {
+        if (options.length === 0) {
+          setMenu(null);
+          return false;
+        }
+        event.preventDefault();
+        const active = Math.min(Math.max(current.activeIndex, 0), options.length - 1);
+        const option = options[active];
+        if (!option) return true;
+        insertMention(editor, option, detected.from, detected.to);
+        dismissedKeyRef.current = null;
+        setMenu(null);
+        return true;
+      }
+      return false;
+    };
+  }
+
+  const mentionCandidates = menu
+    ? mentionOptions(menu.query, ctx.pages, ctx.entities, ctx.activePageId)
+    : [];
+
+  const chooseMention = (option: MentionOption) => {
+    if (!editor) return;
+    const detected = detectMentionQuery(editor.state);
+    if (!detected) return;
+    insertMention(editor, option, detected.from, detected.to);
+    dismissedKeyRef.current = null;
+    setMenu(null);
+  };
+
+  useLayoutEffect(() => {
+    if (!editor || !menu) {
+      setMenuPosition(null);
+      return;
+    }
+    const update = () => {
+      try {
+        const coords = editor.view.coordsAtPos(menu.to);
+        const width = Math.min(MENTION_MENU_WIDTH, Math.max(220, window.innerWidth - 16));
+        const left = Math.max(8, Math.min(coords.left, window.innerWidth - width - 8));
+        const belowTop = coords.bottom + 6;
+        const spaceBelow = window.innerHeight - belowTop - 8;
+        let top = belowTop;
+        let maxHeight = Math.min(280, Math.max(100, spaceBelow));
+        if (spaceBelow < 140 && coords.top > 280) {
+          maxHeight = Math.min(280, coords.top - 12);
+          top = Math.max(8, coords.top - maxHeight - 6);
+        }
+        setMenuPosition((previous) =>
+          previous &&
+          previous.top === top &&
+          previous.left === left &&
+          previous.width === width &&
+          previous.maxHeight === maxHeight
+            ? previous
+            : { top, left, width, maxHeight },
+        );
+      } catch {
+        setMenuPosition(null);
+      }
+    };
+    update();
+    window.addEventListener('resize', update);
+    window.addEventListener('scroll', update, true);
+    return () => {
+      window.removeEventListener('resize', update);
+      window.removeEventListener('scroll', update, true);
+    };
+  }, [editor, menu?.from, menu?.to]);
 
   useEffect(() => {
     if (!editor) return;
     const handleBlur = () => {
       // Committing the tag on blur is handled by the normalize plugin via this meta flag.
       editor.view.dispatch(editor.state.tr.setMeta('endpaperCommitTags', true));
+      setMenu(null);
+    };
+    const handleFocus = () => {
+      syncMentionMenu(editor);
     };
     editor.on('blur', handleBlur);
+    editor.on('focus', handleFocus);
     return () => {
       editor.off('blur', handleBlur);
+      editor.off('focus', handleFocus);
     };
   }, [editor]);
 
@@ -106,6 +266,19 @@ export function BlockEditor({
   return (
     <>
       <EditorContent editor={editor} />
+      {menu ? (
+        <MentionMenu
+          menu={menu}
+          options={mentionCandidates}
+          position={menuPosition}
+          onChoose={chooseMention}
+          onHover={(index) => {
+            setMenu((previous) =>
+              previous && previous.activeIndex !== index ? { ...previous, activeIndex: index } : previous,
+            );
+          }}
+        />
+      ) : null}
       <div className="add-actions">
         <button type="button" className="add-block-btn" data-testid="add-block" onClick={() => appendBlock(editor)}>
           {t('＋ Add block')}

@@ -55,8 +55,8 @@ const zh: Record<string, string> = {
   'Sync needs attention: {message}': '同步需要注意：{message}',
   'Open Sync': '打开同步',
   'Notebook › {title}': '笔记本 › {title}',
-  'Enter new block · Tab indent · Shift+Tab outdent · type #book or #task at the end of a block to make it an entity':
-    'Enter 新建块 · Tab 缩进 · Shift+Tab 取消缩进 · 在块末尾输入 #book 或 #task 将其变为实体',
+  'Enter new block · Tab indent · Shift+Tab outdent · type #book or #task at the end of a block to make it an entity · type @ to mention a page or entity':
+    'Enter 新建块 · Tab 缩进 · Shift+Tab 取消缩进 · 在块末尾输入 #book 或 #task 将其变为实体 · 输入 @ 可提及页面或实体',
   'Loading page…': '正在加载页面…',
   'Endpaper could not open this notebook': 'Endpaper 无法打开此笔记本',
   'Opening notebook…': '正在打开笔记本…',
@@ -72,6 +72,9 @@ const zh: Record<string, string> = {
   'Exported Markdown and JSON:\n{markdownPath}\n{jsonPath}': '已导出 Markdown 和 JSON：\n{markdownPath}\n{jsonPath}',
   'Export failed: {error}': '导出失败：{error}',
   'Sync conflict: {message}': '同步冲突：{message}',
+  'Could not open link: {error}': '无法打开链接：{error}',
+  'This page no longer exists.': '此页面已不存在。',
+  'This entity no longer exists.': '此实体已不存在。',
 
   // Table and board views
   All: '全部',
@@ -217,6 +220,23 @@ const zh: Record<string, string> = {
   'Open #{tag}': '打开 #{tag}',
   '{label}: {value} of 5': '{label}：{value} / 5',
   'Edit fields': '编辑字段',
+  'Missing page': '缺失页面',
+  'Missing entity': '缺失实体',
+  'Open {label}': '打开 {label}',
+  'Insert @{label}': '插入 @{label}',
+  'Mention suggestions': '提及建议',
+  'No matching pages or entities.': '没有匹配的页面或实体。',
+  'Page links': '页面链接',
+  Links: '链接',
+  'Type @ in a block to mention a page or entity.': '在块中输入 @ 可提及页面或实体。',
+  'Loading links…': '正在加载链接…',
+  'Could not load links: {error}': '无法加载链接：{error}',
+  'Outgoing links': '出链',
+  'No outgoing links yet.': '还没有出链。',
+  Backlinks: '反向链接',
+  'No backlinks yet.': '还没有反向链接。',
+  Missing: '缺失',
+  'Open backlink from {title}': '打开来自 {title} 的反向链接',
 
   // Inline views
   '＋ Inline view': '＋ 内联视图',
