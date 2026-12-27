@@ -37,6 +37,11 @@ import {
 import type {
   Actor,
   BlockInput,
+  BulkDeleteBlockSnapshot,
+  BulkDeleteEntitiesValue,
+  BulkSetTagValue,
+  BulkUpdateFieldValue,
+  BulkWriteResult,
   ConnectionPolicy,
   ConnectionRecord,
   ContentBlockKind,
@@ -1579,6 +1584,216 @@ export class Notebook {
     return this.tx(() => this.applyFieldPatch(entityId, patch, actor, 'applied'));
   }
 
+  private bulkEntityRows(entityIds: unknown): Array<{ id: string; tag: string; fields_json: string; kind: string }> {
+    if (!Array.isArray(entityIds) || entityIds.length === 0) throw new Error('Select at least one entity');
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (const raw of entityIds) {
+      const id = typeof raw === 'string' ? raw : '';
+      if (!id) throw new Error(`Entity not found: ${String(raw ?? '')}`);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      ids.push(id);
+    }
+    const select = this.db.prepare(
+      'SELECT e.id, e.tag, e.fields_json, b.kind FROM entities e JOIN blocks b ON b.id = e.id WHERE e.id = ?',
+    );
+    return ids.map((id) => {
+      const row = select.get(id) as
+        | { id: string; tag: string; fields_json: string; kind: string }
+        | undefined;
+      if (!row) throw new Error(`Entity not found: ${id}`);
+      return row;
+    });
+  }
+
+  /**
+   * Set one editable source field on a single-tag selection in one op. The
+   * value is validated once against the shared schema and relation targets use
+   * the same rules as updateEntityFields. Entities already holding the value
+   * are skipped. Undo restores each entity's old value.
+   */
+  bulkUpdateField(entityIds: string[], fieldKey: string, value: unknown, actor: Actor = HUMAN): BulkWriteResult {
+    return this.tx(() => {
+      const rows = this.bulkEntityRows(entityIds);
+      const tagName = rows[0].tag;
+      if (!rows.every((row) => row.tag === tagName)) {
+        throw new Error('Bulk field edits need entities that share one tag');
+      }
+      const tag = this.getTagOrThrow(tagName);
+      const def = tag.fields.find((field) => field.key === fieldKey);
+      if (!def) throw new Error(`Unknown field "${fieldKey}" for tag #${tagName}`);
+      if (isComputedField(def)) throw new Error(`Field "${fieldKey}" is computed and read-only`);
+      const clean = coerceFieldValue(def, value);
+      if (def.type === 'relation') this.assertRelationTarget(def, clean);
+
+      const oldValues: Record<string, unknown> = {};
+      const newValues: Record<string, unknown> = {};
+      const changedIds: string[] = [];
+      for (const row of rows) {
+        const fields = parseJson<Record<string, unknown>>(row.fields_json) ?? {};
+        const oldValue = fields[fieldKey] ?? null;
+        if (sameJson(oldValue, clean)) continue;
+        changedIds.push(row.id);
+        oldValues[row.id] = oldValue;
+        newValues[row.id] = clean;
+      }
+      if (changedIds.length === 0) return { changed: 0, opIds: [] };
+
+      const oldValue: BulkUpdateFieldValue = { tag: tagName, fieldKey, entityIds: changedIds, values: oldValues };
+      const newValue: BulkUpdateFieldValue = { tag: tagName, fieldKey, entityIds: changedIds, values: newValues };
+      const opId = this.insertOp({
+        actor,
+        action: 'bulk_update_field',
+        targetTable: 'entities',
+        targetId: changedIds[0],
+        field: fieldKey,
+        oldValue,
+        newValue,
+        status: 'applied',
+        batchId: randomUUID(),
+      });
+      this.applyDirection(
+        {
+          action: 'bulk_update_field',
+          targetTable: 'entities',
+          targetId: changedIds[0],
+          field: fieldKey,
+          oldValue,
+          newValue,
+        },
+        'forward',
+      );
+      return { changed: changedIds.length, opIds: [opId] };
+    });
+  }
+
+  /**
+   * Retag or untag a selection in one op. Each entity's new field map follows
+   * fieldsForTagChange, so compatible values survive and incompatible ones take
+   * the new schema default. An unknown tag is created with ensureTag. Undo
+   * restores every old tag and exact old field map.
+   */
+  bulkSetTag(entityIds: string[], newTag: string | null, actor: Actor = HUMAN): BulkWriteResult {
+    return this.tx(() => {
+      const rows = this.bulkEntityRows(entityIds);
+      if (newTag !== null && typeof newTag !== 'string') throw new Error('Tag name is required');
+      const nextTag = newTag === null ? null : normalizeTagName(newTag);
+      const pending = rows.filter((row) => row.tag !== nextTag);
+      if (pending.length === 0) return { changed: 0, opIds: [] };
+      if (nextTag) this.ensureTag(nextTag);
+
+      const oldChanges: BulkSetTagValue['changes'] = [];
+      const newChanges: BulkSetTagValue['changes'] = [];
+      for (const row of pending) {
+        const { oldValue, newValue } = this.tagChangeValues(row.id, row.tag, nextTag);
+        oldChanges.push({ id: row.id, tag: oldValue.tag, fields: oldValue.fields });
+        newChanges.push({ id: row.id, tag: newValue.tag, fields: newValue.fields });
+      }
+      const oldValue: BulkSetTagValue = { newTag: nextTag, changes: oldChanges };
+      const newValue: BulkSetTagValue = { newTag: nextTag, changes: newChanges };
+      const opId = this.insertOp({
+        actor,
+        action: 'bulk_set_tag',
+        targetTable: 'blocks',
+        targetId: pending[0].id,
+        field: 'tag',
+        oldValue,
+        newValue,
+        status: 'applied',
+        batchId: randomUUID(),
+      });
+      this.applyDirection(
+        {
+          action: 'bulk_set_tag',
+          targetTable: 'blocks',
+          targetId: pending[0].id,
+          field: 'tag',
+          oldValue,
+          newValue,
+        },
+        'forward',
+      );
+      return { changed: pending.length, opIds: [opId] };
+    });
+  }
+
+  /**
+   * Delete the selected tagged blocks and every descendant in their subtrees.
+   * The op snapshot holds the full block tree and entity rows in parent-before-
+   * child order so one undo restores them. Overlapping selections are deduped.
+   */
+  bulkDeleteEntities(entityIds: string[], actor: Actor = HUMAN): BulkWriteResult {
+    return this.tx(() => {
+      const rows = this.bulkEntityRows(entityIds);
+      const selected = new Set(rows.map((row) => row.id));
+      const all = this.loadAllBlocks();
+      const children = this.childrenMap(all);
+      const isUnderSelected = (id: string): boolean => {
+        const seen = new Set<string>([id]);
+        let current = all.get(id)?.parent_id ?? null;
+        while (current) {
+          if (selected.has(current)) return true;
+          if (seen.has(current)) return false;
+          seen.add(current);
+          current = all.get(current)?.parent_id ?? null;
+        }
+        return false;
+      };
+      const roots = rows.map((row) => row.id).filter((id) => !isUnderSelected(id));
+      if (roots.length === 0) throw new Error('Could not resolve the selected blocks');
+      const ordered: BlockRow[] = [];
+      const visited = new Set<string>();
+      const walk = (id: string) => {
+        if (visited.has(id)) return;
+        const row = all.get(id);
+        if (!row) return;
+        visited.add(id);
+        ordered.push(row);
+        for (const child of children.get(id) ?? []) walk(child.id);
+      };
+      for (const root of roots) walk(root);
+
+      const blocks = ordered.map((row) => this.blockSnapshot(row.id) as unknown as BulkDeleteBlockSnapshot);
+      const entityQuery = this.db.prepare('SELECT id, tag, fields_json FROM entities WHERE id = ?');
+      const entities = ordered.flatMap((row) => {
+        const entity = entityQuery.get(row.id) as { id: string; tag: string; fields_json: string } | undefined;
+        if (!entity) return [];
+        return [
+          {
+            id: entity.id,
+            tag: entity.tag,
+            fields: parseJson<Record<string, unknown>>(entity.fields_json) ?? {},
+          },
+        ];
+      });
+      const oldValue: BulkDeleteEntitiesValue = { roots, blocks, entities };
+      const opId = this.insertOp({
+        actor,
+        action: 'bulk_delete_entities',
+        targetTable: 'blocks',
+        targetId: roots[0],
+        field: null,
+        oldValue,
+        newValue: null,
+        status: 'applied',
+        batchId: randomUUID(),
+      });
+      this.applyDirection(
+        {
+          action: 'bulk_delete_entities',
+          targetTable: 'blocks',
+          targetId: roots[0],
+          field: null,
+          oldValue,
+          newValue: null,
+        },
+        'forward',
+      );
+      return { changed: blocks.length, opIds: [opId] };
+    });
+  }
+
   /* ------------------------------------------------------------------ */
   /* connections and agent writes                                        */
   /* ------------------------------------------------------------------ */
@@ -1860,6 +2075,29 @@ export class Notebook {
         if (before?.icon !== after?.icon) changes.push(`icon from ${before?.icon ?? '?'} to ${after?.icon ?? '?'}`);
         if (before?.color !== after?.color) changes.push(`color from ${before?.color ?? '?'} to ${after?.color ?? '?'}`);
         return `${actor} changed #${row.target_id} ${changes.join(' and ') || 'appearance'}`;
+      }
+      case 'bulk_update_field': {
+        const payload = (newValue ?? oldValue) as BulkUpdateFieldValue | null;
+        const ids = payload?.entityIds ?? [];
+        const def = payload?.tag ? tags.get(payload.tag)?.fields.find((field) => field.key === payload.fieldKey) : undefined;
+        const label = def?.label ?? payload?.fieldKey ?? row.field ?? 'field';
+        const shown = payload && ids.length > 0 ? payload.values?.[ids[0]] : undefined;
+        return `${actor} set ${label} to ${formatValue(shown)} on ${ids.length} ${ids.length === 1 ? 'entity' : 'entities'}`;
+      }
+      case 'bulk_set_tag': {
+        const payload = newValue as BulkSetTagValue | null;
+        const count = payload?.changes?.length ?? 0;
+        const noun = count === 1 ? 'entity' : 'entities';
+        if (payload?.newTag) return `${actor} set the tag of ${count} ${noun} to #${payload.newTag}`;
+        return `${actor} removed the tag from ${count} ${noun}`;
+      }
+      case 'bulk_delete_entities': {
+        const snapshot = oldValue as BulkDeleteEntitiesValue | null;
+        const entityCount = snapshot?.entities?.length ?? 0;
+        const blockCount = snapshot?.blocks?.length ?? 0;
+        return `${actor} deleted ${entityCount} ${entityCount === 1 ? 'entity' : 'entities'} and ${blockCount} ${
+          blockCount === 1 ? 'block' : 'blocks'
+        }`;
       }
       default:
         return `${actor} changed ${row.target_id}`;
@@ -2175,6 +2413,78 @@ export class Notebook {
         }
         const result = this.db.prepare('UPDATE tags SET icon = ?, color = ? WHERE name = ?').run(meta.icon, meta.color, op.targetId);
         if (Number(result.changes) === 0) throw new Error(`Tag not found: #${op.targetId}`);
+        break;
+      }
+      case 'bulk_update_field': {
+        const payload = value as BulkUpdateFieldValue | null;
+        if (!payload || typeof payload.fieldKey !== 'string' || !Array.isArray(payload.entityIds) || !payload.values) {
+          throw new Error('Invalid bulk field change');
+        }
+        for (const entityId of payload.entityIds) {
+          const row = this.db.prepare('SELECT tag, fields_json FROM entities WHERE id = ?').get(entityId) as
+            | { tag: string; fields_json: string }
+            | undefined;
+          if (!row) throw new Error(`Entity not found: ${entityId}`);
+          const fields = parseJson<Record<string, unknown>>(row.fields_json) ?? {};
+          fields[payload.fieldKey] = payload.values[entityId];
+          this.db.prepare('UPDATE entities SET fields_json = ? WHERE id = ?').run(JSON.stringify(fields), entityId);
+        }
+        break;
+      }
+      case 'bulk_set_tag': {
+        const payload = value as BulkSetTagValue | null;
+        if (!payload || !Array.isArray(payload.changes)) throw new Error('Invalid bulk tag change');
+        for (const change of payload.changes) {
+          const block = this.db.prepare('SELECT id FROM blocks WHERE id = ?').get(change.id) as { id: string } | undefined;
+          if (!block) throw new Error(`Block not found: ${change.id}`);
+          if (change.tag) {
+            this.ensureTag(change.tag);
+            this.db.prepare('UPDATE blocks SET tag = ? WHERE id = ?').run(change.tag, change.id);
+            const fields = withoutComputedFields(
+              this.getTagOrThrow(change.tag),
+              change.fields ?? defaultFieldsFor(this.getTagOrThrow(change.tag)),
+            );
+            const fieldsJson = JSON.stringify(fields);
+            const existing = this.db.prepare('SELECT id FROM entities WHERE id = ?').get(change.id) as { id: string } | undefined;
+            if (existing) {
+              this.db.prepare('UPDATE entities SET tag = ?, fields_json = ? WHERE id = ?').run(change.tag, fieldsJson, change.id);
+            } else {
+              this.db
+                .prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
+                .run(change.id, change.tag, fieldsJson);
+            }
+          } else {
+            this.db.prepare('UPDATE blocks SET tag = NULL WHERE id = ?').run(change.id);
+            this.db.prepare('DELETE FROM entities WHERE id = ?').run(change.id);
+          }
+        }
+        break;
+      }
+      case 'bulk_delete_entities': {
+        if (direction === 'forward') {
+          const snapshot = op.oldValue as BulkDeleteEntitiesValue | null;
+          if (!snapshot || !Array.isArray(snapshot.blocks)) throw new Error('Invalid bulk delete snapshot');
+          for (const block of [...snapshot.blocks].reverse()) {
+            this.db.prepare('DELETE FROM blocks WHERE id = ?').run(block.id);
+          }
+        } else {
+          const snapshot = op.oldValue as BulkDeleteEntitiesValue | null;
+          if (!snapshot || !Array.isArray(snapshot.blocks) || !Array.isArray(snapshot.entities)) {
+            throw new Error('Invalid bulk delete snapshot');
+          }
+          for (const block of snapshot.blocks) {
+            if (block.tag) this.ensureTag(block.tag);
+            this.db
+              .prepare('INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)')
+              .run(block.id, block.parentId, block.position, block.kind, block.text, block.tag);
+          }
+          for (const entity of snapshot.entities) {
+            const tag = this.getTagOrThrow(entity.tag);
+            this.db
+              .prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
+              .run(entity.id, entity.tag, JSON.stringify(withoutComputedFields(tag, entity.fields ?? {})));
+          }
+        }
         break;
       }
       default:

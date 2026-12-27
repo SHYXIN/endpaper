@@ -180,7 +180,56 @@ export type OpAction =
   | 'update_tag_schema'
   | 'rename_tag'
   | 'delete_tag'
-  | 'update_tag_meta';
+  | 'update_tag_meta'
+  | 'bulk_update_field'
+  | 'bulk_set_tag'
+  | 'bulk_delete_entities';
+
+/** Old and new values of one bulk field op, keyed by entity id. */
+export interface BulkUpdateFieldValue {
+  tag: string;
+  fieldKey: string;
+  /** Only the entities whose value changed. */
+  entityIds: string[];
+  values: Record<string, unknown>;
+}
+
+/** One entity's tag and stored source fields on one side of a bulk retag. */
+export interface BulkSetTagChange {
+  id: string;
+  tag: string | null;
+  fields: Record<string, unknown> | null;
+}
+
+export interface BulkSetTagValue {
+  /** The tag the bulk action targets. Null means No tag. */
+  newTag: string | null;
+  changes: BulkSetTagChange[];
+}
+
+export interface BulkDeleteBlockSnapshot {
+  id: string;
+  parentId: string | null;
+  position: number;
+  kind: string;
+  text: string;
+  tag: string | null;
+  fields?: Record<string, unknown>;
+}
+
+/** Full deleted subtrees, in parent-before-child order. */
+export interface BulkDeleteEntitiesValue {
+  /** Selected ids that are not descendants of another selected id. */
+  roots: string[];
+  blocks: BulkDeleteBlockSnapshot[];
+  entities: Array<{ id: string; tag: string; fields: Record<string, unknown> }>;
+}
+
+export interface BulkWriteResult {
+  /** Updated entities, retagged entities, or deleted blocks, depending on the call. */
+  changed: number;
+  opIds: number[];
+}
 
 export type OpStatus = 'applied' | 'pending' | 'rejected' | 'reverted';
 

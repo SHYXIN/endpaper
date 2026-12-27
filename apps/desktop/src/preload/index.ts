@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
   BlockInput,
+  BulkWriteResult,
   ConnectionPolicy,
   CsvImportInput,
   ExportResult,
@@ -62,6 +63,16 @@ const api = {
     ipcRenderer.invoke('endpaper:updateEntityFields', entityId, patch),
   setBlockTag: (blockId: string, newTag: string | null): Promise<{ state: NotebookState }> =>
     ipcRenderer.invoke('endpaper:setBlockTag', blockId, newTag),
+  bulkUpdateField: (
+    entityIds: string[],
+    fieldKey: string,
+    value: unknown,
+  ): Promise<{ state: NotebookState; result: BulkWriteResult }> =>
+    ipcRenderer.invoke('endpaper:bulkUpdateField', entityIds, fieldKey, value),
+  bulkSetTag: (entityIds: string[], newTag: string | null): Promise<{ state: NotebookState; result: BulkWriteResult }> =>
+    ipcRenderer.invoke('endpaper:bulkSetTag', entityIds, newTag),
+  bulkDeleteEntities: (entityIds: string[]): Promise<{ state: NotebookState; result: BulkWriteResult }> =>
+    ipcRenderer.invoke('endpaper:bulkDeleteEntities', entityIds),
   createPage: (title: string, parentPageId?: string | null): Promise<{ state: NotebookState; page: PagePayload }> =>
     ipcRenderer.invoke('endpaper:createPage', title, parentPageId ?? null),
   renamePage: (pageId: string, title: string): Promise<{ state: NotebookState; page: PagePayload }> =>

@@ -138,6 +138,15 @@ const zh: Record<string, string> = {
   'Delete view {name}': '删除视图 {name}',
   'Could not update saved views on this device.': '无法在此设备上更新已保存的视图。',
   'Enter a view name of 1 to {max} characters.': '请输入 1 到 {max} 个字符的视图名称。',
+  'Bulk actions': '批量操作',
+  Field: '字段',
+  'Bulk edit field': '批量编辑字段',
+  'Bulk field value': '批量字段值',
+  'Bulk edit tag': '批量编辑标签',
+  'Apply to selected': '应用到所选',
+  'Delete selected entities': '删除所选实体',
+  'Select {name}': '选择 {name}',
+  'Select all filtered entities': '选择所有筛选结果',
 
   // Connections
   'Agent access': '代理访问',

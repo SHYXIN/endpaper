@@ -566,6 +566,27 @@ export function App() {
     [applyState, reconcileTagSelection, reloadPage, refreshTrash],
   );
 
+  const handleBulkUpdateField = useCallback(
+    async (entityIds: string[], fieldKey: string, value: unknown) => {
+      await afterOpChange(await window.endpaper.bulkUpdateField(entityIds, fieldKey, value));
+    },
+    [afterOpChange],
+  );
+
+  const handleBulkSetTag = useCallback(
+    async (entityIds: string[], newTag: string | null) => {
+      await afterOpChange(await window.endpaper.bulkSetTag(entityIds, newTag));
+    },
+    [afterOpChange],
+  );
+
+  const handleBulkDelete = useCallback(
+    async (entityIds: string[]) => {
+      await afterOpChange(await window.endpaper.bulkDeleteEntities(entityIds));
+    },
+    [afterOpChange],
+  );
+
   const handleRenameTag = useCallback(
     async (oldName: string, newName: string): Promise<TagSchema> => {
       const res = await window.endpaper.renameTag(oldName, newName);
@@ -1312,12 +1333,16 @@ export function App() {
                 notebookPath={state.path}
                 entities={activeEntities}
                 schema={activeSchema}
+                tags={state.tags}
                 entityLookup={entityMap}
                 onOpenEntity={(entityId) => setDialogEntityId(entityId)}
                 onOpenTagSettings={() => setTagSettingsTag(activeSchema.name)}
                 onPatchField={async (entityId, field, value) => {
                   await patchEntity(entityId, { [field]: value });
                 }}
+                onBulkUpdateField={handleBulkUpdateField}
+                onBulkSetTag={handleBulkSetTag}
+                onBulkDelete={handleBulkDelete}
                 onError={(message) => showToast(t('Update failed: {error}', { error: message }))}
               />
             </div>

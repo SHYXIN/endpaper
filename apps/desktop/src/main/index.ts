@@ -115,6 +115,18 @@ function registerIpc(): void {
     nb().setBlockTag(blockId, newTag ?? null);
     return { state: nb().getState() };
   });
+  ipcMain.handle('endpaper:bulkUpdateField', (_event, entityIds: string[], fieldKey: string, value: unknown) => {
+    const result = nb().bulkUpdateField(entityIds, fieldKey, value);
+    return { state: nb().getState(), result };
+  });
+  ipcMain.handle('endpaper:bulkSetTag', (_event, entityIds: string[], newTag: string | null) => {
+    const result = nb().bulkSetTag(entityIds, newTag ?? null);
+    return { state: nb().getState(), result };
+  });
+  ipcMain.handle('endpaper:bulkDeleteEntities', (_event, entityIds: string[]) => {
+    const result = nb().bulkDeleteEntities(entityIds);
+    return { state: nb().getState(), result };
+  });
   ipcMain.handle('endpaper:createPage', (_event, title: string, parentPageId?: string | null) => {
     const page = nb().createPage(title, parentPageId ?? null);
     return { state: nb().getState(), page: nb().getPage(page.id) };

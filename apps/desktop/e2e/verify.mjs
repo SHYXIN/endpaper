@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { Notebook } from '@endpaper/core';
+import { Notebook, fieldsForTagChange } from '@endpaper/core';
 import { _electron as electron } from 'playwright';
 
 const require = createRequire(import.meta.url);
@@ -4872,6 +4872,389 @@ try {
       },
       layoutWidths: [1024, 1440],
       cleanup: 'imported pages deleted and purged; pages, page-today blocks, entities, tag schemas and trash restored',
+    };
+  });
+
+  await step('criterion 4h: bulk editing changes fields, retags and deletes selected table rows in one op each and one History undo restores the batch', async () => {
+    expect((await page.locator('[data-testid="document-view"]').count()) === 1, 'bulk editing check should start in document view');
+    expect(
+      (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'bulk editing check should start on page-today',
+    );
+    const originalViewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+    const baselinePages = JSON.stringify(nb.listPages());
+    const baselineToday = JSON.stringify(nb.getPage('page-today').blocks);
+    const baselineEntities = JSON.stringify(nb.listEntities({ limit: 100000 }));
+    const baselineTags = JSON.stringify(nb.listTags());
+    const baselineTrash = JSON.stringify(nb.listTrash());
+    const baselineList = JSON.parse(baselineEntities);
+    const baselineOpMax = Number(raw.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM op_log').get().id);
+    const selectedIds = ['book-hobbit', 'book-secret-garden'];
+    const childId = 'b-hobbit-note';
+    const before = Object.fromEntries(selectedIds.map((id) => [id, readEntity(id)]));
+    expect(Boolean(before['book-hobbit'] && before['book-secret-garden']), 'bulk editing needs two stable #book entities');
+    expect(selectedIds.every((id) => before[id].tag === 'book'), 'bulk editing entities should be #book');
+    const bookSchemaBefore = nb.getTag('book');
+    const sparkSchema = nb.getTag('spark');
+    expect(Boolean(bookSchemaBefore && sparkSchema), 'bulk editing baseline tags are missing');
+    const expectedSparkFields = Object.fromEntries(
+      selectedIds.map((id) => [id, fieldsForTagChange(before[id].fields, bookSchemaBefore, sparkSchema)]),
+    );
+    const maxOp = () => Number(raw.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM op_log').get().id);
+    const addedOps = (afterId) =>
+      raw.prepare('SELECT id, action, status, old_value, new_value, revert_of FROM op_log WHERE id > ? ORDER BY id').all(afterId);
+
+    await page.locator('[data-testid="side-tag-book"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    const bookCount = nb.listEntities({ tag: 'book', limit: 100000 }).length;
+    await waitFor(
+      async () => (await page.locator('#bookTable tbody tr').count()) === bookCount,
+      'bulk editing did not open the full #book table',
+    );
+    for (const id of selectedIds) {
+      expect((await page.locator(`[data-testid="select-entity-${id}"]`).count()) === 1, `row checkbox missing for ${id}`);
+    }
+    await shot('04h-bulk-table.png');
+
+    // Header select-all covers the currently filtered rows; unchecking it clears them again.
+    await page.locator('[data-testid="select-all-entities"]').check();
+    await waitFor(
+      async () => ((await page.locator('[data-testid="bulk-count"]').textContent()) ?? '').trim() === `${bookCount} selected`,
+      'select-all did not select every filtered row',
+    );
+    await page.locator('[data-testid="select-all-entities"]').uncheck();
+    await waitFor(
+      async () => (await page.locator('[data-testid="bulk-bar"]').count()) === 0,
+      'clearing select-all did not hide the bulk bar',
+    );
+
+    for (const id of selectedIds) await page.locator(`[data-testid="select-entity-${id}"]`).check();
+    await page.waitForSelector('[data-testid="bulk-bar"]');
+    await waitFor(
+      async () => ((await page.locator('[data-testid="bulk-count"]').textContent()) ?? '').trim() === '2 selected',
+      'bulk count did not report the two selected entities',
+    );
+    const selectAllState = await page.locator('[data-testid="select-all-entities"]').evaluate((element) => ({
+      checked: element.checked,
+      indeterminate: element.indeterminate,
+    }));
+    expect(
+      !selectAllState.checked && selectAllState.indeterminate,
+      `partial selection should make select-all indeterminate: ${JSON.stringify(selectAllState)}`,
+    );
+
+    for (const width of [1024, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await waitFor(
+        async () => (await page.evaluate(() => window.innerWidth)) === width,
+        `window did not resize to ${width}px for bulk controls`,
+      );
+      await page.waitForTimeout(120);
+      const metrics = await page.evaluate(() => {
+        const bar = document.querySelector('[data-testid="bulk-bar"]');
+        const rect = bar ? bar.getBoundingClientRect() : null;
+        return {
+          innerWidth: window.innerWidth,
+          docScroll: document.documentElement.scrollWidth,
+          bar: rect ? { left: rect.left, right: rect.right } : null,
+        };
+      });
+      expect(metrics.docScroll <= width + 1, `bulk controls scroll the page sideways at ${width}px: ${JSON.stringify(metrics)}`);
+      expect(
+        metrics.bar && metrics.bar.left >= -1 && metrics.bar.right <= width + 1,
+        `bulk bar leaves the viewport at ${width}px: ${JSON.stringify(metrics.bar)}`,
+      );
+      for (const testId of [
+        'bulk-field-select',
+        'bulk-field-value',
+        'bulk-apply-field',
+        'bulk-tag-select',
+        'bulk-apply-tag',
+        'bulk-delete',
+        'bulk-clear',
+      ]) {
+        expect(await page.locator(`[data-testid="${testId}"]`).isVisible(), `bulk control ${testId} is not visible at ${width}px`);
+      }
+      await shot(`04h-bulk-controls-${width}.png`);
+    }
+    await page.setViewportSize(originalViewport);
+    await waitFor(
+      async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width,
+      'window did not return to its original width after bulk layout checks',
+    );
+
+    // One field change for the selected rows.
+    const beforeFieldOp = maxOp();
+    await page.locator('[data-testid="bulk-field-select"]').selectOption('status');
+    await waitFor(
+      async () => (await page.locator('[data-testid="bulk-field-value"]').evaluate((element) => element.tagName)) === 'SELECT',
+      'choosing a choice field did not render a select for its bulk value',
+    );
+    await page.locator('[data-testid="bulk-field-value"]').selectOption('Reading');
+    await page.locator('[data-testid="bulk-apply-field"]').click();
+    await waitFor(
+      () => selectedIds.every((id) => readEntity(id)?.fields.status === 'Reading'),
+      'bulk field edit did not save both selected rows',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="bulk-bar"]').count()) === 0,
+      'bulk selection was not cleared after the field action',
+    );
+    const fieldOps = addedOps(beforeFieldOp);
+    expect(
+      fieldOps.length === 1 && fieldOps[0].action === 'bulk_update_field',
+      `bulk field action should add exactly one op: ${JSON.stringify(fieldOps)}`,
+    );
+    expect(fieldOps[0].status === 'applied' && fieldOps[0].revert_of === null, 'bulk field op status mismatch');
+    const fieldOpId = fieldOps[0].id;
+    const fieldOp = nb.getOp(fieldOpId);
+    expect(fieldOp.summary === 'You set Status to "Reading" on 2 entities', `bulk field summary=${fieldOp.summary}`);
+    expect(
+      JSON.stringify(fieldOp.oldValue.entityIds) === JSON.stringify(selectedIds) &&
+        fieldOp.oldValue.values['book-hobbit'] === before['book-hobbit'].fields.status &&
+        fieldOp.newValue.values['book-secret-garden'] === 'Reading',
+      `bulk field payload mismatch: ${JSON.stringify(fieldOp.oldValue)} -> ${JSON.stringify(fieldOp.newValue)}`,
+    );
+    const afterFieldList = nb.listEntities({ limit: 100000 });
+    expect(afterFieldList.length === baselineList.length, 'bulk field edit changed the entity count');
+    for (const entity of afterFieldList) {
+      const was = baselineList.find((candidate) => candidate.id === entity.id);
+      expect(Boolean(was), `bulk field edit changed the entity set: ${entity.id}`);
+      const expectedFields = selectedIds.includes(entity.id) ? { ...was.fields, status: 'Reading' } : was.fields;
+      expect(
+        JSON.stringify(entity.fields) === JSON.stringify(expectedFields),
+        `bulk field edit affected the wrong rows or fields for ${entity.id}: ${JSON.stringify(entity.fields)}`,
+      );
+    }
+    for (const id of selectedIds) {
+      await waitFor(
+        async () => (await page.locator(`[data-testid="table-${id}-status"]`).inputValue()) === 'Reading',
+        `bulk field edit did not render in the table row ${id}`,
+      );
+    }
+
+    await page.locator('[data-testid="history-button"]').click();
+    await page.waitForSelector('[data-testid="history-drawer"]');
+    await page.waitForSelector(`[data-testid="op-row-${fieldOpId}"]`);
+    const fieldSummary = (await page.locator(`[data-testid="op-summary-${fieldOpId}"]`).textContent()) ?? '';
+    expect(fieldSummary.includes('You set Status to "Reading" on 2 entities'), `History bulk field summary=${fieldSummary}`);
+    expect((await page.locator(`[data-testid="undo-op-${fieldOpId}"]`).count()) === 1, 'bulk field op should have one History undo button');
+    await page.locator(`[data-testid="undo-op-${fieldOpId}"]`).click();
+    await waitFor(() => nb.getOp(fieldOpId)?.status === 'reverted', 'History undo did not revert the bulk field op');
+    await waitFor(
+      async () => (await page.locator(`[data-testid="op-row-${fieldOpId}"]`).getAttribute('data-status')) === 'reverted',
+      'History row did not show the bulk field op as reverted',
+    );
+    for (const id of selectedIds) {
+      expect(JSON.stringify(readEntity(id)?.fields) === JSON.stringify(before[id].fields), `bulk field undo did not restore ${id}`);
+    }
+    const fieldUndoRow = raw
+      .prepare('SELECT id, action, revert_of FROM op_log WHERE revert_of = ? ORDER BY id DESC LIMIT 1')
+      .get(fieldOpId);
+    expect(
+      Boolean(fieldUndoRow) && fieldUndoRow.revert_of === fieldOpId && fieldUndoRow.action === 'bulk_update_field',
+      'bulk field inverse op shape mismatch',
+    );
+    const fieldUndo = nb.getOp(fieldUndoRow.id);
+    expect(fieldUndo.summary.startsWith(`Undo of #${fieldOpId}:`), `bulk field inverse summary=${fieldUndo.summary}`);
+    await page.locator('[data-testid="history-close"]').click();
+    for (const id of selectedIds) {
+      await waitFor(
+        async () => (await page.locator(`[data-testid="table-${id}-status"]`).inputValue()) === before[id].fields.status,
+        `table did not restore status for ${id} after undo`,
+      );
+    }
+
+    // One tag change for the selected rows, then one undo.
+    for (const id of selectedIds) await page.locator(`[data-testid="select-entity-${id}"]`).check();
+    await page.waitForSelector('[data-testid="bulk-bar"]');
+    const beforeTagOp = maxOp();
+    await page.locator('[data-testid="bulk-tag-select"]').selectOption('spark');
+    await page.locator('[data-testid="bulk-apply-tag"]').click();
+    await waitFor(() => selectedIds.every((id) => readEntity(id)?.tag === 'spark'), 'bulk tag edit did not retag both selected rows');
+    await waitFor(
+      async () => (await page.locator('[data-testid="bulk-bar"]').count()) === 0,
+      'bulk selection was not cleared after the tag action',
+    );
+    const tagOps = addedOps(beforeTagOp);
+    expect(
+      tagOps.length === 1 && tagOps[0].action === 'bulk_set_tag',
+      `bulk tag action should add exactly one op: ${JSON.stringify(tagOps)}`,
+    );
+    const tagOpId = tagOps[0].id;
+    const tagOp = nb.getOp(tagOpId);
+    expect(tagOp.summary === 'You set the tag of 2 entities to #spark', `bulk tag summary=${tagOp.summary}`);
+    for (const id of selectedIds) {
+      expect(
+        JSON.stringify(readEntity(id)?.fields) === JSON.stringify(expectedSparkFields[id]),
+        `bulk tag fields mismatch for ${id}: ${JSON.stringify(readEntity(id)?.fields)}`,
+      );
+      expect((await page.locator(`[data-testid="table-row-${id}"]`).count()) === 0, `retagged row ${id} still shows in the #book table`);
+    }
+    expect(
+      nb.listEntities({ tag: 'spark', limit: 100000 }).some((entity) => entity.id === 'book-hobbit'),
+      'retagged entity is missing from the spark tag',
+    );
+    await page.locator('[data-testid="history-button"]').click();
+    await page.waitForSelector('[data-testid="history-drawer"]');
+    await page.waitForSelector(`[data-testid="op-row-${tagOpId}"]`);
+    await page.locator(`[data-testid="undo-op-${tagOpId}"]`).click();
+    await waitFor(() => nb.getOp(tagOpId)?.status === 'reverted', 'History undo did not revert the bulk tag op');
+    for (const id of selectedIds) {
+      expect(readEntity(id)?.tag === before[id].tag, `bulk tag undo did not restore the tag of ${id}`);
+      expect(JSON.stringify(readEntity(id)?.fields) === JSON.stringify(before[id].fields), `bulk tag undo did not restore the fields of ${id}`);
+    }
+    const tagUndoRow = raw
+      .prepare('SELECT id, action, revert_of FROM op_log WHERE revert_of = ? ORDER BY id DESC LIMIT 1')
+      .get(tagOpId);
+    expect(
+      Boolean(tagUndoRow) && tagUndoRow.revert_of === tagOpId && tagUndoRow.action === 'bulk_set_tag',
+      'bulk tag inverse op shape mismatch',
+    );
+    const tagUndo = nb.getOp(tagUndoRow.id);
+    expect(tagUndo.summary.startsWith(`Undo of #${tagOpId}:`), `bulk tag inverse summary=${tagUndo.summary}`);
+    await page.locator('[data-testid="history-close"]').click();
+    for (const id of selectedIds) {
+      await page.waitForSelector(`[data-testid="table-row-${id}"]`);
+      await waitFor(
+        async () => (await page.locator(`[data-testid="table-${id}-status"]`).inputValue()) === before[id].fields.status,
+        `table did not restore status for ${id} after tag undo`,
+      );
+    }
+
+    // One delete for the selected rows plus descendants, then one undo in document view.
+    for (const id of selectedIds) await page.locator(`[data-testid="select-entity-${id}"]`).check();
+    await page.waitForSelector('[data-testid="bulk-bar"]');
+    const beforeDeleteOp = maxOp();
+    await page.locator('[data-testid="bulk-delete"]').click();
+    await waitFor(() => selectedIds.every((id) => nb.getEntity(id) === null), 'bulk delete did not remove both selected entities');
+    await waitFor(
+      async () => (await page.locator('[data-testid="bulk-bar"]').count()) === 0,
+      'bulk selection was not cleared after delete',
+    );
+    const deleteOps = addedOps(beforeDeleteOp);
+    expect(
+      deleteOps.length === 1 && deleteOps[0].action === 'bulk_delete_entities',
+      `bulk delete should add exactly one op: ${JSON.stringify(deleteOps)}`,
+    );
+    const deleteOpId = deleteOps[0].id;
+    const deleteOp = nb.getOp(deleteOpId);
+    expect(deleteOp.newValue === null, 'bulk delete newValue should be null');
+    expect(deleteOp.summary === 'You deleted 2 entities and 3 blocks', `bulk delete summary=${deleteOp.summary}`);
+    expect(
+      Array.isArray(deleteOp.oldValue.blocks) &&
+        deleteOp.oldValue.blocks.length === 3 &&
+        Array.isArray(deleteOp.oldValue.entities) &&
+        deleteOp.oldValue.entities.length === 2 &&
+        deleteOp.oldValue.entities[0].fields.author === before['book-hobbit'].fields.author,
+      `bulk delete snapshot mismatch: ${JSON.stringify(deleteOp.oldValue)}`,
+    );
+    expect(
+      Number(raw.prepare('SELECT COUNT(*) AS n FROM blocks WHERE id IN (?, ?, ?)').get('book-hobbit', childId, 'book-secret-garden').n) === 0,
+      'bulk delete left selected blocks or their child behind',
+    );
+    expect(
+      Number(raw.prepare('SELECT COUNT(*) AS n FROM entities WHERE id IN (?, ?)').get('book-hobbit', 'book-secret-garden').n) === 0,
+      'bulk delete left entity rows behind',
+    );
+    expect(
+      nb.getEntity('book-left-hand') !== null && nb.getEntity('task-vet') !== null,
+      'bulk delete removed a non-selected sibling or other entity',
+    );
+    expect(nb.getPage('page-today').blocks.some((block) => block.id === 'b-intro'), 'bulk delete removed a non-selected sibling block');
+    expect(nb.getPage('page-reading').blocks.some((block) => block.id === 'book-left-hand'), 'bulk delete changed another page');
+
+    await page.locator('[data-testid="view-doc"]').click();
+    await page.waitForSelector('[data-testid="document-view"]');
+    await waitFor(
+      async () => (await page.locator('[data-testid="block-book-hobbit"]').count()) === 0,
+      'deleted entity block still renders in the document',
+    );
+    expect((await page.locator(`[data-testid="block-${childId}"]`).count()) === 0, 'deleted entity child block still renders in the document');
+    expect((await page.locator('[data-testid="block-book-secret-garden"]').count()) === 0, 'second deleted entity block still renders in the document');
+    expect((await page.locator('[data-testid="block-b-intro"]').count()) === 1, 'bulk delete removed an unrelated document block');
+    await shot('04h-bulk-deleted.png');
+
+    await page.locator('[data-testid="history-button"]').click();
+    await page.waitForSelector('[data-testid="history-drawer"]');
+    await page.waitForSelector(`[data-testid="op-row-${deleteOpId}"]`);
+    const deleteSummary = (await page.locator(`[data-testid="op-summary-${deleteOpId}"]`).textContent()) ?? '';
+    expect(deleteSummary.includes('You deleted 2 entities and 3 blocks'), `History bulk delete summary=${deleteSummary}`);
+    expect((await page.locator(`[data-testid="undo-op-${deleteOpId}"]`).count()) === 1, 'bulk delete op should have one History undo button');
+    await page.locator(`[data-testid="undo-op-${deleteOpId}"]`).click();
+    await waitFor(
+      () => nb.getEntity('book-hobbit') !== null && nb.getEntity('book-secret-garden') !== null,
+      'History undo did not restore the deleted entities',
+    );
+    await waitFor(
+      async () =>
+        (await page.locator('[data-testid="block-book-hobbit"]').count()) === 1 &&
+        (await page.locator(`[data-testid="block-${childId}"]`).count()) === 1 &&
+        (await page.locator('[data-testid="block-book-secret-garden"]').count()) === 1,
+      'History undo did not restore the deleted blocks and child into the document',
+    );
+    await waitFor(
+      async () =>
+        (await page.locator('[data-testid="chip-book-hobbit-status"]').textContent())?.trim() === String(before['book-hobbit'].fields.status),
+      'restored document chip did not show the old status',
+    );
+    expect(JSON.stringify(readEntity('book-hobbit')?.fields) === JSON.stringify(before['book-hobbit'].fields), 'bulk delete undo did not restore the entity fields');
+    const deleteUndoRow = raw
+      .prepare('SELECT id, action, revert_of FROM op_log WHERE revert_of = ? ORDER BY id DESC LIMIT 1')
+      .get(deleteOpId);
+    expect(
+      Boolean(deleteUndoRow) && deleteUndoRow.revert_of === deleteOpId && deleteUndoRow.action === 'bulk_delete_entities',
+      'bulk delete inverse op shape mismatch',
+    );
+    const deleteUndo = nb.getOp(deleteUndoRow.id);
+    expect(deleteUndo.summary.startsWith(`Undo of #${deleteOpId}:`), `bulk delete inverse summary=${deleteUndo.summary}`);
+    await page.locator('[data-testid="history-close"]').click();
+
+    // Everything returns to the pre-step baseline, and later checks start in the usual document view.
+    const allNewOps = addedOps(baselineOpMax);
+    expect(
+      allNewOps.length === 6,
+      `bulk editing should leave 3 actions and 3 inverse rows, got ${allNewOps.length}: ${JSON.stringify(allNewOps.map((op) => op.action))}`,
+    );
+    expect(
+      allNewOps.filter((op) => op.revert_of === null && op.action.startsWith('bulk_')).length === 3,
+      'bulk editing did not log exactly one forward op per bulk action',
+    );
+    expect(allNewOps.filter((op) => op.revert_of !== null).length === 3, 'bulk editing did not log one inverse row per undo');
+    expect(JSON.stringify(nb.listPages()) === baselinePages, 'bulk editing changed the page list');
+    expect(JSON.stringify(nb.getPage('page-today').blocks) === baselineToday, 'bulk editing did not restore page-today blocks');
+    expect(JSON.stringify(nb.listEntities({ limit: 100000 })) === baselineEntities, 'bulk editing did not restore entities and fields');
+    expect(JSON.stringify(nb.listTags()) === baselineTags, 'bulk editing changed the tag list');
+    expect(JSON.stringify(nb.listTrash()) === baselineTrash, 'bulk editing changed trash');
+    if ((await page.locator('[data-testid="document-view"]').count()) !== 1) {
+      await page.locator('[data-testid="view-doc"]').click();
+      await page.waitForSelector('[data-testid="document-view"]');
+    }
+    await page.locator('[data-testid="page-page-today"]').click();
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'bulk editing did not leave page-today open',
+    );
+    await waitFor(async () => (await page.locator('[data-testid="document-view"]').count()) === 1, 'bulk editing did not leave document view ready');
+    await waitFor(
+      async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved',
+      'save status did not settle after bulk editing',
+    );
+    await waitFor(
+      async () => (await page.locator('.endpaper-editor .blk').count()) === JSON.parse(baselineToday).length,
+      'page-today editor did not return to its baseline block count after bulk editing',
+    );
+    await shot('04h-bulk-cleanup.png');
+
+    return {
+      editedField: 'status',
+      editedValue: 'Reading',
+      retaggedTo: 'spark',
+      deletedEntityIds: selectedIds,
+      deletedDescendantId: childId,
+      ops: { field: fieldOpId, tag: tagOpId, delete: deleteOpId, totalNew: allNewOps.length },
+      layoutWidths: [1024, 1440],
+      cleanup: 'status, tag and delete undone once each; pages, page-today blocks, entities, tags and trash match the pre-step baseline',
     };
   });
 
