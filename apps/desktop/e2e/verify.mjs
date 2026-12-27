@@ -6760,6 +6760,355 @@ try {
     return evidence;
   });
 
+  await step('web + mobile: /app unlocks an encrypted snapshot in a real browser window at phone and desktop widths (P2-04)', async () => {
+    const webData = path.join(tmp, 'sync-web.sqlite');
+    const server = await startSyncServer(webData, null, ['--accounts']);
+    const notebookId = 'e2e-web-nb';
+    const passphrase = 'web reader passphrase 42';
+    const accountPassword = 'web account password 123';
+    const suffix = Date.now().toString(36);
+    const webPageTitle = `Web field notes ${suffix}`;
+    const webHeading = `Web heading ${suffix}`;
+    const webParagraph = `Web paragraph ${suffix}`;
+    const webBullet = `Web nested bullet ${suffix}`;
+    const webEntityName = `Web guide ${suffix}`;
+    const webAuthor = `Web author ${suffix}`;
+    const webAuthor2 = `Web author updated ${suffix}`;
+    const webTaskText = `Web task ${suffix}`;
+    const webQuote = `Web quote ${suffix}`;
+    const webComment = `Web comment ${suffix}`;
+    const webCall = (pathname, options = {}) => syncApiCall(server.url, pathname, options);
+    let webBook = null;
+    let webChild = null;
+    let webWindowId = null;
+    let evidence = null;
+
+    const setWebSize = async (width, height) => {
+      let requestedWidth = width - 1;
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        await electronApp.evaluate(({ BrowserWindow }, args) => {
+          const win = BrowserWindow.fromId(args.id);
+          if (!win || win.isDestroyed()) throw new Error('web window is gone');
+          win.setContentSize(args.width, args.height);
+        }, { id: webWindowId, width: requestedWidth, height });
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        const current = await webChild.evaluate(() => window.innerWidth);
+        if (current === width) return;
+        requestedWidth -= current - width;
+      }
+      const actual = await webChild.evaluate(() => window.innerWidth);
+      expect(actual === width, `web window did not resize to ${width}: actual ${actual}`);
+    };
+
+    const assertWebLayout = async (width, label) => {
+      const metrics = await webChild.evaluate(() => {
+        const visible = (element) => {
+          const style = getComputedStyle(element);
+          const rect = element.getBoundingClientRect();
+          return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+        };
+        const testElements = Array.from(document.querySelectorAll('[data-testid]')).filter(visible);
+        const outside = Array.from(new Set(testElements.filter((element) => {
+          const rect = element.getBoundingClientRect();
+          return rect.left < -1 || rect.right > window.innerWidth + 1;
+        }).map((element) => element.getAttribute('data-testid'))));
+        const controls = Array.from(document.querySelectorAll('button, input')).filter((element) => visible(element) && !element.disabled);
+        const small = controls.filter((element) => element.getBoundingClientRect().height < 43).map((element) => `${element.getAttribute('data-testid') || element.tagName}:${Math.round(element.getBoundingClientRect().height)}`);
+        return {
+          width: window.innerWidth,
+          documentWidth: document.documentElement.scrollWidth,
+          bodyWidth: document.body.scrollWidth,
+          outside,
+          small,
+        };
+      });
+      expect(metrics.width === width, `${label} viewport width is ${metrics.width}, expected ${width}`);
+      expect(metrics.documentWidth <= width + 1 && metrics.bodyWidth <= width + 1, `${label} has horizontal overflow: ${JSON.stringify(metrics)}`);
+      expect(metrics.outside.length === 0, `${label} has elements outside the viewport: ${metrics.outside.join(', ')}`);
+      expect(metrics.small.length === 0, `${label} has undersized controls: ${metrics.small.join(', ')}`);
+      return metrics;
+    };
+
+    const webText = async (testId) => (await webChild.locator(`[data-testid="${testId}"]`).textContent()) ?? '';
+    const blockText = async (blockId) => (await webChild.locator(`[data-testid="web-block-${blockId}"]`).textContent()) ?? '';
+
+    try {
+      const register = await webCall('/api/register', { method: 'POST', body: { username: 'e2e-web-owner', password: accountPassword } });
+      expect(register.status === 201 && register.body?.token, `web owner registration failed: ${register.text}`);
+      const owner = register.body;
+      const claim = await webCall(`/api/notebooks/${notebookId}/claim`, { method: 'POST', token: owner.token });
+      expect(claim.status === 201 && claim.body.role === 'owner', `web owner claim failed: ${claim.text}`);
+
+      webBook = Notebook.open(path.join(tmp, 'WebNotebook.sqlite'));
+      const seedPage = webBook.createPage(webPageTitle);
+      webBook.savePage(seedPage.id, [
+        { id: 'web-heading', kind: 'heading', text: webHeading, tag: null, depth: 0 },
+        { id: 'web-paragraph', kind: 'paragraph', text: webParagraph, tag: null, depth: 0 },
+        { id: 'web-bullet', kind: 'bullet', text: webBullet, tag: null, depth: 1 },
+        { id: 'web-book', kind: 'bullet', text: webEntityName, tag: 'book', depth: 0 },
+        { id: 'web-task', kind: 'task', text: webTaskText, tag: 'task', depth: 0 },
+        { id: 'web-quote', kind: 'quote', text: webQuote, tag: null, depth: 0 },
+        { id: 'web-code', kind: 'code', text: 'const webAnswer = 42;\nconsole.log(webAnswer);', tag: null, depth: 0 },
+        { id: 'web-divider', kind: 'divider', text: '', tag: null, depth: 0 },
+        { id: 'web-query', kind: 'query', text: JSON.stringify({ version: 1, tag: 'book', filter: 'guide', sort: 'name', direction: 'asc', limit: 10 }), tag: null, depth: 0 },
+        { id: 'web-attachment', kind: 'attachment', text: JSON.stringify({ version: 1, fileName: 'web-guide.txt', mimeType: 'text/plain', data: Buffer.from('web attachment bytes').toString('base64') }), tag: null, depth: 0 },
+      ]);
+      expect(webBook.updateEntityFields('web-book', { author: webAuthor, status: 'Reading', rating: 4 }).status === 'applied', 'web seed entity fields did not apply');
+      expect(webBook.updateEntityFields('web-task', { status: 'Done' }).status === 'applied', 'web task status did not apply');
+      const webCommentRecord = webBook.addComment(seedPage.id, webComment, 'Web Tester');
+      webBook.configureSync({ serverUrl: server.url, notebookId, passphrase, token: owner.token });
+      const seedPush = await webBook.syncNow();
+      expect(seedPush.action === 'pushed' && seedPush.remoteRevision === 1, `web seed snapshot push failed: ${JSON.stringify(seedPush)}`);
+
+      const shareLink = await webCall(`/api/notebooks/${notebookId}/share-links`, {
+        method: 'POST',
+        token: owner.token,
+        body: { role: 'viewer', expiresInDays: 1 },
+      });
+      expect(shareLink.status === 201 && shareLink.body?.token, `web viewer share link creation failed: ${shareLink.text}`);
+      const viewerToken = shareLink.body.token;
+
+      const manifestResponse = await fetch(`${server.url}/app/manifest.webmanifest`);
+      const manifest = await manifestResponse.json();
+      expect(manifestResponse.status === 200 && manifest.display === 'standalone' && manifest.start_url === '/app/', `web manifest is not installable: ${JSON.stringify(manifest)}`);
+
+      const windowPromise = electronApp.waitForEvent('window');
+      webWindowId = await electronApp.evaluate(({ BrowserWindow }, args) => {
+        const win = new BrowserWindow({
+          width: 390,
+          height: 844,
+          useContentSize: true,
+          show: true,
+          backgroundColor: '#f3ede1',
+          webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true },
+        });
+        globalThis.__endpaperWebWindow = win;
+        win.loadURL(args.url).catch((error) => console.error(error));
+        return win.id;
+      }, { url: `${server.url}/app/` });
+      webChild = await windowPromise;
+      webChild.setDefaultTimeout(15000);
+      webChild.on('pageerror', (error) => consoleErrors.push(`web pageerror: ${error}`));
+      webChild.on('console', (message) => {
+        if (message.type() !== 'error') return;
+        const text = message.text();
+        if (text.includes('status of 401 (Unauthorized)')) {
+          expectedConsoleErrors.push(`web expected 401: ${text}`);
+          return;
+        }
+        consoleErrors.push(`web console: ${text}`);
+      });
+      await webChild.waitForSelector('[data-testid="web-unlock"]', { timeout: 20000 });
+      await webChild.bringToFront();
+      await setWebSize(390, 844);
+      await assertWebLayout(390, 'web unlock at 390x844');
+
+      const manifestHref = await webChild.evaluate(() => document.querySelector('link[rel="manifest"]')?.getAttribute('href') ?? '');
+      const viewportMeta = await webChild.evaluate(() => document.querySelector('meta[name="viewport"]')?.getAttribute('content') ?? '');
+      expect(manifestHref === '/app/manifest.webmanifest', `web manifest link missing: ${manifestHref}`);
+      expect(viewportMeta.includes('width=device-width'), `web viewport meta missing: ${viewportMeta}`);
+      expect((await webChild.locator('[data-testid="web-server-url"]').inputValue()) === server.url, 'web unlock server origin is wrong');
+      await webChild.screenshot({ path: path.join(artifactDir, '32-web-unlock-390.png'), scale: 'css', timeout: 30000, animations: 'disabled' });
+      shots.push('32-web-unlock-390.png');
+
+      // An empty token gets a clear 401 message and never shows app content.
+      await webChild.locator('[data-testid="web-notebook-id"]').fill(notebookId);
+      await webChild.locator('[data-testid="web-passphrase"]').fill(passphrase);
+      await webChild.locator('[data-testid="web-unlock"]').click();
+      await waitFor(async () => (await webText('web-error')).includes('HTTP 401'), 'empty web token did not show a clear 401 error');
+      expect((await webChild.locator('[data-testid="web-app"]').count()) === 0, 'web app content appeared after a 401');
+      await waitFor(() => expectedConsoleErrors.some((entry) => entry.startsWith('web expected 401')), 'the intentional web 401 console entry was not recorded');
+
+      // A wrong passphrase fails authentication without revealing any snapshot content.
+      await webChild.locator('[data-testid="web-token"]').fill(viewerToken);
+      await webChild.locator('[data-testid="web-passphrase"]').fill('definitely the wrong passphrase');
+      await webChild.locator('[data-testid="web-unlock"]').click();
+      await waitFor(async () => (await webText('web-error')).includes('Could not decrypt'), 'wrong web passphrase did not show a clear decryption error');
+      expect((await webChild.locator('[data-testid="web-app"]').count()) === 0, 'web app content appeared after a wrong passphrase');
+      const wrongPageText = await webChild.locator('body').innerText();
+      for (const secret of [webPageTitle, webParagraph, webAuthor, webComment]) {
+        expect(!wrongPageText.includes(secret), `wrong-passphrase web page revealed snapshot plaintext: ${secret}`);
+      }
+      const wrongPassphraseError = await webText('web-error');
+
+      await webChild.locator('[data-testid="web-passphrase"]').fill(passphrase);
+      await webChild.locator('[data-testid="web-unlock"]').click();
+      await webChild.waitForSelector('[data-testid="web-app"]', { timeout: 20000 });
+      await waitFor(async () => (await webText('web-sync-status')).includes('Revision 1'), 'web app did not report the loaded revision');
+      expect((await webText('web-notebook-id')).trim() === notebookId, 'web notebook id header is wrong');
+      expect((await webText('web-readonly')).includes('Read-only'), 'web read-only notice is missing');
+      expect((await webChild.locator('[contenteditable="true"]').count()) === 0, 'web app exposed editable content');
+      const unlockedStorage = await webChild.evaluate(() => ({ local: localStorage.length, session: sessionStorage.length, cookie: document.cookie }));
+      expect(unlockedStorage.local === 0 && unlockedStorage.session === 0 && unlockedStorage.cookie === '', `web unlock persisted state: ${JSON.stringify(unlockedStorage)}`);
+      await assertWebLayout(390, 'web app at 390x844');
+
+      // Phone navigation stacks the pages drawer above the document.
+      expect(await webChild.locator('[data-testid="web-pages-toggle"]').isVisible(), 'phone pages toggle is not visible');
+      await webChild.locator('[data-testid="web-pages-toggle"]').click();
+      await webChild.waitForSelector('[data-testid="web-pages"]', { state: 'visible' });
+      await webChild.locator(`[data-testid="web-page-${seedPage.id}"]`).click();
+      await waitFor(async () => (await webText('web-document-title')).trim() === webPageTitle, 'web page navigation did not open the seeded page');
+      const depth = await webChild.locator('[data-testid="web-block-web-bullet"]').getAttribute('data-depth');
+      expect(depth === '1', `nested web bullet lost its depth: ${depth}`);
+      expect((await blockText('web-heading')).includes(webHeading), 'web heading block did not render');
+      expect((await blockText('web-paragraph')).includes(webParagraph), 'web paragraph block did not render');
+      expect((await blockText('web-bullet')).includes(webBullet), 'web nested bullet did not render');
+      expect((await blockText('web-book')).includes(webEntityName) && (await blockText('web-book')).includes(webAuthor), 'web entity block or its field values did not render');
+      const webTaskBox = webChild.locator('[data-testid="web-block-web-task"] input[type="checkbox"]');
+      expect((await webTaskBox.isChecked()) && (await webTaskBox.isDisabled()), 'web task checkbox did not show its checked, read-only state');
+      expect((await blockText('web-quote')).includes(webQuote), 'web quote block did not render');
+      expect((await blockText('web-code')).includes('const webAnswer = 42;') && (await blockText('web-code')).includes('\n'), 'web code block did not keep its preformatted text');
+      expect((await webChild.locator('[data-testid="web-block-web-divider"] hr').count()) === 1, 'web divider block did not render');
+      expect((await blockText('web-query')).includes('Inline view of #book'), 'web query block did not render a friendly summary');
+      expect((await blockText('web-attachment')).includes('web-guide.txt'), 'web attachment block did not show its file name');
+      expect(/\d+ B/.test(await blockText('web-attachment')), 'web attachment block did not show its size');
+      expect((await webChild.locator(`[data-testid="web-comment-body-${webCommentRecord.id}"]`).textContent())?.trim() === webComment, 'web page comment did not render');
+      await webChild.screenshot({ path: path.join(artifactDir, '32-web-phone-390.png'), scale: 'css', timeout: 30000, animations: 'disabled' });
+      shots.push('32-web-phone-390.png');
+      await assertWebLayout(390, 'web document at 390x844');
+
+      // Data tab: tags and entity cards, including a field value and a computed value.
+      await webChild.locator('[data-testid="web-tab-data"]').click();
+      await webChild.waitForSelector('[data-testid="web-data"]', { state: 'visible' });
+      const entityCard = webChild.locator('[data-testid="web-entity-web-book"]');
+      await entityCard.waitFor({ state: 'visible' });
+      const entityText = (await entityCard.textContent()) ?? '';
+      expect(entityText.includes(webEntityName) && entityText.includes('#book') && entityText.includes(webAuthor) && entityText.includes('Reading'), `web entity card is missing values: ${entityText}`);
+      expect((await webChild.locator('[data-testid="web-entity-book-hobbit"]').count()) === 1, 'seeded web entity card is missing');
+
+      // Search over entity field values opens the entity card.
+      await webChild.locator('[data-testid="web-pages-toggle"]').click();
+      await webChild.waitForSelector('[data-testid="web-search-input"]', { state: 'visible' });
+      await webChild.locator('[data-testid="web-search-input"]').fill(webAuthor);
+      await webChild.waitForSelector('[data-testid="web-search-hit-entity-web-book"]', { state: 'visible' });
+      expect(((await webText('web-search-hit-entity-web-book')).includes(webEntityName)), 'web field-value search hit is wrong');
+      await webChild.locator('[data-testid="web-search-hit-entity-web-book"]').click();
+      await webChild.waitForSelector('[data-testid="web-data"]', { state: 'visible' });
+      await webChild.locator('[data-testid="web-entity-web-book"]').waitFor({ state: 'visible' });
+
+      // Search over a page title opens the page document.
+      await webChild.locator('[data-testid="web-pages-toggle"]').click();
+      await webChild.locator('[data-testid="web-search-input"]').fill(webPageTitle);
+      await webChild.waitForSelector(`[data-testid="web-search-hit-page-${seedPage.id}"]`, { state: 'visible' });
+      await webChild.locator(`[data-testid="web-search-hit-page-${seedPage.id}"]`).click();
+      await waitFor(async () => (await webText('web-document-title')).trim() === webPageTitle, 'web page search hit did not navigate to the page');
+
+      // Refresh loads a newer revision and rerenders the changed entity value.
+      expect(webBook.updateEntityFields('web-book', { author: webAuthor2 }).status === 'applied', 'web refresh seed edit did not apply');
+      const refreshPush = await webBook.syncNow();
+      expect(refreshPush.action === 'pushed' && refreshPush.remoteRevision === 2, `web refresh push failed: ${JSON.stringify(refreshPush)}`);
+      await webChild.locator('[data-testid="web-tab-data"]').click();
+      await webChild.waitForSelector('[data-testid="web-data"]', { state: 'visible' });
+      await webChild.locator('[data-testid="web-refresh"]').click();
+      await waitFor(async () => (await webText('web-sync-status')).includes('Revision 2'), 'web refresh did not load revision 2');
+      await waitFor(async () => (await webText('web-entity-web-book')).includes(webAuthor2), 'web refresh did not show the updated entity field value');
+
+      // Desktop width keeps a two-column reader without overflow.
+      await setWebSize(1440, 1024);
+      await assertWebLayout(1440, 'web app at 1440x1024');
+      expect(await webChild.locator('[data-testid="web-pages"]').isVisible(), 'desktop pages navigation is not visible');
+      expect(await webChild.locator('[data-testid="web-page-' + seedPage.id + '"]').isVisible(), 'desktop page entry is not visible');
+      await webChild.screenshot({ path: path.join(artifactDir, '32-web-desktop-1440.png'), scale: 'css', timeout: 30000, animations: 'disabled' });
+      shots.push('32-web-desktop-1440.png');
+
+      // Lock returns to the unlock screen without keeping secrets in browser storage.
+      await webChild.locator('[data-testid="web-lock"]').click();
+      await webChild.waitForSelector('[data-testid="web-unlock"]', { state: 'visible' });
+      expect((await webChild.locator('[data-testid="web-app"]').count()) === 0, 'web app content survived lock');
+      const lockedFields = await webChild.evaluate(() => {
+        const value = (id) => document.querySelector(`[data-testid="${id}"]`)?.value ?? '';
+        return { notebookId: value('web-notebook-id'), token: value('web-token'), passphrase: value('web-passphrase'), local: localStorage.length, session: sessionStorage.length, cookie: document.cookie };
+      });
+      expect(lockedFields.notebookId === '' && lockedFields.token === '' && lockedFields.passphrase === '', 'web lock kept credential fields populated');
+      expect(lockedFields.local === 0 && lockedFields.session === 0 && lockedFields.cookie === '', `web lock kept browser storage: ${JSON.stringify(lockedFields)}`);
+
+      // Reload proves the service worker registration persists and its cache holds only the app shell.
+      await webChild.reload();
+      await webChild.waitForSelector('[data-testid="web-unlock"]', { timeout: 20000 });
+      await waitFor(() => webChild.evaluate(() => Boolean(navigator.serviceWorker && navigator.serviceWorker.controller)), 'web service worker did not control the reloaded page', 15000);
+      const swState = await webChild.evaluate(async () => {
+        if (!('serviceWorker' in navigator)) return null;
+        const registration = await navigator.serviceWorker.ready;
+        const cacheNames = await caches.keys();
+        const paths = [];
+        for (const name of cacheNames) {
+          const cache = await caches.open(name);
+          for (const request of await cache.keys()) paths.push(new URL(request.url).pathname);
+        }
+        return {
+          scope: registration.scope,
+          active: Boolean(registration.active),
+          controller: Boolean(navigator.serviceWorker.controller),
+          cacheNames,
+          paths: Array.from(new Set(paths)).sort(),
+        };
+      });
+      expect(Boolean(swState && swState.active && swState.controller), `web service worker is not active: ${JSON.stringify(swState)}`);
+      expect(swState.scope === `${server.url}/app/`, `web service worker scope is wrong: ${swState.scope}`);
+      expect(swState.cacheNames.length === 1 && swState.cacheNames[0] === 'endpaper-web-shell-v1', `web service worker cache names are wrong: ${JSON.stringify(swState.cacheNames)}`);
+      const shellPaths = ['/app/', '/app/app.js', '/app/app.css', '/app/manifest.webmanifest', '/app/icon.svg'];
+      expect(swState.paths.every((entry) => shellPaths.includes(entry)), `web service worker cached something beyond the app shell: ${JSON.stringify(swState.paths)}`);
+      expect(swState.paths.includes('/app/app.js') && swState.paths.includes('/app/'), `web service worker did not cache the app shell: ${JSON.stringify(swState.paths)}`);
+
+      // Neither the encrypted response nor the server SQLite/WAL bytes hold plaintext or the passphrase.
+      const latestResponse = await webCall(`/v1/notebooks/${notebookId}/latest`, { token: owner.token });
+      expect(latestResponse.status === 200 && latestResponse.body.revision === 2, `web final encrypted revision is wrong: ${latestResponse.text.slice(0, 200)}`);
+      const secrets = [passphrase, webPageTitle, webParagraph, webBullet, webEntityName, webAuthor, webAuthor2, webQuote, webComment, webTaskText, 'const webAnswer = 42;'];
+      for (const secret of secrets) {
+        expect(!latestResponse.text.includes(secret), `encrypted latest response leaked plaintext: ${secret}`);
+      }
+      const serverBytes = Buffer.concat(
+        [webData, `${webData}-wal`, `${webData}-shm`].filter((file) => existsSync(file)).map((file) => readFileSync(file)),
+      ).toString('latin1');
+      for (const secret of secrets) {
+        expect(!serverBytes.includes(secret), `web sync server storage leaked plaintext or passphrase: ${secret}`);
+      }
+      const appShellResponse = await (await fetch(`${server.url}/app/`)).text();
+      expect(!appShellResponse.includes(passphrase) && !appShellResponse.includes(webParagraph), 'web app static shell leaked credentials or notebook plaintext');
+
+      evidence = {
+        notebookId,
+        viewerShareTokenUsed: true,
+        shareRole: shareLink.body.role,
+        manifest: { display: manifest.display, start_url: manifest.start_url, linked: manifestHref },
+        phoneViewport: '390x844',
+        desktopViewport: '1440x1024',
+        wrongPassphraseError,
+        unauthorizedError: 'HTTP 401',
+        refreshRevision: 2,
+        entityCard: 'web-entity-web-book',
+        search: {
+          entity: 'web-search-hit-entity-web-book',
+          page: `web-search-hit-page-${seedPage.id}`,
+        },
+        blocks: ['heading', 'paragraph', 'bullet', 'task', 'quote', 'code', 'divider', 'query', 'attachment'].map((kind) => `web-block-web-${kind === 'paragraph' ? 'paragraph' : kind}`),
+        serviceWorker: swState,
+        serverPlaintextLeaked: false,
+        passphraseLeaked: false,
+      };
+    } finally {
+      try {
+        if (webChild) await webChild.close();
+      } catch {}
+      if (webWindowId !== null) {
+        try {
+          await electronApp.evaluate(({ BrowserWindow }, id) => {
+            const win = BrowserWindow.fromId(id);
+            if (win && !win.isDestroyed()) win.close();
+          }, webWindowId);
+        } catch {}
+      }
+      try {
+        webBook?.close();
+      } catch {}
+      try {
+        server.child.kill();
+      } catch {}
+    }
+
+    return evidence;
+  });
+
   const failed = results.filter((r) => !r.ok);
   const meaningfulConsoleErrors = consoleErrors.filter((e) => !/favicon/i.test(e));
   const summary = {

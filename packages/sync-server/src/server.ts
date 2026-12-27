@@ -7,6 +7,7 @@ import { AccountsStore, ensureAccountsSchema, shareLinkStatus } from './accounts
 import { HttpError } from './http.js';
 import { shareLandingHtml, shareUnavailableHtml } from './share-page.js';
 import { accountsUiHtml } from './ui.js';
+import { readWebAppAsset, WEB_APP_ASSETS, WEB_APP_CSP, type WebAppAsset } from './web-app.js';
 
 export interface SyncServerOptions {
   dataFile: string;
@@ -103,6 +104,24 @@ function sendHtml(res: ServerResponse, html: string, status = 200): void {
     'x-frame-options': 'DENY',
   });
   res.end(html);
+}
+
+function sendWebAppAsset(res: ServerResponse, asset: WebAppAsset): void {
+  const body = readWebAppAsset(asset);
+  const headers: Record<string, string | number> = {
+    'content-type': asset.contentType,
+    'content-length': body.length,
+    'cache-control': asset.cacheControl,
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+  };
+  if (asset.html) {
+    headers['content-security-policy'] = WEB_APP_CSP;
+    headers['x-frame-options'] = 'DENY';
+  }
+  if (asset.serviceWorkerAllowed) headers['service-worker-allowed'] = asset.serviceWorkerAllowed;
+  res.writeHead(200, headers);
+  res.end(body);
 }
 
 function readBearer(req: IncomingMessage): string {
@@ -363,6 +382,24 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
 
     if (method === 'GET' && pathname === '/health') {
       sendJson(res, 200, { ok: true, service: 'endpaper-sync', version: '0.2.0-alpha.1' });
+      return;
+    }
+
+    if (pathname === '/app' || pathname.startsWith('/app/')) {
+      if (method !== 'GET') {
+        sendMethodNotAllowed(res, ['GET']);
+        return;
+      }
+      const asset = WEB_APP_ASSETS[pathname];
+      if (!asset) {
+        sendJson(res, 404, { error: 'not_found', message: 'Unknown web app asset' });
+        return;
+      }
+      try {
+        sendWebAppAsset(res, asset);
+      } catch {
+        sendJson(res, 500, { error: 'internal_error', message: 'The web app assets are not built. Run pnpm build.' });
+      }
       return;
     }
 
