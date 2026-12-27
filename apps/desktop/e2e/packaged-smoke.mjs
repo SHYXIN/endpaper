@@ -28,6 +28,9 @@ try {
   });
   const page = await app.firstWindow();
   await page.waitForSelector('[data-testid="sync-button"]', { timeout: 30000 });
+  await page.locator('[data-testid="language-select"]').selectOption('zh');
+  await page.waitForFunction(() => document.querySelector('[data-testid="view-doc"]')?.textContent?.trim() === '文档');
+  await page.locator('[data-testid="language-select"]').selectOption('en');
   const info = await page.evaluate(() => window.endpaper.getInfo());
   assert.equal(info.mcpMode, 'bundled');
   assert.equal(info.mcpExecutable.toLowerCase(), mcpWrapper.toLowerCase());

@@ -58,7 +58,7 @@ pnpm install
 pnpm package:win
 ```
 
-The installer is written to `apps/desktop/release/Endpaper-Setup-0.2.0-alpha.0.exe` (ignored by git). The packaged app does not need Node.js. It includes the MCP server. In **Connections**, the installed app shows a command that points to `resources\endpaper-mcp.cmd`, a wrapper that runs the bundled MCP code through the app's own Electron runtime. No separate Node install is needed for agents either.
+The installer is written to `apps/desktop/release/Endpaper-Setup-0.2.0-alpha.1.exe` (ignored by git). The packaged app does not need Node.js. It includes the MCP server. In **Connections**, the installed app shows a command that points to `resources\endpaper-mcp.cmd`, a wrapper that runs the bundled MCP code through the app's own Electron runtime. No separate Node install is needed for agents either.
 
 The sync server is not included in the installer. Run it from the repository with Node.js, or deploy it separately.
 

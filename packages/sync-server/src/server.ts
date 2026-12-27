@@ -141,7 +141,7 @@ export async function createSyncServer(options: SyncServerOptions): Promise<Sync
     const pathname = url.pathname;
 
     if (method === 'GET' && pathname === '/health') {
-      sendJson(res, 200, { ok: true, service: 'endpaper-sync', version: '0.2.0-alpha.0' });
+      sendJson(res, 200, { ok: true, service: 'endpaper-sync', version: '0.2.0-alpha.1' });
       return;
     }
 
