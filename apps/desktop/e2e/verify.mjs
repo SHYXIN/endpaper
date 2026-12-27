@@ -2966,6 +2966,128 @@ try {
     };
   });
 
+  await step('criterion 4b: field dialog retags a task, keeps compatible values and History undo restores the old tag and fields', async () => {
+    const taskBefore = readEntity('task-library');
+    const sparkSchema = nb.getTag('spark');
+    expect(
+      taskBefore?.tag === 'task' && taskBefore.fields.status === 'Done' && taskBefore.fields.due === 'Thu, Oct 22',
+      `task-library before retag=${JSON.stringify(taskBefore)}`,
+    );
+    expect(
+      sparkSchema !== null &&
+        JSON.stringify(sparkSchema.fields.map((field) => field.key)) === JSON.stringify(['status', 'effort']),
+      `spark schema before retag=${JSON.stringify(sparkSchema)}`,
+    );
+
+    await page.locator('[data-testid="edit-task-library"]').click();
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'visible' });
+    const tagSelect = page.locator('[data-testid="field-tag-select"]');
+    expect((await tagSelect.inputValue()) === 'task', 'field dialog tag select should start on task');
+    const tagOptions = await tagSelect.locator('option').evaluateAll((options) => options.map((option) => option.value));
+    expect(
+      JSON.stringify(tagOptions) === JSON.stringify([...nb.listTags().map((tag) => tag.name), '']),
+      `field tag options=${JSON.stringify(tagOptions)}`,
+    );
+    await tagSelect.selectOption('spark');
+    await page.waitForSelector('[data-testid="field-dialog"]', { state: 'hidden' });
+    await waitFor(() => readEntity('task-library')?.tag === 'spark', 'field dialog retag did not persist');
+    const taskAfter = readEntity('task-library');
+    expect(
+      JSON.stringify(taskAfter?.fields) === JSON.stringify({ status: 'Done', effort: 0 }),
+      `retagged fields=${JSON.stringify(taskAfter?.fields)}`,
+    );
+    expect(!('due' in (taskAfter?.fields ?? {})), 'retagged spark entity kept the old due field');
+    expect(raw.prepare('SELECT tag FROM blocks WHERE id = ?').get('task-library')?.tag === 'spark', 'blocks.tag did not become spark');
+
+    const retagRow = raw
+      .prepare(
+        "SELECT id, old_value, new_value FROM op_log WHERE action = 'update_block' AND field = 'tag' AND target_id = 'task-library' ORDER BY id DESC LIMIT 1",
+      )
+      .get();
+    expect(Boolean(retagRow), 'retag update_block tag op missing');
+    const retagCount = raw
+      .prepare("SELECT COUNT(*) AS n FROM op_log WHERE action = 'update_block' AND field = 'tag' AND target_id = 'task-library'")
+      .get().n;
+    expect(Number(retagCount) === 1, `expected one retag op, got ${retagCount}`);
+    const oldPayload = JSON.parse(retagRow.old_value);
+    const newPayload = JSON.parse(retagRow.new_value);
+    expect(
+      oldPayload.tag === 'task' && JSON.stringify(oldPayload.fields) === JSON.stringify(taskBefore.fields),
+      `retag old payload=${retagRow.old_value}`,
+    );
+    expect(
+      newPayload.tag === 'spark' && JSON.stringify(newPayload.fields) === JSON.stringify(taskAfter.fields),
+      `retag new payload=${retagRow.new_value}`,
+    );
+    expect(
+      nb.getOp(retagRow.id)?.summary === 'You changed task-library from #task to #spark',
+      `retag summary=${nb.getOp(retagRow.id)?.summary}`,
+    );
+
+    await waitFor(
+      async () => (await page.locator('[data-testid="tag-task-library"]').textContent())?.trim() === '#spark',
+      'document tag pill did not become #spark',
+    );
+    expect((await page.locator('[data-testid="chip-task-library-status"]').textContent())?.trim() === 'Done', 'document status chip did not keep Done');
+    expect((await page.locator('[data-testid="chip-task-library-effort"]').textContent())?.trim() === '0', 'document effort chip did not get the default 0');
+    expect((await page.locator('[data-testid="chip-task-library-due"]').count()) === 0, 'document kept the dropped due chip');
+    await waitFor(
+      async () => (await page.locator('[data-testid="side-tag-spark"] .side-count').textContent())?.trim() === '2',
+      'spark sidebar count did not become 2',
+    );
+    expect((await page.locator('[data-testid="side-tag-task"] .side-count').textContent())?.trim() === '2', 'task sidebar count should drop to 2');
+
+    await page.locator('[data-testid="side-tag-spark"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(async () => (await page.locator('#bookTable tbody tr').count()) === 2, 'spark table should show 2 rows after the retag');
+    expect((await page.locator('[data-testid="table-task-library-status"]').inputValue()) === 'Done', 'spark table lost the compatible status');
+    expect((await page.locator('[data-testid="table-task-library-effort"]').inputValue()) === '0', 'spark table effort should default to 0');
+    expect((await page.locator('[data-testid="table-task-library-due"]').count()) === 0, 'spark table still shows due');
+    await shot('05h-retag-spark.png');
+
+    await page.locator('[data-testid="view-board"]').click();
+    await page.waitForSelector('[data-testid="board-view"]');
+    await waitFor(async () => (await page.locator('[data-testid="board-count-Done"]').textContent())?.trim() === '2', 'spark board Done count did not become 2');
+    expect((await page.locator('[data-testid="board-count-Open"]').textContent())?.trim() === '0', 'spark board Open count should stay 0');
+    expect((await page.locator('[data-testid="board-card-task-library"]').count()) === 1, 'retagged task card missing from the spark board');
+
+    await page.locator('[data-testid="history-button"]').click();
+    await page.waitForSelector('[data-testid="history-drawer"]');
+    await page.locator(`[data-testid="undo-op-${retagRow.id}"]`).click();
+    await waitFor(() => readEntity('task-library')?.tag === 'task', 'History undo did not restore the task tag');
+    await waitFor(async () => (await page.locator(`[data-testid="op-row-${retagRow.id}"]`).getAttribute('data-status')) === 'reverted', 'retag op was not marked reverted');
+    const restoredTask = readEntity('task-library');
+    expect(
+      JSON.stringify(restoredTask?.fields) === JSON.stringify(taskBefore.fields),
+      `undo restored fields=${JSON.stringify(restoredTask?.fields)}`,
+    );
+    expect(raw.prepare('SELECT tag FROM blocks WHERE id = ?').get('task-library')?.tag === 'task', 'undo did not restore blocks.tag');
+    await page.locator('[data-testid="history-close"]').click();
+    await waitFor(async () => (await page.locator('[data-testid="board-count-Done"]').textContent())?.trim() === '1', 'spark board Done count did not drop back to 1 after undo');
+    expect((await page.locator('[data-testid="board-card-task-library"]').count()) === 0, 'retagged task card stayed on the spark board after undo');
+
+    await page.locator('[data-testid="side-tag-task"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await waitFor(async () => (await page.locator('[data-testid="table-task-library-status"]').count()) === 1, 'task table lost the restored row');
+    expect((await page.locator('[data-testid="table-task-library-status"]').inputValue()) === 'Done', 'restored task table status mismatch');
+    expect((await page.locator('[data-testid="table-task-library-due"]').inputValue()) === 'Thu, Oct 22', 'restored task table due mismatch');
+
+    await page.locator('[data-testid="view-doc"]').click();
+    await page.waitForSelector('[data-testid="document-view"]');
+    await waitFor(async () => (await page.locator('[data-testid="tag-task-library"]').textContent())?.trim() === '#task', 'document tag pill did not return to #task');
+    expect((await page.locator('[data-testid="chip-task-library-status"]').textContent())?.trim() === 'Done', 'document status chip did not return to Done');
+    expect((await page.locator('[data-testid="chip-task-library-due"]').textContent())?.trim() === 'Thu, Oct 22', 'document due chip did not return');
+    await page.locator('[data-testid="page-page-today"]').click();
+    await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'retag check did not return to page-today');
+    await waitFor(async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved', 'save status did not settle after retag checks');
+    return {
+      retagOpId: retagRow.id,
+      oldPayload,
+      newPayload,
+      restoredFields: restoredTask.fields,
+    };
+  });
+
   let pendingOpId = null;
 
   await step('criterion 5: MCP reads entities; approval connection queues writes in History; approve applies them', async () => {

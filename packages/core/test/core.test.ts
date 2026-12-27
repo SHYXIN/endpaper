@@ -8,8 +8,10 @@ import {
   TAG_COLORS,
   TAG_ICONS,
   attachmentText,
+  fieldsForTagChange,
   parseInlineQuery,
   runInlineQuery,
+  type TagSchema,
 } from '../src/index.js';
 
 let dir: string;
@@ -65,6 +67,278 @@ describe('scaffold: schema, readme table and seeded demo', () => {
     expect(nb.listEntities({ tag: 'task' })).toHaveLength(3);
     expect(nb.listEntities({ tag: 'book', query: 'ursula' })).toHaveLength(2);
     expect(nb.getRevision()).toBe(0);
+  });
+});
+
+describe('block tag changes preserve compatible field values', () => {
+  it('fieldsForTagChange keeps accepted values, fills defaults and drops the rest', () => {
+    const oldSchema: TagSchema = {
+      name: 'old',
+      icon: 'tag',
+      color: 'gray',
+      fields: [
+        { key: 'note', label: 'Note', type: 'text' },
+        { key: 'pages', label: 'Pages', type: 'number' },
+        { key: 'rating', label: 'Rating', type: 'rating' },
+        { key: 'pinned', label: 'Pinned', type: 'checkbox' },
+        { key: 'status', label: 'Status', type: 'choice', options: ['Done', 'Open'] },
+        { key: 'legacy', label: 'Legacy', type: 'text' },
+      ],
+    };
+    const newSchema: TagSchema = {
+      name: 'new',
+      icon: 'tag',
+      color: 'gray',
+      fields: [
+        { key: 'note', label: 'Note', type: 'text', default: 'New note' },
+        { key: 'pages', label: 'Pages', type: 'number', default: 3 },
+        { key: 'rating', label: 'Rating', type: 'rating', default: 2 },
+        { key: 'pinned', label: 'Pinned', type: 'checkbox', default: true },
+        { key: 'status', label: 'Status', type: 'choice', options: ['Open', 'Done'], default: 'Open' },
+        { key: 'fresh', label: 'Fresh', type: 'text', default: 'fresh default' },
+      ],
+    };
+    const defaults = { note: 'New note', pages: 3, rating: 2, pinned: true, status: 'Open', fresh: 'fresh default' };
+
+    expect(
+      fieldsForTagChange(
+        { note: 'Keep me', pages: 12, rating: 4, pinned: true, status: 'Done', legacy: 'drop me' },
+        oldSchema,
+        newSchema,
+      ),
+    ).toEqual({ note: 'Keep me', pages: 12, rating: 4, pinned: true, status: 'Done', fresh: 'fresh default' });
+    expect(
+      fieldsForTagChange(
+        { note: 5, pages: 'many', rating: 9, pinned: 'yes', status: 'Reading', legacy: 'drop me' },
+        oldSchema,
+        newSchema,
+      ),
+    ).toEqual(defaults);
+    expect(fieldsForTagChange(undefined, oldSchema, newSchema)).toEqual(defaults);
+  });
+
+  it('setBlockTag rejects blocks that cannot take a tag, creates an unknown tag empty and skips same-tag writes', () => {
+    const page = nb.createPage('Tag guard page');
+    const queryText = JSON.stringify({ version: 1, tag: 'book', filter: '', sort: 'name', direction: 'asc', limit: 10 });
+    const attachment = attachmentText({
+      version: 1,
+      fileName: 'note.txt',
+      mimeType: 'text/plain',
+      data: Buffer.from('hi').toString('base64'),
+    });
+    nb.savePage(page.id, [
+      { id: 'guard-code', kind: 'code', text: 'const x = 1', tag: null, depth: 0 },
+      { id: 'guard-quote', kind: 'quote', text: 'A quote', tag: null, depth: 0 },
+      { id: 'guard-divider', kind: 'divider', text: '', tag: null, depth: 0 },
+      { id: 'guard-query', kind: 'query', text: queryText, tag: null, depth: 0 },
+      { id: 'guard-attachment', kind: 'attachment', text: attachment, tag: null, depth: 0 },
+      { id: 'guard-plain', kind: 'paragraph', text: 'Plain text', tag: null, depth: 0 },
+    ]);
+    const revision = nb.getRevision();
+    expect(() => nb.setBlockTag('ghost-block', 'task')).toThrow('Block not found: ghost-block');
+    for (const id of ['page-today', page.id, 'guard-code', 'guard-quote', 'guard-divider', 'guard-query', 'guard-attachment']) {
+      expect(() => nb.setBlockTag(id, 'task')).toThrow(/cannot have a tag/);
+    }
+    expect(nb.getRevision()).toBe(revision);
+
+    const before = nb.getEntity('task-library')!;
+    expect(nb.setBlockTag('task-library', '#TASK')).toEqual(before);
+    expect(nb.getRevision()).toBe(revision);
+    expect(nb.setBlockTag('guard-plain', null)).toBeNull();
+    expect(nb.getRevision()).toBe(revision);
+
+    const created = nb.setBlockTag('guard-plain', 'fresh_tag');
+    expect(nb.getTag('fresh_tag')).toEqual({ name: 'fresh_tag', icon: 'tag', color: 'gray', fields: [] });
+    expect(created?.tag).toBe('fresh_tag');
+    expect(created?.fields).toEqual({});
+    expect(nb.getPage(page.id).blocks.find((block) => block.id === 'guard-plain')?.tag).toBe('fresh_tag');
+    const op = nb.listOps()[0];
+    expect(op).toMatchObject({ action: 'update_block', targetId: 'guard-plain', field: 'tag', status: 'applied' });
+    expect(op.oldValue).toEqual({ tag: null, fields: null });
+    expect(op.newValue).toEqual({ tag: 'fresh_tag', fields: {} });
+    expect(nb.getRevision()).toBe(revision + 1);
+  });
+
+  it('setBlockTag keeps text, number, rating, checkbox and valid choice values under the new schema', () => {
+    nb.ensureTag('source');
+    nb.updateTagSchema('source', [
+      { key: 'title', label: 'Title', type: 'text' },
+      { key: 'count', label: 'Count', type: 'number' },
+      { key: 'rating', label: 'Rating', type: 'rating' },
+      { key: 'pinned', label: 'Pinned', type: 'checkbox' },
+      { key: 'status', label: 'Status', type: 'choice', options: ['Open', 'Done'] },
+      { key: 'oldOnly', label: 'Old only', type: 'text' },
+    ]);
+    const page = nb.createPage('Retag values page');
+    nb.savePage(page.id, [{ id: 'retag-values', kind: 'paragraph', text: 'Retag values', tag: 'source', depth: 0 }]);
+    nb.updateEntityFields('retag-values', {
+      title: 'Kept',
+      count: 7,
+      rating: 5,
+      pinned: true,
+      status: 'Done',
+      oldOnly: 'drop',
+    });
+    nb.ensureTag('target');
+    nb.updateTagSchema('target', [
+      { key: 'title', label: 'Title', type: 'text' },
+      { key: 'count', label: 'Count', type: 'number' },
+      { key: 'rating', label: 'Rating', type: 'rating' },
+      { key: 'pinned', label: 'Pinned', type: 'checkbox' },
+      { key: 'status', label: 'Status', type: 'choice', options: ['Open', 'Done'] },
+      { key: 'fresh', label: 'Fresh', type: 'number' },
+    ]);
+
+    const retagged = nb.setBlockTag('retag-values', 'target');
+    expect(retagged?.tag).toBe('target');
+    expect(retagged?.fields).toEqual({
+      title: 'Kept',
+      count: 7,
+      rating: 5,
+      pinned: true,
+      status: 'Done',
+      fresh: 0,
+    });
+    expect(Object.keys(retagged?.fields ?? {}).sort()).toEqual(['count', 'fresh', 'pinned', 'rating', 'status', 'title']);
+  });
+
+  it('setBlockTag preserves the compatible task status, drops due, fills missing defaults, logs once and undo restores the task map', () => {
+    nb.ensureTag('spark');
+    nb.updateTagSchema('spark', [
+      { key: 'status', label: 'Status', type: 'choice', options: ['Open', 'Done'] },
+      { key: 'effort', label: 'Effort', type: 'number' },
+    ]);
+    const before = nb.getEntity('task-library')!;
+    const revisionBefore = nb.getRevision();
+
+    const retagged = nb.setBlockTag('task-library', 'spark');
+    expect(nb.getRevision()).toBe(revisionBefore + 1);
+    expect(retagged).toMatchObject({ tag: 'spark', fields: { status: 'Done', effort: 0 } });
+    expect(Object.keys(retagged?.fields ?? {})).toEqual(['status', 'effort']);
+    expect(nb.getPage('page-today').blocks.find((block) => block.id === 'task-library')?.tag).toBe('spark');
+    expect(nb.listEntities({ tag: 'task' }).some((entity) => entity.id === 'task-library')).toBe(false);
+    const op = nb.listOps()[0];
+    expect(op).toMatchObject({ action: 'update_block', targetId: 'task-library', field: 'tag', status: 'applied' });
+    expect(op.oldValue).toEqual({ tag: 'task', fields: before.fields });
+    expect(op.newValue).toEqual({ tag: 'spark', fields: { status: 'Done', effort: 0 } });
+    expect(op.summary).toBe('You changed task-library from #task to #spark');
+
+    nb.undoOp(op.id);
+    expect(nb.getEntity('task-library')).toMatchObject({ tag: 'task', fields: before.fields });
+    expect(nb.getPage('page-today').blocks.find((block) => block.id === 'task-library')?.tag).toBe('task');
+    expect(nb.getOp(op.id)?.status).toBe('reverted');
+  });
+
+  it('setBlockTag(null) untags and removes the entity row; undo restores the old tag and exact old fields', () => {
+    const before = nb.getEntity('task-library')!;
+    const revisionBefore = nb.getRevision();
+
+    expect(nb.setBlockTag('task-library', null)).toBeNull();
+    expect(nb.getRevision()).toBe(revisionBefore + 1);
+    expect(nb.getEntity('task-library')).toBeNull();
+    expect(nb.getPage('page-today').blocks.find((block) => block.id === 'task-library')?.tag).toBeNull();
+    expect(nb.listEntities({ tag: 'task' }).some((entity) => entity.id === 'task-library')).toBe(false);
+    const op = nb.listOps()[0];
+    expect(op).toMatchObject({ action: 'update_block', targetId: 'task-library', field: 'tag' });
+    expect(op.oldValue).toEqual({ tag: 'task', fields: before.fields });
+    expect(op.newValue).toEqual({ tag: null, fields: null });
+    expect(op.summary).toBe('You untagged "Return the library books" from #task');
+
+    const undo = nb.undoOp(op.id);
+    expect(undo.revertOf).toBe(op.id);
+    expect(nb.getEntity('task-library')).toMatchObject({ tag: 'task', fields: before.fields });
+    expect(nb.getPage('page-today').blocks.find((block) => block.id === 'task-library')?.tag).toBe('task');
+  });
+
+  it('savePage retags with merged fields and carries old and new field maps in the op', () => {
+    nb.ensureTag('spark');
+    nb.updateTagSchema('spark', [
+      { key: 'status', label: 'Status', type: 'choice', options: ['Open', 'Done'] },
+      { key: 'effort', label: 'Effort', type: 'number' },
+    ]);
+    const before = nb.getEntity('task-library')!;
+    const blocks = nb.getPage('page-today').blocks.map(({ id, kind, text, tag, depth }) => ({ id, kind, text, tag, depth }));
+    blocks.find((block) => block.id === 'task-library')!.tag = 'spark';
+
+    const result = nb.savePage('page-today', blocks);
+    expect(result.opIds).toHaveLength(1);
+    const op = nb.getOp(result.opIds[0])!;
+    expect(op).toMatchObject({ action: 'update_block', targetId: 'task-library', field: 'tag' });
+    expect(op.oldValue).toEqual({ tag: 'task', fields: before.fields });
+    expect(op.newValue).toEqual({ tag: 'spark', fields: { status: 'Done', effort: 0 } });
+    expect(op.summary).toBe('You changed task-library from #task to #spark');
+    expect(nb.getEntity('task-library')).toMatchObject({ tag: 'spark', fields: { status: 'Done', effort: 0 } });
+
+    nb.undoOp(op.id);
+    expect(nb.getEntity('task-library')).toMatchObject({ tag: 'task', fields: before.fields });
+    expect(nb.getPage('page-today').blocks.find((block) => block.id === 'task-library')?.tag).toBe('task');
+  });
+
+  it('applies and describes legacy string and null tag payloads with default fields', () => {
+    const legacyInsert = (targetId: string, oldValue: unknown, newValue: unknown): number => {
+      const sqlite = new DatabaseSync(file);
+      try {
+        const result = sqlite
+          .prepare(
+            `INSERT INTO op_log (ts, actor_kind, actor_name, action, target_table, target_id, field, old_value, new_value, status, batch_id, revert_of)
+             VALUES (?, 'human', 'you', 'update_block', 'blocks', ?, 'tag', ?, ?, 'pending', NULL, NULL)`,
+          )
+          .run(new Date().toISOString(), targetId, JSON.stringify(oldValue), JSON.stringify(newValue));
+        return Number(result.lastInsertRowid);
+      } finally {
+        sqlite.close();
+      }
+    };
+
+    const legacyId = legacyInsert('task-vet', 'task', 'book');
+    expect(nb.getOp(legacyId)?.summary).toBe('You changed task-vet from #task to #book');
+    nb.approveOp(legacyId);
+    expect(nb.getEntity('task-vet')).toMatchObject({ tag: 'book', fields: { author: '', status: 'Up next', rating: 0 } });
+    const legacyUndo = nb.undoOp(legacyId);
+    expect(legacyUndo.summary).toBe(`Undo of #${legacyId}: You changed task-vet from #task to #book`);
+    expect(nb.getEntity('task-vet')).toMatchObject({ tag: 'task', fields: { status: 'To do', due: '' } });
+
+    const legacyTagId = legacyInsert('b-intro', null, 'task');
+    expect(nb.getOp(legacyTagId)?.summary).toContain('You tagged "Rain all morning');
+    nb.approveOp(legacyTagId);
+    expect(nb.getEntity('b-intro')).toMatchObject({ tag: 'task', fields: { status: 'To do', due: '' } });
+    nb.undoOp(legacyTagId);
+    expect(nb.getEntity('b-intro')).toBeNull();
+    expect(nb.getPage('page-today').blocks.find((block) => block.id === 'b-intro')?.tag).toBeNull();
+  });
+
+  it('round-trips retagged blocks, entity fields and tag payloads through sync snapshots and undo', () => {
+    nb.ensureTag('spark');
+    nb.updateTagSchema('spark', [
+      { key: 'status', label: 'Status', type: 'choice', options: ['Open', 'Done'] },
+      { key: 'effort', label: 'Effort', type: 'number' },
+    ]);
+    const before = nb.getEntity('task-library')!;
+    nb.setBlockTag('task-library', 'spark');
+    const tagOp = nb.listOps()[0];
+    const snapshot = nb.exportSyncSnapshot('retag-sync');
+    expect(snapshot.tags.find((tag) => tag.name === 'spark')?.fields).toHaveLength(2);
+    expect(snapshot.blocks.find((block) => block.id === 'task-library')?.tag).toBe('spark');
+    expect(snapshot.entities.find((entity) => entity.id === 'task-library')).toMatchObject({
+      tag: 'spark',
+      fields: { status: 'Done', effort: 0 },
+    });
+    const snapshotOp = snapshot.opLog.find((op) => op.id === tagOp.id);
+    expect(snapshotOp?.oldValue).toEqual({ tag: 'task', fields: before.fields });
+    expect(snapshotOp?.newValue).toEqual({ tag: 'spark', fields: { status: 'Done', effort: 0 } });
+
+    const other = Notebook.open(path.join(dir, 'Other.sqlite'));
+    try {
+      other.importSyncSnapshot(JSON.parse(JSON.stringify(snapshot)), 'retag-sync');
+      expect(other.getEntity('task-library')).toMatchObject({ tag: 'spark', fields: { status: 'Done', effort: 0 } });
+      expect(other.getPage('page-today').blocks.find((block) => block.id === 'task-library')?.tag).toBe('spark');
+      expect(other.getOp(tagOp.id)?.summary).toBe('You changed task-library from #task to #spark');
+      other.undoOp(tagOp.id);
+      expect(other.getEntity('task-library')).toMatchObject({ tag: 'task', fields: before.fields });
+      expect(other.getPage('page-today').blocks.find((block) => block.id === 'task-library')?.tag).toBe('task');
+    } finally {
+      other.close();
+    }
   });
 });
 

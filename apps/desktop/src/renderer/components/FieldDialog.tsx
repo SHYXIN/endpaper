@@ -10,11 +10,13 @@ function stars(value: unknown): string {
 interface Props {
   entity: EntityRecord;
   schema: TagSchema;
+  tags: TagSchema[];
   onClose: () => void;
   onSave: (patch: Record<string, unknown>) => Promise<void>;
+  onChangeTag: (newTag: string | null) => Promise<void>;
 }
 
-export function FieldDialog({ entity, schema, onClose, onSave }: Props) {
+export function FieldDialog({ entity, schema, tags, onClose, onSave, onChangeTag }: Props) {
   const { t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [draft, setDraft] = useState<Record<string, unknown>>(() => ({ ...entity.fields }));
@@ -47,6 +49,22 @@ export function FieldDialog({ entity, schema, onClose, onSave }: Props) {
   }, []);
 
   const setField = (key: string, value: unknown) => setDraft((prev) => ({ ...prev, [key]: value }));
+
+  async function handleTagChange(next: string) {
+    const nextTag = next === '' ? null : next;
+    if (nextTag === entity.tag) return;
+    setSaving(true);
+    setError('');
+    try {
+      await onChangeTag(nextTag);
+      dialogRef.current?.close();
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  }
 
   async function handleSave() {
     setSaving(true);
@@ -84,6 +102,24 @@ export function FieldDialog({ entity, schema, onClose, onSave }: Props) {
       </header>
 
       <div className="dialog-fields">
+        <label className="field">
+          <span className="field-label">{t('Tag')}</span>
+          <select
+            data-testid="field-tag-select"
+            aria-label={t('Tag for this entity')}
+            value={entity.tag}
+            disabled={saving}
+            onChange={(event) => void handleTagChange(event.target.value)}
+          >
+            {tags.map((tag) => (
+              <option key={tag.name} value={tag.name}>
+                #{tag.name}
+              </option>
+            ))}
+            <option value="">{t('No tag')}</option>
+          </select>
+        </label>
+        <p className="dialog-note">{t('Changing the tag keeps field values that still fit the new schema.')}</p>
         <div className="field-grid">
           {schema.fields.map((def) => {
             const value = draft[def.key];

@@ -16,6 +16,7 @@ import {
   coerceFieldValue,
   defaultFieldsFor,
   emptyTagSchema,
+  fieldsForTagChange,
   normalizeTagName,
   normalizeTagFields,
   sameJson,
@@ -110,6 +111,11 @@ interface TagMetaValue {
   color: string;
 }
 
+interface TagChangeValue {
+  tag: string | null;
+  fields: Record<string, unknown> | null;
+}
+
 interface OpRow {
   id: number;
   ts: string;
@@ -174,6 +180,25 @@ function parseJson<T>(raw: string | null): T | null {
     return null;
   }
 }
+
+/** Read a tag-change payload. Legacy rows stored only the tag string or null. */
+function readTagChange(raw: unknown): TagChangeValue {
+  if (typeof raw === 'string') return { tag: raw, fields: null };
+  if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+    const record = raw as { tag?: unknown; fields?: unknown };
+    const fields = record.fields;
+    return {
+      tag: typeof record.tag === 'string' ? record.tag : null,
+      fields:
+        fields !== null && typeof fields === 'object' && !Array.isArray(fields)
+          ? (fields as Record<string, unknown>)
+          : null,
+    };
+  }
+  return { tag: null, fields: null };
+}
+
+const TAGGABLE_BLOCK_KINDS: readonly string[] = ['paragraph', 'heading', 'bullet', 'task'];
 
 function truncate(text: string, max = 56): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
@@ -415,24 +440,11 @@ export class Notebook {
       const nextFields = normalizeTagFields(fieldsInput);
       if (sameJson(existing.fields, nextFields)) return existing;
       const nextSchema: TagSchema = { ...existing, fields: nextFields };
-      const defaults = defaultFieldsFor(nextSchema);
       const oldEntities: Record<string, Record<string, unknown>> = {};
       const newEntities: Record<string, Record<string, unknown>> = {};
       for (const entity of this.listEntities({ tag: name, limit: 100000 })) {
         oldEntities[entity.id] = entity.fields;
-        const merged: Record<string, unknown> = {};
-        for (const def of nextFields) {
-          const value = entity.fields[def.key];
-          if (value === undefined) merged[def.key] = defaults[def.key];
-          else {
-            try {
-              merged[def.key] = coerceFieldValue(def, value);
-            } catch {
-              merged[def.key] = defaults[def.key];
-            }
-          }
-        }
-        newEntities[entity.id] = merged;
+        newEntities[entity.id] = fieldsForTagChange(entity.fields, existing, nextSchema);
       }
       const oldValue = { fields: existing.fields, entities: oldEntities };
       const newValue = { fields: nextFields, entities: newEntities };
@@ -1236,9 +1248,10 @@ export class Notebook {
           );
         }
         if ((old.tag ?? null) !== (block.tag ?? null)) {
+          const { oldValue, newValue } = this.tagChangeValues(block.id, old.tag ?? null, block.tag ?? null);
           recordApplied(
-            { action: 'update_block', targetTable: 'blocks', targetId: block.id, field: 'tag', oldValue: old.tag, newValue: block.tag },
-            { oldValue: old.tag, newValue: block.tag },
+            { action: 'update_block', targetTable: 'blocks', targetId: block.id, field: 'tag', oldValue, newValue },
+            { oldValue, newValue },
           );
         }
         if (old.parent_id !== block.parentId || old.position !== block.position) {
@@ -1314,6 +1327,56 @@ export class Notebook {
       .prepare('SELECT e.id, e.tag, e.fields_json, b.text AS name, b.position FROM entities e JOIN blocks b ON b.id = e.id WHERE e.id = ?')
       .get(id) as unknown as { id: string; tag: string; fields_json: string; name: string; position: number } | undefined;
     return row ? this.entityRowToRecord(row) : null;
+  }
+
+  private tagChangeValues(blockId: string, oldTag: string | null, newTag: string | null): {
+    oldValue: TagChangeValue;
+    newValue: TagChangeValue;
+  } {
+    const oldFields = oldTag ? (this.getEntity(blockId)?.fields ?? null) : null;
+    const oldSchema = oldTag ? (this.getTag(oldTag) ?? undefined) : undefined;
+    const newSchema = newTag ? this.getTagOrThrow(newTag) : undefined;
+    return {
+      oldValue: { tag: oldTag, fields: oldFields },
+      newValue: { tag: newTag, fields: newSchema ? fieldsForTagChange(oldFields, oldSchema, newSchema) : null },
+    };
+  }
+
+  /**
+   * Retag or untag one taggable block. Compatible old field values survive;
+   * missing, incompatible, and dropped keys follow the new tag's schema. Null
+   * untags the block and removes its entity row. Undo restores the old payload.
+   */
+  setBlockTag(blockId: string, newTag: string | null, actor: Actor = HUMAN): EntityRecord | null {
+    return this.tx(() => {
+      const block = this.db.prepare('SELECT id, kind, tag FROM blocks WHERE id = ?').get(blockId) as
+        | { id: string; kind: string; tag: string | null }
+        | undefined;
+      if (!block) throw new Error(`Block not found: ${blockId}`);
+      if (!TAGGABLE_BLOCK_KINDS.includes(block.kind)) throw new Error(`Block ${blockId} cannot have a tag`);
+      const nextTag = newTag === null ? null : normalizeTagName(newTag);
+      const oldTag = block.tag ?? null;
+      if (oldTag === nextTag) return this.getEntity(blockId);
+
+      if (nextTag) this.ensureTag(nextTag);
+      const { oldValue, newValue } = this.tagChangeValues(blockId, oldTag, nextTag);
+      this.insertOp({
+        actor,
+        action: 'update_block',
+        targetTable: 'blocks',
+        targetId: blockId,
+        field: 'tag',
+        oldValue,
+        newValue,
+        status: 'applied',
+        batchId: randomUUID(),
+      });
+      this.applyDirection(
+        { action: 'update_block', targetTable: 'blocks', targetId: blockId, field: 'tag', oldValue, newValue },
+        'forward',
+      );
+      return this.getEntity(blockId);
+    });
   }
 
   private applyFieldPatch(entityId: string, patch: Record<string, unknown>, actor: Actor, status: 'applied' | 'pending'): WriteResult {
@@ -1578,8 +1641,12 @@ export class Notebook {
         const block = this.db.prepare('SELECT text FROM blocks WHERE id = ?').get(row.target_id) as { text: string } | undefined;
         const currentText = block?.text ?? '';
         if (row.field === 'tag') {
-          if (oldValue) return `${actor} changed ${row.target_id} from #${String(oldValue)} to #${String(newValue)}`;
-          return `${actor} tagged "${truncate(currentText, 40)}" as #${String(newValue)}`;
+          const before = readTagChange(oldValue).tag;
+          const after = readTagChange(newValue).tag;
+          if (before && after) return `${actor} changed ${row.target_id} from #${before} to #${after}`;
+          if (before) return `${actor} untagged "${truncate(currentText, 40)}" from #${before}`;
+          if (after) return `${actor} tagged "${truncate(currentText, 40)}" as #${after}`;
+          return `${actor} updated block ${row.target_id}`;
         }
         if (row.field === 'kind') return `${actor} changed block type from ${String(oldValue)} to ${String(newValue)}`;
         if (row.field === 'text') return `${actor} edited "${truncate(String(oldValue ?? ''), 32)}" to "${truncate(String(newValue ?? ''), 32)}"`;
@@ -1719,18 +1786,20 @@ export class Notebook {
       }
       case 'update_block': {
         if (op.field === 'tag') {
-          const newTag = value as string | null;
+          const next = readTagChange(value);
+          const newTag = next.tag;
           if (newTag) this.ensureTag(newTag);
           this.db.prepare('UPDATE blocks SET tag = ? WHERE id = ?').run(newTag, op.targetId);
           if (newTag) {
             const existing = this.db.prepare('SELECT id FROM entities WHERE id = ?').get(op.targetId) as { id: string } | undefined;
-            const defaults = JSON.stringify(defaultFieldsFor(this.getTagOrThrow(newTag)));
+            const fields = next.fields ?? defaultFieldsFor(this.getTagOrThrow(newTag));
+            const fieldsJson = JSON.stringify(fields);
             if (existing) {
-              this.db.prepare('UPDATE entities SET tag = ?, fields_json = ? WHERE id = ?').run(newTag, defaults, op.targetId);
+              this.db.prepare('UPDATE entities SET tag = ?, fields_json = ? WHERE id = ?').run(newTag, fieldsJson, op.targetId);
             } else {
               this.db
                 .prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
-                .run(op.targetId, newTag, defaults);
+                .run(op.targetId, newTag, fieldsJson);
             }
           } else {
             this.db.prepare('DELETE FROM entities WHERE id = ?').run(op.targetId);

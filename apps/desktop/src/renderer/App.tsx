@@ -288,6 +288,16 @@ export function App() {
     return payload;
   }, []);
 
+  const handleSetBlockTag = useCallback(
+    async (blockId: string, newTag: string | null) => {
+      const res = await window.endpaper.setBlockTag(blockId, newTag);
+      applyState(res.state);
+      const pageId = activePageIdRef.current;
+      if (pageId) await reloadPage(pageId, true);
+    },
+    [applyState, reloadPage],
+  );
+
   // Poll for writes made by the MCP server (or another process) and refresh the UI.
   useEffect(() => {
     const timer = setInterval(async () => {
@@ -1340,9 +1350,13 @@ export function App() {
           key={dialogEntity.id}
           entity={dialogEntity}
           schema={dialogSchema}
+          tags={state.tags}
           onClose={() => setDialogEntityId(null)}
           onSave={async (patch) => {
             await patchEntity(dialogEntity.id, patch);
+          }}
+          onChangeTag={async (newTag) => {
+            await handleSetBlockTag(dialogEntity.id, newTag);
           }}
         />
       ) : null}

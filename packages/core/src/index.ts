@@ -9,6 +9,7 @@ export {
   emptyTagSchema,
   defaultFieldsFor,
   coerceFieldValue,
+  fieldsForTagChange,
   validatePatch,
   normalizeTagFields,
   sameJson,

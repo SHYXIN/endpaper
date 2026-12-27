@@ -58,6 +58,8 @@ const api = {
     ipcRenderer.invoke('endpaper:savePage', pageId, blocks),
   updateEntityFields: (entityId: string, patch: Record<string, unknown>): Promise<{ state: NotebookState; result: WriteResult }> =>
     ipcRenderer.invoke('endpaper:updateEntityFields', entityId, patch),
+  setBlockTag: (blockId: string, newTag: string | null): Promise<{ state: NotebookState }> =>
+    ipcRenderer.invoke('endpaper:setBlockTag', blockId, newTag),
   createPage: (title: string, parentPageId?: string | null): Promise<{ state: NotebookState; page: PagePayload }> =>
     ipcRenderer.invoke('endpaper:createPage', title, parentPageId ?? null),
   renamePage: (pageId: string, title: string): Promise<{ state: NotebookState; page: PagePayload }> =>

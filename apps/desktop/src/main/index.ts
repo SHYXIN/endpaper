@@ -110,6 +110,10 @@ function registerIpc(): void {
     const result = nb().updateEntityFields(entityId, patch);
     return { state: nb().getState(), result };
   });
+  ipcMain.handle('endpaper:setBlockTag', (_event, blockId: string, newTag: string | null) => {
+    nb().setBlockTag(blockId, newTag ?? null);
+    return { state: nb().getState() };
+  });
   ipcMain.handle('endpaper:createPage', (_event, title: string, parentPageId?: string | null) => {
     const page = nb().createPage(title, parentPageId ?? null);
     return { state: nb().getState(), page: nb().getPage(page.id) };

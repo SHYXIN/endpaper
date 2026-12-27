@@ -152,6 +152,9 @@ const zh: Record<string, string> = {
   'This tag has no typed fields yet.': '此标签还没有类型化字段。',
   'Changes sync to the sentence, table and board.': '更改会同步到句子、表格和看板。',
   Save: '保存',
+  'Tag for this entity': '此实体的标签',
+  'No tag': '无标签',
+  'Changing the tag keeps field values that still fit the new schema.': '更改标签时会保留仍符合新结构的字段值。',
 
   // History
   Never: '从未',

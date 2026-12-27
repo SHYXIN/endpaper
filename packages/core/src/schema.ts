@@ -96,6 +96,36 @@ export function coerceFieldValue(def: FieldDef, value: unknown): unknown {
   throw new Error(`Unknown field type for "${def.key}"`);
 }
 
+/**
+ * Build the field map for an entity that moves to a new tag. Values whose key
+ * exists on the new schema and whose value passes that schema's coercion rule
+ * are kept. Missing or incompatible values take the new default, and old keys
+ * that the new schema does not define are dropped. The old schema is accepted
+ * for call-site symmetry; validity is always judged by the new field
+ * definitions, the same way updateTagSchema merges its fields.
+ */
+export function fieldsForTagChange(
+  oldFields: Record<string, unknown> | null | undefined,
+  _oldSchema: TagSchema | undefined,
+  newSchema: TagSchema,
+): Record<string, unknown> {
+  const defaults = defaultFieldsFor(newSchema);
+  const source = oldFields ?? {};
+  const fields: Record<string, unknown> = {};
+  for (const def of newSchema.fields) {
+    if (source[def.key] === undefined) {
+      fields[def.key] = defaults[def.key];
+      continue;
+    }
+    try {
+      fields[def.key] = coerceFieldValue(def, source[def.key]);
+    } catch {
+      fields[def.key] = defaults[def.key];
+    }
+  }
+  return fields;
+}
+
 export function validatePatch(tag: TagSchema, patch: Record<string, unknown>): Record<string, unknown> {
   if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
     throw new Error('Fields must be an object');
