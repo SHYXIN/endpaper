@@ -179,4 +179,25 @@ describe('core sync client with real server', () => {
     expect(a.getSyncConfig().configured).toBe(false);
     await expect(a.syncNow()).rejects.toThrow(/not configured/);
   });
+
+  it('syncs page parentId across devices and keeps page trash local-only', async () => {
+    const a = device('device-a');
+    configure(a);
+    await a.syncNow();
+    const b = device('device-b');
+    configure(b);
+    await b.syncNow({ force: 'pull' });
+    a.setPageParent('page-reading', 'page-today');
+    const temp = a.createPage('Trash only here');
+    a.deletePage(temp.id);
+    expect(a.listTrash().map((entry) => entry.pageId)).toContain(temp.id);
+    const pushed = await a.syncNow();
+    expect(pushed).toMatchObject({ action: 'pushed', remoteRevision: 2 });
+    const pulled = await b.syncNow();
+    expect(pulled).toMatchObject({ action: 'pulled', remoteRevision: 2 });
+    expect(b.listPages().find((page) => page.id === 'page-reading')?.parentId).toBe('page-today');
+    expect(b.listPages().some((page) => page.id === temp.id)).toBe(false);
+    expect(b.listTrash()).toEqual([]);
+    expect(hashOf(a)).toBe(hashOf(b));
+  });
 });

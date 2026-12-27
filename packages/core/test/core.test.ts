@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { Notebook } from '../src/index.js';
+import { Notebook, attachmentText } from '../src/index.js';
 
 let dir: string;
 let file: string;
@@ -512,5 +512,282 @@ describe('exports', () => {
     const files = nb.exportToFiles(out);
     expect(readFileSync(files.markdownPath, 'utf8')).toBe(md);
     expect(JSON.parse(readFileSync(files.jsonPath, 'utf8')).format).toBe('endpaper-notebook');
+  });
+});
+
+describe('page hierarchy: nesting, sibling order and move ops', () => {
+  it('returns parentId, appends children among siblings, and records parentId in create_page snapshots', () => {
+    expect(nb.listPages().every((page) => page.parentId === null)).toBe(true);
+    const first = nb.createPage('Nested one', 'page-today');
+    expect(first).toMatchObject({ title: 'Nested one', parentId: 'page-today', position: 0 });
+    const second = nb.createPage('Nested two', 'page-today');
+    expect(second).toMatchObject({ parentId: 'page-today', position: 1 });
+    const root = nb.createPage('Another root');
+    expect(root).toMatchObject({ parentId: null, position: 2 });
+    expect(nb.getPage(first.id).page.parentId).toBe('page-today');
+    const createOp = nb.listOps().find((op) => op.action === 'create_page' && op.targetId === first.id)!;
+    const snapshot = createOp.newValue as { parentId: string | null; page: { parentId: string | null; text: string } };
+    expect(snapshot.parentId).toBe('page-today');
+    expect(snapshot.page.parentId).toBeNull();
+    expect(snapshot.page.text).toBe('Nested one');
+    expect(nb.listPages().find((page) => page.id === second.id)?.parentId).toBe('page-today');
+  });
+
+  it('rejects missing, non-page, self and descendant parents without writing ops', () => {
+    const parent = nb.createPage('Parent page');
+    const child = nb.createPage('Child page', parent.id);
+    const before = nb.listOps(5000).length;
+    expect(() => nb.createPage('Bad child', 'b-intro')).toThrow(/Parent is not a page/);
+    expect(() => nb.createPage('Bad child', 'no-such-page')).toThrow(/Parent page not found/);
+    expect(() => nb.setPageParent(parent.id, parent.id)).toThrow(/own parent/);
+    expect(() => nb.setPageParent(parent.id, 'no-such-page')).toThrow(/Parent page not found/);
+    expect(() => nb.setPageParent(parent.id, 'b-intro')).toThrow(/Parent is not a page/);
+    expect(() => nb.setPageParent('no-such-page', null)).toThrow(/Page not found/);
+    expect(() => nb.setPageParent(parent.id, child.id)).toThrow(/descendant/);
+    expect(nb.listOps(5000).length).toBe(before);
+    const unchanged = nb.setPageParent(child.id, parent.id);
+    expect(unchanged).toEqual(nb.listPages().find((page) => page.id === child.id));
+    expect(nb.listOps(5000).length).toBe(before);
+  });
+
+  it('reparents to the end of new siblings, swaps adjacent siblings and undoes moves', () => {
+    const a = nb.createPage('Alpha');
+    const b = nb.createPage('Beta');
+    const c = nb.createPage('Gamma');
+    expect(nb.setPageParent(b.id, a.id)).toMatchObject({ parentId: a.id, position: 0 });
+    expect(nb.setPageParent(c.id, a.id)).toMatchObject({ parentId: a.id, position: 1 });
+    const children = () =>
+      nb
+        .listPages()
+        .filter((page) => page.parentId === a.id)
+        .sort((x, y) => x.position - y.position || x.id.localeCompare(y.id))
+        .map((page) => page.id);
+    const beforeNoop = nb.listOps(5000).length;
+    expect(nb.movePage(b.id, 'up')).toEqual(nb.listPages().find((page) => page.id === b.id));
+    expect(nb.movePage(c.id, 'down')).toEqual(nb.listPages().find((page) => page.id === c.id));
+    expect(nb.listOps(5000).length).toBe(beforeNoop);
+    expect(children()).toEqual([b.id, c.id]);
+    expect(nb.movePage(c.id, 'up')).toMatchObject({ id: c.id, parentId: a.id, position: 0 });
+    expect(children()).toEqual([c.id, b.id]);
+    const reorderOp = nb.listOps().find((op) => op.action === 'move_page' && op.targetId === c.id)!;
+    expect(reorderOp.summary).toBe('You moved page "Gamma" up');
+    nb.undoOp(reorderOp.id);
+    expect(children()).toEqual([b.id, c.id]);
+    expect(nb.movePage(b.id, 'down')).toMatchObject({ position: 1 });
+    expect(children()).toEqual([c.id, b.id]);
+    expect(nb.movePage(b.id, 'up')).toMatchObject({ position: 0 });
+    expect(children()).toEqual([b.id, c.id]);
+    const movedToRoot = nb.setPageParent(b.id, null);
+    expect(movedToRoot).toMatchObject({ parentId: null, position: 3 });
+    expect(movedToRoot.title).toBe('Beta');
+    const rootMoveOp = nb
+      .listOps()
+      .find(
+        (op) =>
+          op.action === 'move_page' &&
+          op.targetId === b.id &&
+          (op.newValue as { parentId: string | null }).parentId === null,
+      )!;
+    expect(rootMoveOp.summary).toBe('You moved page "Beta" to top level');
+    nb.undoOp(rootMoveOp.id);
+    expect(nb.listPages().find((page) => page.id === b.id)).toMatchObject({ parentId: a.id, position: 0 });
+  });
+
+  it('rejects deleting or undoing creation of a page that still has child pages', () => {
+    const parent = nb.createPage('Parent page');
+    const child = nb.createPage('Child page', parent.id);
+    const before = nb.listOps(5000).length;
+    expect(() => nb.deletePage(parent.id)).toThrow(/child pages/);
+    expect(nb.listPages().some((page) => page.id === parent.id)).toBe(true);
+    expect(nb.listTrash()).toEqual([]);
+    expect(nb.listOps(5000).length).toBe(before);
+    const parentCreate = nb.listOps().find((op) => op.action === 'create_page' && op.targetId === parent.id)!;
+    expect(() => nb.undoOp(parentCreate.id)).toThrow(/child pages/);
+    expect(nb.listPages().some((page) => page.id === parent.id)).toBe(true);
+    expect(nb.getOp(parentCreate.id)?.status).toBe('applied');
+    nb.setPageParent(child.id, null);
+    expect(nb.deletePage(parent.id).parentId).toBeNull();
+  });
+});
+
+describe('local page trash', () => {
+  it('stores a full snapshot and restore brings back blocks, entities, queries, attachments and mentions', () => {
+    const parent = nb.createPage('Restore parent');
+    const child = nb.createPage('Restore child', parent.id);
+    const querySpec = JSON.stringify({ version: 1, tag: 'book', filter: 'Tolkien', sort: 'name', direction: 'asc', limit: 10 });
+    const attachment = attachmentText({
+      version: 1,
+      fileName: 'restore.txt',
+      mimeType: 'text/plain',
+      data: Buffer.from('restore me').toString('base64'),
+    });
+    nb.savePage(child.id, [
+      { id: 'c-heading', kind: 'heading', text: 'Restore heading', tag: null, depth: 0 },
+      { id: 'c-note', kind: 'paragraph', text: 'Nested child paragraph', tag: null, depth: 1 },
+      { id: 'c-entity', kind: 'bullet', text: 'Restorable Book', tag: 'book', depth: 0 },
+      { id: 'c-mention', kind: 'paragraph', text: 'See @[page:page-reading] and @[entity:book-hobbit]', tag: null, depth: 0 },
+      { id: 'c-query', kind: 'query', text: querySpec, tag: null, depth: 0 },
+      { id: 'c-attach', kind: 'attachment', text: attachment, tag: null, depth: 0 },
+    ]);
+    nb.updateEntityFields('c-entity', { author: 'Restore Author', status: 'Reading', rating: 5 });
+    const blocksBefore = JSON.stringify(nb.getPage(child.id).blocks);
+    const entityBefore = nb.getEntity('c-entity');
+    const outgoingBefore = nb.getPageLinks(child.id).outgoing;
+    nb.deletePage(child.id);
+    expect(nb.listPages().some((page) => page.id === child.id)).toBe(false);
+    const deleteOp = nb.listOps().find((op) => op.action === 'delete_page' && op.targetId === child.id)!;
+    const entry = nb.listTrash().find((candidate) => candidate.pageId === child.id)!;
+    expect(entry.title).toBe('Restore child');
+    expect(Object.keys(entry).sort()).toEqual(['deletedAt', 'pageId', 'title']);
+    expect('snapshot' in (entry as unknown as Record<string, unknown>)).toBe(false);
+    const raw = new DatabaseSync(file);
+    const storedRow = raw.prepare('SELECT value FROM sync_state WHERE key = ?').get('trash.pages') as { value: string };
+    raw.close();
+    const stored = JSON.parse(storedRow.value) as Array<{ snapshot: { parentId: string; blocks: Array<{ id: string }> } }>;
+    expect(stored).toHaveLength(1);
+    expect(stored[0].snapshot.parentId).toBe(parent.id);
+    expect(stored[0].snapshot.blocks.some((block) => block.id === 'c-entity')).toBe(true);
+    const later = nb.updateEntityFields('book-hobbit', { rating: 2 });
+    nb.undoOp(later.opIds[0]);
+    expect(nb.listTrash().some((candidate) => candidate.pageId === child.id)).toBe(true);
+    const restored = nb.restoreTrashPage(child.id);
+    expect(restored).toMatchObject({ id: child.id, title: 'Restore child', parentId: parent.id });
+    expect(nb.listTrash()).toEqual([]);
+    expect(JSON.stringify(nb.getPage(child.id).blocks)).toBe(blocksBefore);
+    expect(nb.getEntity('c-entity')).toEqual(entityBefore);
+    expect(nb.getPageLinks(child.id).outgoing).toEqual(outgoingBefore);
+    expect(nb.getPageLinks('page-reading').backlinks.some((backlink) => backlink.pageId === child.id && backlink.blockId === 'c-mention')).toBe(true);
+    const restoreOp = nb
+      .listOps()
+      .find((op) => op.action === 'create_page' && op.targetId === child.id && op.id > deleteOp.id && op.status === 'applied')!;
+    expect((restoreOp.newValue as { parentId: string | null }).parentId).toBe(parent.id);
+    expect(restoreOp.summary).toBe('You created page "Restore child"');
+    nb.undoOp(restoreOp.id);
+    expect(nb.listPages().some((page) => page.id === child.id)).toBe(false);
+    expect(nb.listTrash()).toEqual([]);
+    expect(() => nb.restoreTrashPage(child.id)).toThrow(/Trash entry not found/);
+  });
+
+  it('replaces re-deleted entries, removes trash on History undo, purges forever and stays out of sync and export', async () => {
+    const page = nb.createPage('Trash temp');
+    nb.savePage(page.id, [{ id: 'trash-temp-text', kind: 'paragraph', text: 'Trash content', tag: null, depth: 0 }]);
+    nb.deletePage(page.id);
+    const firstEntry = nb.listTrash()[0];
+    expect(nb.getSyncStateValues()['trash.pages']).toContain(page.id);
+    const syncSnapshot = nb.exportSyncSnapshot('local-trash');
+    expect(Object.prototype.hasOwnProperty.call(syncSnapshot, 'trash')).toBe(false);
+    expect(JSON.stringify(syncSnapshot)).not.toContain('trash.pages');
+    const exported = JSON.parse(nb.exportJSON());
+    expect(exported.trash).toBeUndefined();
+    expect(exported.pages.some((candidate: { id: string }) => candidate.id === page.id)).toBe(false);
+    const firstDeleteOp = nb.listOps().find((op) => op.action === 'delete_page' && op.targetId === page.id)!;
+    nb.undoOp(firstDeleteOp.id);
+    expect(nb.listPages().some((candidate) => candidate.id === page.id)).toBe(true);
+    expect(nb.listTrash()).toEqual([]);
+    await new Promise<void>((resolve) => {
+      setTimeout(() => {
+        nb.deletePage(page.id);
+        const trash = nb.listTrash();
+        expect(trash.filter((entry) => entry.pageId === page.id)).toHaveLength(1);
+        expect(trash[0].deletedAt > firstEntry.deletedAt).toBe(true);
+        nb.restoreTrashPage(page.id);
+        expect(nb.listTrash()).toEqual([]);
+        nb.deletePage(page.id);
+        const deleteAgainOp = nb.listOps().find((op) => op.action === 'delete_page' && op.targetId === page.id)!;
+        nb.undoOp(deleteAgainOp.id);
+        expect(nb.listTrash()).toEqual([]);
+        expect(nb.listPages().some((candidate) => candidate.id === page.id)).toBe(true);
+        nb.deletePage(page.id);
+        nb.purgeTrashPage(page.id);
+        expect(nb.listTrash()).toEqual([]);
+        expect(nb.listPages().some((candidate) => candidate.id === page.id)).toBe(false);
+        expect(() => nb.purgeTrashPage(page.id)).toThrow(/Trash entry not found/);
+        expect(nb.getSyncStateValues()['trash.pages']).toBeUndefined();
+        resolve();
+      }, 10);
+    });
+  });
+
+  it('includes parentId in export and sync snapshots and imports older snapshots without parentId as null', () => {
+    const child = nb.createPage('Nested export', 'page-today');
+    const json = JSON.parse(nb.exportJSON());
+    expect(json.pages.find((page: { id: string }) => page.id === child.id).parentId).toBe('page-today');
+    expect(json.pages.find((page: { id: string }) => page.id === 'page-today').parentId).toBeNull();
+    const snapshot = nb.exportSyncSnapshot('parent-export');
+    expect(snapshot.pages.find((page) => page.id === child.id)).toMatchObject({
+      title: 'Nested export',
+      position: 0,
+      parentId: 'page-today',
+    });
+    expect(snapshot.pages.find((page) => page.id === 'page-reading')?.parentId).toBeNull();
+    expect(snapshot.pages).toEqual(nb.listPages());
+    const legacy = JSON.parse(JSON.stringify(snapshot)) as { pages: Array<Record<string, unknown>> };
+    for (const page of legacy.pages) delete page.parentId;
+    nb.importSyncSnapshot(legacy, 'parent-export');
+    expect(nb.listPages().every((page) => page.parentId === null)).toBe(true);
+    expect(nb.listPages().some((page) => page.id === child.id)).toBe(true);
+    nb.importSyncSnapshot(JSON.parse(JSON.stringify(snapshot)), 'parent-export');
+    expect(nb.listPages().find((page) => page.id === child.id)?.parentId).toBe('page-today');
+  });
+
+  it('keeps block-tree search, links and entity page targeting with nested pages', () => {
+    const parent = nb.createPage('Tree parent');
+    const child = nb.createPage('Tree child', parent.id);
+    nb.savePage(child.id, [
+      { id: 'hierarchy-text', kind: 'paragraph', text: 'Hierarchy unique block text', tag: null, depth: 0 },
+      { id: 'hierarchy-entity', kind: 'bullet', text: 'Hierarchy Unique Book', tag: 'book', depth: 0 },
+      { id: 'hierarchy-mention', kind: 'paragraph', text: 'Links to @[page:page-reading]', tag: null, depth: 0 },
+    ]);
+    expect(nb.search('Hierarchy unique block text').find((hit) => hit.id === 'hierarchy-text')?.pageId).toBe(child.id);
+    expect(nb.search('Hierarchy Unique Book').find((hit) => hit.id === 'hierarchy-entity')?.pageId).toBe(child.id);
+    expect(nb.getEntity('hierarchy-entity')?.pageId).toBe(child.id);
+    expect(nb.getPageLinks(child.id).outgoing).toContainEqual({
+      kind: 'page',
+      id: 'page-reading',
+      label: 'Reading list',
+      exists: true,
+    });
+    expect(
+      nb
+        .getPageLinks('page-reading')
+        .backlinks.some((backlink) => backlink.pageId === child.id && backlink.blockId === 'hierarchy-mention'),
+    ).toBe(true);
+    expect(nb.getPage(parent.id).blocks.some((block) => block.id.startsWith('hierarchy-'))).toBe(false);
+  });
+});
+
+describe('schema migration: page_parent_id on an existing database', () => {
+  it('adds the column to an old blocks table and defaults existing pages to parentId null', () => {
+    const legacyDir = mkdtempSync(path.join(tmpdir(), 'endpaper-migrate-'));
+    const legacyFile = path.join(legacyDir, 'Legacy.sqlite');
+    try {
+      const legacy = new DatabaseSync(legacyFile);
+      legacy.exec(`
+        CREATE TABLE blocks (
+          id TEXT PRIMARY KEY,
+          parent_id TEXT REFERENCES blocks(id) ON DELETE CASCADE,
+          position INTEGER NOT NULL,
+          kind TEXT NOT NULL,
+          text TEXT NOT NULL DEFAULT '',
+          tag TEXT
+        );
+        INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES ('legacy-page', NULL, 0, 'page', 'Legacy page', NULL);
+        INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES ('legacy-child', 'legacy-page', 0, 'paragraph', 'Legacy text', NULL);
+      `);
+      legacy.close();
+      const migrated = Notebook.open(legacyFile);
+      try {
+        expect(migrated.listPages()).toEqual([{ id: 'legacy-page', title: 'Legacy page', position: 0, parentId: null }]);
+        expect(migrated.getPage('legacy-page').blocks.map((block) => block.text)).toEqual(['Legacy text']);
+      } finally {
+        migrated.close();
+      }
+      const check = new DatabaseSync(legacyFile);
+      const columns = check.prepare('PRAGMA table_info(blocks)').all().map((row) => (row as { name: string }).name);
+      check.close();
+      expect(columns).toContain('page_parent_id');
+    } finally {
+      rmSync(legacyDir, { recursive: true, force: true });
+    }
   });
 });

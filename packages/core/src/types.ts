@@ -19,6 +19,33 @@ export interface PageInfo {
   id: string;
   title: string;
   position: number;
+  parentId: string | null;
+}
+
+export interface PageSnapshotBlock {
+  id?: string;
+  parentId: string | null;
+  position: number;
+  kind: string;
+  text: string;
+  tag: string | null;
+  fields?: Record<string, unknown>;
+}
+
+export interface PageSnapshot {
+  parentId: string | null;
+  page: PageSnapshotBlock;
+  blocks: Array<PageSnapshotBlock & { id: string }>;
+}
+
+export interface TrashEntry {
+  pageId: string;
+  title: string;
+  deletedAt: string;
+}
+
+export interface StoredTrashEntry extends TrashEntry {
+  snapshot: PageSnapshot;
 }
 
 export interface SearchHit {
@@ -102,6 +129,7 @@ export type OpAction =
   | 'create_page'
   | 'rename_page'
   | 'delete_page'
+  | 'move_page'
   | 'update_tag_schema';
 
 export type OpStatus = 'applied' | 'pending' | 'rejected' | 'reverted';
@@ -171,12 +199,19 @@ export interface SyncSnapshotOp {
   revertedBy: number | null;
 }
 
+export interface SyncSnapshotPage {
+  id: string;
+  title: string;
+  position: number;
+  parentId: string | null;
+}
+
 export interface SyncSnapshotData {
   format: 'endpaper-sync-snapshot';
   version: 1;
   notebookId: string;
   tags: TagSchema[];
-  pages: Array<{ id: string; title: string; position: number }>;
+  pages: SyncSnapshotPage[];
   blocks: SyncSnapshotBlock[];
   entities: Array<{ id: string; tag: string; fields: Record<string, unknown> }>;
   opLog: SyncSnapshotOp[];

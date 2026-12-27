@@ -1446,6 +1446,445 @@ try {
     };
   });
 
+  await step('criterion 1h: page hierarchy nests, reorders and survives reload; trash restores and purges a deleted page', async () => {
+    expect((await page.locator('[data-testid="document-view"]').count()) === 1, 'hierarchy check should start in document view');
+    expect((await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'hierarchy check should start on page-today');
+
+    const pagesBefore = JSON.stringify(nb.listPages());
+    const todayBefore = JSON.stringify(nb.getPage('page-today').blocks);
+    const trashBefore = JSON.stringify(nb.listTrash());
+    const trashCountBeforeDelete = nb.listTrash().length;
+    const originalViewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+    const names = ['Hierarchy Alpha', 'Hierarchy Beta', 'Hierarchy Gamma'];
+    const tempIds = [];
+
+    for (const name of names) {
+      const previousCount = nb.listPages().length;
+      await page.locator('[data-testid="new-page"]').click();
+      await waitFor(() => nb.listPages().length === previousCount + 1, `new page for ${name} was not created`);
+      const created = nb.listPages().find((candidate) => candidate.title === 'Untitled page');
+      expect(Boolean(created), `new page for ${name} should start as Untitled page`);
+      await waitFor(
+        async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Untitled page',
+        `new page for ${name} did not open`,
+      );
+      tempIds.push(created.id);
+      await page.locator(`[data-testid="rename-page-${created.id}"]`).click();
+      const renameInput = page.locator('[data-testid="rename-page-input"]');
+      await renameInput.waitFor();
+      await renameInput.fill(name);
+      await renameInput.press('Enter');
+      await waitFor(() => nb.listPages().find((candidate) => candidate.id === created.id)?.title === name, `${name} was not renamed`);
+      await waitFor(
+        async () => (await page.locator(`[data-testid="page-${created.id}"]`).textContent())?.includes(name),
+        `${name} did not appear in the sidebar`,
+      );
+    }
+    const [alphaId, betaId, gammaId] = tempIds;
+
+    // Type content into the page that will be deleted, restored and purged.
+    await page.waitForTimeout(350);
+    await page.locator('.endpaper-editor .blk-text').first().click();
+    await page.waitForSelector('.endpaper-editor.ProseMirror-focused');
+    await page.waitForTimeout(150);
+    const gammaText = 'Hierarchy content survives trash';
+    await typeSlow(gammaText);
+    await waitFor(() => nb.getPage(gammaId).blocks.some((block) => block.text === gammaText), 'hierarchy page content was not saved');
+    await waitFor(
+      async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved',
+      'hierarchy page content did not finish saving',
+    );
+
+    const sidebarRows = () =>
+      page.evaluate(() =>
+        Array.from(document.querySelectorAll('[data-testid^="page-row-"]')).map((element) => ({
+          id: element.getAttribute('data-page-id'),
+          depth: Number(element.getAttribute('data-depth')),
+        })),
+      );
+
+    const selectParent = async (pageId, parentId) => {
+      await page.locator(`[data-testid="move-page-parent-${pageId}"]`).selectOption(parentId ?? '');
+      await waitFor(
+        () => (nb.listPages().find((candidate) => candidate.id === pageId)?.parentId ?? null) === parentId,
+        `page ${pageId} parent did not change to ${parentId}`,
+      );
+    };
+
+    const optionValues = (pageId) =>
+      page
+        .locator(`[data-testid="move-page-parent-${pageId}"] option`)
+        .evaluateAll((options) => options.map((option) => option.value));
+
+    const childrenOf = (parentId) =>
+      nb
+        .listPages()
+        .filter((candidate) => candidate.parentId === parentId)
+        .sort((a, b) => a.position - b.position || a.id.localeCompare(b.id))
+        .map((candidate) => candidate.id);
+
+    await selectParent(betaId, alphaId);
+    await selectParent(gammaId, alphaId);
+    await waitFor(async () => {
+      const rows = await sidebarRows();
+      const row = (id) => rows.find((candidate) => candidate.id === id);
+      return (
+        row(alphaId)?.depth === 0 &&
+        row(betaId)?.depth === 1 &&
+        row(gammaId)?.depth === 1 &&
+        rows.findIndex((candidate) => candidate.id === alphaId) < rows.findIndex((candidate) => candidate.id === betaId) &&
+        rows.findIndex((candidate) => candidate.id === betaId) < rows.findIndex((candidate) => candidate.id === gammaId)
+      );
+    }, 'sidebar did not show Alpha with Beta and Gamma nested under it');
+    expect(nb.listPages().find((candidate) => candidate.id === betaId)?.parentId === alphaId, 'Beta parentId was not stored');
+    expect(nb.listPages().find((candidate) => candidate.id === gammaId)?.parentId === alphaId, 'Gamma parentId was not stored');
+    expect(
+      raw.prepare('SELECT page_parent_id FROM blocks WHERE id = ?').get(betaId)?.page_parent_id === alphaId,
+      'Beta page_parent_id was not stored in the blocks table',
+    );
+
+    const alphaOptions = await optionValues(alphaId);
+    expect(alphaOptions.includes(''), 'parent select should offer Top level');
+    expect(
+      (await page.locator(`[data-testid="move-page-parent-${alphaId}"] option[value=""]`).textContent())?.trim() === 'Top level',
+      'Top level option label should be readable',
+    );
+    expect(
+      !alphaOptions.includes(alphaId) && !alphaOptions.includes(betaId) && !alphaOptions.includes(gammaId),
+      `Alpha parent options should exclude itself and its descendants: ${JSON.stringify(alphaOptions)}`,
+    );
+    expect(
+      alphaOptions.includes('page-today') && alphaOptions.includes('page-reading'),
+      `Alpha parent options should include other pages: ${JSON.stringify(alphaOptions)}`,
+    );
+    expect(await page.locator(`[data-testid="move-page-up-${betaId}"]`).isDisabled(), 'first child up should be disabled even though a root page precedes it');
+    expect(await page.locator(`[data-testid="move-page-down-${gammaId}"]`).isDisabled(), 'last child down should be disabled');
+    expect(!(await page.locator(`[data-testid="move-page-down-${betaId}"]`).isDisabled()), 'first child should be able to move down');
+    expect(!(await page.locator(`[data-testid="move-page-up-${gammaId}"]`).isDisabled()), 'last child should be able to move up');
+
+    // Move Beta down, then back up, without crossing into another parent.
+    await page.locator(`[data-testid="move-page-down-${betaId}"]`).click();
+    await waitFor(
+      () => JSON.stringify(childrenOf(alphaId)) === JSON.stringify([gammaId, betaId]),
+      'moving Beta down did not swap sibling order',
+    );
+    await waitFor(async () => {
+      const rows = await sidebarRows();
+      const gammaIndex = rows.findIndex((candidate) => candidate.id === gammaId);
+      const betaIndex = rows.findIndex((candidate) => candidate.id === betaId);
+      return gammaIndex >= 0 && betaIndex > gammaIndex && rows[betaIndex]?.depth === 1;
+    }, 'sidebar sibling order did not follow move down');
+    expect(await page.locator(`[data-testid="move-page-down-${betaId}"]`).isDisabled(), 'moved-down last child should have down disabled');
+    expect(!(await page.locator(`[data-testid="move-page-up-${betaId}"]`).isDisabled()), 'moved-down child should be able to move up');
+    await page.locator(`[data-testid="move-page-up-${betaId}"]`).click();
+    await waitFor(
+      () => JSON.stringify(childrenOf(alphaId)) === JSON.stringify([betaId, gammaId]),
+      'moving Beta up did not restore sibling order',
+    );
+    await waitFor(async () => {
+      const rows = await sidebarRows();
+      return rows.findIndex((candidate) => candidate.id === betaId) < rows.findIndex((candidate) => candidate.id === gammaId);
+    }, 'sidebar sibling order did not follow move up');
+
+    // Nest Gamma under Beta, check depth two, then move it out to the root and back.
+    await selectParent(gammaId, betaId);
+    await waitFor(async () => {
+      const rows = await sidebarRows();
+      const row = (id) => rows.find((candidate) => candidate.id === id);
+      return row(alphaId)?.depth === 0 && row(betaId)?.depth === 1 && row(gammaId)?.depth === 2;
+    }, 'Gamma did not nest under Beta at depth two');
+    const betaOptions = await optionValues(betaId);
+    expect(
+      !betaOptions.includes(betaId) && !betaOptions.includes(gammaId) && betaOptions.includes(alphaId),
+      `Beta parent options should exclude itself and its descendants: ${JSON.stringify(betaOptions)}`,
+    );
+    const gammaOptions = await optionValues(gammaId);
+    expect(
+      !gammaOptions.includes(gammaId) && gammaOptions.includes(alphaId) && gammaOptions.includes(betaId),
+      `Gamma parent options should exclude only itself: ${JSON.stringify(gammaOptions)}`,
+    );
+    const alphaChainOptions = await optionValues(alphaId);
+    expect(
+      !alphaChainOptions.includes(alphaId) && !alphaChainOptions.includes(betaId) && !alphaChainOptions.includes(gammaId),
+      `Alpha parent options should exclude the whole branch: ${JSON.stringify(alphaChainOptions)}`,
+    );
+    await selectParent(gammaId, null);
+    await waitFor(async () => {
+      const rows = await sidebarRows();
+      return rows.find((candidate) => candidate.id === gammaId)?.depth === 0;
+    }, 'moving Gamma to the root did not return it to depth zero');
+    expect(
+      (nb.listPages().find((candidate) => candidate.id === gammaId)?.parentId ?? null) === null,
+      'Gamma should be top level after moving to root',
+    );
+    await selectParent(gammaId, betaId);
+    await waitFor(async () => {
+      const rows = await sidebarRows();
+      return rows.find((candidate) => candidate.id === gammaId)?.depth === 2;
+    }, 'moving Gamma under Beta again did not restore depth two');
+    expect(
+      nb.listPages().find((candidate) => candidate.id === gammaId)?.parentId === betaId,
+      'Gamma should return under Beta',
+    );
+    expect(JSON.stringify(childrenOf(alphaId)) === JSON.stringify([betaId]), 'Alpha should keep Beta as its only child');
+    expect(JSON.stringify(childrenOf(betaId)) === JSON.stringify([gammaId]), 'Gamma should be the only child of Beta');
+
+    const checkHierarchyLayout = async (width, shotName) => {
+      await page.setViewportSize({ width, height: 900 });
+      await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === width, `window did not resize to ${width}px for hierarchy`);
+      await page.waitForTimeout(150);
+      const metrics = await page.evaluate(() => {
+        const sidebar = document.querySelector('.sidebar');
+        const sidebarBox = sidebar ? sidebar.getBoundingClientRect() : null;
+        const rect = (element) => {
+          const box = element.getBoundingClientRect();
+          return { left: box.left, right: box.right, width: box.width };
+        };
+        const selects = Array.from(document.querySelectorAll('[data-testid^="move-page-parent-"]'));
+        const titles = Array.from(document.querySelectorAll('.page-item-title'));
+        return {
+          innerWidth: window.innerWidth,
+          docScroll: document.documentElement.scrollWidth,
+          sidebarScroll: sidebar ? sidebar.scrollWidth : 0,
+          sidebarClient: sidebar ? sidebar.clientWidth : 0,
+          sidebar: sidebarBox ? { left: sidebarBox.left, right: sidebarBox.right } : null,
+          selects: selects.map(rect),
+          minTitleWidth: titles.length ? Math.min(...titles.map((element) => element.getBoundingClientRect().width)) : 0,
+          overflowY: sidebar ? getComputedStyle(sidebar).overflowY : '',
+        };
+      });
+      expect(metrics.docScroll <= width + 1, `hierarchy page scrolls sideways at ${width}px: ${JSON.stringify(metrics)}`);
+      expect(metrics.sidebarScroll <= metrics.sidebarClient + 1, `sidebar content overflows at ${width}px: ${JSON.stringify(metrics)}`);
+      expect(
+        Boolean(metrics.sidebar && metrics.sidebar.left >= 0 && metrics.sidebar.right <= width + 1),
+        `sidebar leaves the viewport at ${width}px: ${JSON.stringify(metrics.sidebar)}`,
+      );
+      expect(
+        metrics.selects.length > 0 &&
+          metrics.selects.every(
+            (select) => select.left >= metrics.sidebar.left - 1 && select.right <= metrics.sidebar.right + 1,
+          ),
+        `parent select leaves the sidebar at ${width}px: ${JSON.stringify(metrics.selects)}`,
+      );
+      expect(metrics.minTitleWidth >= 40, `page titles collapse at ${width}px: ${JSON.stringify(metrics.minTitleWidth)}`);
+      expect(metrics.overflowY === 'auto', `sidebar should stay scrollable at ${width}px: ${metrics.overflowY}`);
+      await shot(shotName);
+      return metrics;
+    };
+    await checkHierarchyLayout(1024, '01h-page-hierarchy-1024.png');
+    await checkHierarchyLayout(1440, '01h-page-hierarchy-1440.png');
+    await page.setViewportSize(originalViewport);
+    await waitFor(
+      async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width,
+      'window did not return to its original width after hierarchy layout checks',
+    );
+
+    // Reload and confirm the hierarchy and sibling order persist.
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'reload did not open the first root page',
+    );
+    await waitFor(async () => {
+      const rows = await sidebarRows();
+      const index = (id) => rows.findIndex((candidate) => candidate.id === id);
+      return (
+        rows[index(alphaId)]?.depth === 0 &&
+        rows[index(betaId)]?.depth === 1 &&
+        rows[index(gammaId)]?.depth === 2 &&
+        index(alphaId) < index(betaId) &&
+        index(betaId) < index(gammaId)
+      );
+    }, 'page hierarchy and order did not survive reload');
+    expect(nb.listPages().find((candidate) => candidate.id === betaId)?.parentId === alphaId, 'Beta parentId was lost after reload');
+    expect(nb.listPages().find((candidate) => candidate.id === gammaId)?.parentId === betaId, 'Gamma parentId was lost after reload');
+    await waitFor(
+      async () => (await page.locator('[data-testid="trash-count"]').textContent())?.trim() === String(nb.listTrash().length),
+      'trash count did not load after reload',
+    );
+
+    // Open Gamma, delete it, and check the active-page fallback and the trash entry.
+    await page.locator(`[data-testid="page-${gammaId}"]`).click();
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === names[2],
+      'nested page did not open after reload',
+    );
+    await waitFor(
+      async () => (await page.locator('.endpaper-editor').textContent())?.includes(gammaText),
+      'nested page content was missing after reload',
+    );
+    await page.locator(`[data-testid="delete-page-${gammaId}"]`).click();
+    await page.locator(`[data-testid="confirm-delete-page-${gammaId}"]`).click();
+    await waitFor(() => !nb.listPages().some((candidate) => candidate.id === gammaId), 'nested page was not deleted');
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'deleting the active nested page did not open a remaining page',
+    );
+    await waitFor(async () => (await page.locator(`[data-testid="page-${gammaId}"]`).count()) === 0, 'deleted nested page still shows in the sidebar');
+    const trashAfterDelete = nb.listTrash();
+    expect(trashAfterDelete.length === trashCountBeforeDelete + 1, `trash count after delete=${trashAfterDelete.length}`);
+    expect(trashAfterDelete.some((entry) => entry.pageId === gammaId), 'deleted page is missing from the trash list');
+    await waitFor(
+      async () => (await page.locator('[data-testid="trash-count"]').textContent())?.trim() === String(trashAfterDelete.length),
+      'trash toggle count did not update after delete',
+    );
+    if ((await page.locator('[data-testid="trash-panel"]').count()) === 0) {
+      await page.locator('[data-testid="trash-toggle"]').click();
+    }
+    await page.waitForSelector('[data-testid="trash-panel"]');
+    await page.locator(`[data-testid="trash-entry-${gammaId}"]`).waitFor();
+    const trashEntryText = (await page.locator(`[data-testid="trash-entry-${gammaId}"]`).textContent()) ?? '';
+    expect(trashEntryText.includes(names[2]), `trash entry missing its title: ${trashEntryText}`);
+    expect(trashEntryText.includes('Deleted'), `trash entry missing its deleted time: ${trashEntryText}`);
+    await shot('01h-page-trash.png');
+
+    // History undo restores the page and removes its trash entry.
+    const deleteOp = nb.listOps().find((op) => op.action === 'delete_page' && op.targetId === gammaId);
+    expect(Boolean(deleteOp), 'delete_page op missing for the nested page');
+    await page.locator('[data-testid="history-button"]').click();
+    await page.waitForSelector('[data-testid="history-drawer"]');
+    await page.locator(`[data-testid="undo-op-${deleteOp.id}"]`).click();
+    await waitFor(() => nb.listPages().some((candidate) => candidate.id === gammaId), 'undo delete did not restore the nested page');
+    await waitFor(
+      async () => (await page.locator(`[data-testid="op-row-${deleteOp.id}"]`).getAttribute('data-status')) === 'reverted',
+      'delete_page op was not marked reverted',
+    );
+    await page.locator('[data-testid="history-close"]').click();
+    await waitFor(() => !nb.listTrash().some((entry) => entry.pageId === gammaId), 'History undo did not remove the trash entry');
+    await waitFor(async () => (await page.locator(`[data-testid="trash-entry-${gammaId}"]`).count()) === 0, 'trash panel still shows the undone page');
+    await waitFor(
+      async () => (await page.locator('[data-testid="trash-count"]').textContent())?.trim() === String(trashCountBeforeDelete),
+      'trash count did not return after undo',
+    );
+    expect(nb.listPages().find((candidate) => candidate.id === gammaId)?.parentId === betaId, 'undo did not restore the page under its parent');
+    await waitFor(async () => {
+      const rows = await sidebarRows();
+      return rows.find((candidate) => candidate.id === gammaId)?.depth === 2;
+    }, 'undone page did not return under its parent in the sidebar');
+
+    // Delete again, then use Trash Restore and check the content and parent.
+    await page.locator(`[data-testid="page-${gammaId}"]`).click();
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === names[2],
+      'restored nested page did not open for the second delete',
+    );
+    await page.locator(`[data-testid="delete-page-${gammaId}"]`).click();
+    await page.locator(`[data-testid="confirm-delete-page-${gammaId}"]`).click();
+    await waitFor(() => !nb.listPages().some((candidate) => candidate.id === gammaId), 'nested page was not deleted a second time');
+    await waitFor(() => nb.listTrash().some((entry) => entry.pageId === gammaId), 'second delete did not create a trash entry');
+    await waitFor(async () => (await page.locator(`[data-testid="trash-entry-${gammaId}"]`).count()) === 1, 'trash panel did not show the second delete');
+    await page.locator(`[data-testid="trash-restore-${gammaId}"]`).click();
+    await waitFor(() => nb.listPages().some((candidate) => candidate.id === gammaId), 'Trash Restore did not bring the page back');
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === names[2],
+      'restored page did not open after Trash Restore',
+    );
+    await waitFor(async () => (await page.locator('.endpaper-editor').textContent())?.includes(gammaText), 'restored page content missing');
+    await waitFor(async () => (await page.locator(`[data-testid="trash-entry-${gammaId}"]`).count()) === 0, 'restored page is still shown in trash');
+    await waitFor(
+      async () => (await page.locator('[data-testid="trash-count"]').textContent())?.trim() === String(trashCountBeforeDelete),
+      'trash count did not return after restore',
+    );
+    expect(nb.listPages().find((candidate) => candidate.id === gammaId)?.parentId === betaId, 'restored page did not return under its parent');
+    await waitFor(async () => {
+      const rows = await sidebarRows();
+      return rows.find((candidate) => candidate.id === gammaId)?.depth === 2;
+    }, 'restored page did not appear at depth two in the sidebar');
+    const restoreOp = nb
+      .listOps()
+      .find((op) => op.action === 'create_page' && op.targetId === gammaId && op.id > deleteOp.id && op.oldValue === null);
+    expect(Boolean(restoreOp), 'Trash Restore did not log a create_page op');
+    await waitFor(
+      async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved',
+      'restored page did not settle before the next delete',
+    );
+
+    // Delete again and purge forever.
+    await page.locator(`[data-testid="delete-page-${gammaId}"]`).click();
+    await page.locator(`[data-testid="confirm-delete-page-${gammaId}"]`).click();
+    await waitFor(() => !nb.listPages().some((candidate) => candidate.id === gammaId), 'nested page was not deleted for purge');
+    await waitFor(async () => (await page.locator(`[data-testid="trash-entry-${gammaId}"]`).count()) === 1, 'trash entry was missing before purge');
+    await page.locator(`[data-testid="trash-purge-${gammaId}"]`).click();
+    await waitFor(() => !nb.listTrash().some((entry) => entry.pageId === gammaId), 'Delete forever did not remove the trash entry');
+    await waitFor(async () => (await page.locator(`[data-testid="trash-entry-${gammaId}"]`).count()) === 0, 'trash panel still shows the purged page');
+    expect(!nb.listPages().some((candidate) => candidate.id === gammaId), 'purged page should stay deleted');
+    expect((await page.locator(`[data-testid="page-${gammaId}"]`).count()) === 0, 'purged page returned to the page list');
+    await waitFor(
+      async () => (await page.locator('[data-testid="trash-count"]').textContent())?.trim() === String(trashCountBeforeDelete),
+      'trash count did not return after purge',
+    );
+
+    // A page with children cannot be deleted.
+    const pagesBeforeBlocked = JSON.stringify(nb.listPages());
+    const trashBeforeBlocked = JSON.stringify(nb.listTrash());
+    await page.locator(`[data-testid="delete-page-${alphaId}"]`).click();
+    await page.locator(`[data-testid="confirm-delete-page-${alphaId}"]`).click();
+    const toast = page.locator('[data-testid="toast"]');
+    await waitFor(
+      async () => ((await toast.textContent()) ?? '').includes('child pages'),
+      'deleting a page with children did not show the core error toast',
+    );
+    const blockedToast = (await toast.textContent()) ?? '';
+    expect(blockedToast.includes('Delete failed:'), `toast missing the delete error prefix: ${blockedToast}`);
+    expect(nb.listPages().some((candidate) => candidate.id === alphaId), 'page with children should stay after the rejected delete');
+    expect(nb.listPages().some((candidate) => candidate.id === betaId), 'child page should stay after the rejected delete');
+    expect(JSON.stringify(nb.listPages()) === pagesBeforeBlocked, 'rejected delete changed the page list');
+    expect(JSON.stringify(nb.listTrash()) === trashBeforeBlocked, 'rejected delete added a trash entry');
+
+    // Clean up the remaining temporary pages, children first.
+    const deleteAndPurge = async (pageId, label) => {
+      await page.locator(`[data-testid="delete-page-${pageId}"]`).click();
+      await page.locator(`[data-testid="confirm-delete-page-${pageId}"]`).click();
+      await waitFor(() => !nb.listPages().some((candidate) => candidate.id === pageId), `${label} was not deleted during cleanup`);
+      await waitFor(() => nb.listTrash().some((entry) => entry.pageId === pageId), `${label} did not enter trash during cleanup`);
+      await waitFor(async () => (await page.locator(`[data-testid="trash-purge-${pageId}"]`).count()) === 1, `${label} purge button missing`);
+      await page.locator(`[data-testid="trash-purge-${pageId}"]`).click();
+      await waitFor(() => !nb.listTrash().some((entry) => entry.pageId === pageId), `${label} was not purged during cleanup`);
+    };
+    await deleteAndPurge(betaId, 'Beta');
+    await deleteAndPurge(alphaId, 'Alpha');
+
+    await waitFor(() => JSON.stringify(nb.listTrash()) === trashBefore, 'trash did not return to its original entries after cleanup');
+    await waitFor(() => JSON.stringify(nb.listPages()) === pagesBefore, 'page list and order were not restored after cleanup');
+    expect(JSON.stringify(nb.getPage('page-today').blocks) === todayBefore, 'page-today content changed during hierarchy checks');
+    if ((await page.locator('[data-testid="trash-panel"]').count()) > 0) {
+      await page.locator('[data-testid="trash-toggle"]').click();
+    }
+    await page.locator('[data-testid="page-page-today"]').click();
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'could not return to page-today after hierarchy cleanup',
+    );
+    await waitFor(async () => (await page.locator('.endpaper-editor .blk').count()) === 13, 'page-today editor did not return to 13 blocks');
+    await waitFor(
+      async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved',
+      'save status did not settle after hierarchy cleanup',
+    );
+    expect((await page.locator('[data-testid="document-view"]').count()) === 1, 'document view is not active after hierarchy cleanup');
+    await page.setViewportSize(originalViewport);
+    await waitFor(
+      async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width,
+      'window did not return to its original width after hierarchy checks',
+    );
+    await shot('01h-page-hierarchy-clean.png');
+
+    return {
+      pageIds: tempIds,
+      names,
+      depths: { alpha: 0, beta: 1, gamma: 1 },
+      nestedOnce: { betaUnder: alphaId, gammaUnder: alphaId, gammaDepthTwoUnderBeta: true },
+      nestedAfterReload: true,
+      trashEntryId: gammaId,
+      restoredParent: nb.listPages().find((candidate) => candidate.id === gammaId)?.parentId,
+      deleteOpId: deleteOp.id,
+      restoreOpId: restoreOp?.id,
+      blockedParentDeleteToast: blockedToast.trim(),
+      layoutWidths: [1024, 1440],
+      cleanup: 'temporary pages purged; original page list, order, page-today content and trash restored',
+    };
+  });
+
   let outlineId = null;
   let childId = null;
   let duneId = null;

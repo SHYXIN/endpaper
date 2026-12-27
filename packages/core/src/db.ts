@@ -3,11 +3,11 @@ import { DatabaseSync } from 'node:sqlite';
 export const README_ROWS: Array<[string, string]> = [
   ['readme', 'This table. One row per table in the notebook file, with plain-English notes for tools and agents.'],
   ['tags', 'Tag definitions. schema_json is a JSON array of typed fields for the tag.'],
-  ['blocks', 'Every editable block and page. kind = page rows are pages with parent_id NULL; all other rows form a tree through parent_id, and position orders siblings.'],
+  ['blocks', 'Every editable block and page. kind = page rows are pages with parent_id NULL; page_parent_id nests pages among other pages. All other rows form a tree through parent_id, and position orders siblings.'],
   ['entities', 'One row per tagged block. id equals the owning block id. fields_json stores the typed field values.'],
   ['op_log', 'Append-only change log for humans and agents. status = applied | pending | rejected | reverted. Undo writes a new op that points back through revert_of.'],
   ['connections', 'Agent connections allowed to use the MCP server. policy = approval (writes wait for review) or direct (writes apply immediately).'],
-  ['sync_state', 'Local-only sync settings: server URL, notebook id, token, derived key, base remote revision, and last snapshot hash. Never included in sync snapshots.'],
+  ['sync_state', 'Local-only sync settings (server URL, notebook id, token, derived key, base remote revision, last snapshot hash) and the local-only page trash under trash.pages. Never included in sync snapshots.'],
 ];
 
 export function openDatabase(filePath: string): DatabaseSync {
@@ -39,6 +39,7 @@ export function migrate(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS blocks (
       id TEXT PRIMARY KEY,
       parent_id TEXT REFERENCES blocks(id) ON DELETE CASCADE,
+      page_parent_id TEXT,
       position INTEGER NOT NULL,
       kind TEXT NOT NULL,
       text TEXT NOT NULL DEFAULT '',
@@ -82,6 +83,12 @@ export function migrate(db: DatabaseSync): void {
       value TEXT NOT NULL
     );
   `);
+
+  const blockColumns = db.prepare('PRAGMA table_info(blocks)').all() as unknown as Array<{ name: string }>;
+  if (!blockColumns.some((column) => column.name === 'page_parent_id')) {
+    db.exec('ALTER TABLE blocks ADD COLUMN page_parent_id TEXT');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_blocks_page_parent ON blocks(page_parent_id, position)');
 
   const insertReadme = db.prepare(
     'INSERT INTO readme (table_name, description) VALUES (?, ?) ON CONFLICT(table_name) DO UPDATE SET description = excluded.description',

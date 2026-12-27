@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Backlink, BlockInput, ConnectionPolicy, EditorBlock, NotebookState, SearchHit, SyncConfigInput, SyncConfigView, SyncResult, TagSchema } from '@endpaper/core';
+import type { Backlink, BlockInput, ConnectionPolicy, EditorBlock, NotebookState, PageInfo, SearchHit, SyncConfigInput, SyncConfigView, SyncResult, TagSchema, TrashEntry } from '@endpaper/core';
 import type { AppInfo, PagePayload } from '../preload/index';
 import { BoardView } from './components/BoardView';
 import { ConnectionsDrawer } from './components/ConnectionsDrawer';
@@ -21,6 +21,95 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function firstPageToOpen(pages: PageInfo[]): PageInfo | undefined {
+  return pages.find((page) => page.parentId === null) ?? pages[0];
+}
+
+interface PageTreeRow {
+  page: PageInfo;
+  depth: number;
+  siblingIndex: number;
+  siblingCount: number;
+}
+
+function buildPageTree(pages: PageInfo[]): PageTreeRow[] {
+  const byId = new Map(pages.map((page) => [page.id, page]));
+  const parentOf = new Map<string, string | null>();
+  for (const page of pages) {
+    let parentId = page.parentId && page.parentId !== page.id && byId.has(page.parentId) ? page.parentId : null;
+    if (parentId) {
+      const seen = new Set<string>([page.id]);
+      let current: string | null = parentId;
+      while (current) {
+        if (seen.has(current)) {
+          parentId = null;
+          break;
+        }
+        seen.add(current);
+        const parent = byId.get(current);
+        current = parent && parent.parentId && parent.parentId !== parent.id && byId.has(parent.parentId) ? parent.parentId : null;
+      }
+    }
+    parentOf.set(page.id, parentId);
+  }
+  const groups = new Map<string | null, PageInfo[]>();
+  for (const page of pages) {
+    const key = parentOf.get(page.id) ?? null;
+    const list = groups.get(key) ?? [];
+    list.push(page);
+    groups.set(key, list);
+  }
+  for (const list of groups.values()) {
+    list.sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
+  }
+  const rows: PageTreeRow[] = [];
+  const visited = new Set<string>();
+  const walk = (parentId: string | null, depth: number) => {
+    const children = groups.get(parentId) ?? [];
+    children.forEach((page, siblingIndex) => {
+      if (visited.has(page.id)) return;
+      visited.add(page.id);
+      rows.push({ page, depth, siblingIndex, siblingCount: children.length });
+      walk(page.id, depth + 1);
+    });
+  };
+  walk(null, 0);
+  for (const page of pages) {
+    if (visited.has(page.id)) continue;
+    visited.add(page.id);
+    rows.push({ page, depth: 0, siblingIndex: 0, siblingCount: 1 });
+    walk(page.id, 1);
+  }
+  return rows;
+}
+
+function pageAndDescendantIds(pages: PageInfo[], pageId: string): Set<string> {
+  const children = new Map<string, string[]>();
+  for (const page of pages) {
+    if (!page.parentId) continue;
+    const list = children.get(page.parentId) ?? [];
+    list.push(page.id);
+    children.set(page.parentId, list);
+  }
+  const result = new Set<string>([pageId]);
+  const stack = [pageId];
+  while (stack.length) {
+    const id = stack.pop()!;
+    for (const child of children.get(id) ?? []) {
+      if (result.has(child)) continue;
+      result.add(child);
+      stack.push(child);
+    }
+  }
+  return result;
+}
+
+function formatDeletedAt(iso: string, language: 'en' | 'zh'): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString(language === 'zh' ? 'zh-CN' : 'en-US', { dateStyle: 'medium', timeStyle: 'short' });
+}
+
 function LanguageSelect() {
   const { language, setLanguage, t } = useI18n();
   return (
@@ -38,7 +127,7 @@ function LanguageSelect() {
 }
 
 export function App() {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const [state, setState] = useState<NotebookState | null>(null);
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [activePageId, setActivePageId] = useState<string | null>(null);
@@ -49,6 +138,10 @@ export function App() {
   const [renamingPageId, setRenamingPageId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeletePageId, setConfirmDeletePageId] = useState<string | null>(null);
+  const [trash, setTrash] = useState<TrashEntry[]>([]);
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [trashLoading, setTrashLoading] = useState(true);
+  const [trashError, setTrashError] = useState<string | null>(null);
   const [dialogEntityId, setDialogEntityId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [connectionsOpen, setConnectionsOpen] = useState(false);
@@ -79,6 +172,19 @@ export function App() {
     toastTimerRef.current = setTimeout(() => setToast(null), 9000);
   }, []);
 
+  const refreshTrash = useCallback(async () => {
+    setTrashLoading(true);
+    try {
+      const entries = await window.endpaper.listTrash();
+      setTrash(entries);
+      setTrashError(null);
+    } catch (error) {
+      setTrashError(errorText(error));
+    } finally {
+      setTrashLoading(false);
+    }
+  }, []);
+
   const applyState = useCallback((next: NotebookState) => {
     setState(next);
     lastRevisionRef.current = next.revision;
@@ -97,7 +203,7 @@ export function App() {
         applyState(st);
         setInfo(appInfo);
         setSyncConfig(syncCfg);
-        const firstPage = st.pages[0];
+        const firstPage = firstPageToOpen(st.pages);
         if (firstPage) {
           const payload = await window.endpaper.getPage(firstPage.id);
           if (cancelled) return;
@@ -106,6 +212,19 @@ export function App() {
           setPageData(payload);
         }
         setReady(true);
+        window.endpaper
+          .listTrash()
+          .then((entries) => {
+            if (cancelled) return;
+            setTrash(entries);
+            setTrashError(null);
+          })
+          .catch((error) => {
+            if (!cancelled) setTrashError(errorText(error));
+          })
+          .finally(() => {
+            if (!cancelled) setTrashLoading(false);
+          });
       } catch (error) {
         if (!cancelled) setBootError(errorText(error));
       }
@@ -176,7 +295,7 @@ export function App() {
         if (revision > lastRevisionRef.current) {
           const st = await window.endpaper.getState();
           applyState(st);
-          const pageId = activePageIdRef.current ?? st.pages[0]?.id ?? null;
+          const pageId = activePageIdRef.current ?? firstPageToOpen(st.pages)?.id ?? null;
           if (pageId) {
             const payload = await window.endpaper.getPage(pageId);
             if (pageId === activePageIdRef.current) {
@@ -315,9 +434,12 @@ export function App() {
         }
         const res = await window.endpaper.deletePage(pageId);
         applyState(res.state);
+        setTrash(res.trash);
+        setTrashError(null);
+        setTrashLoading(false);
         setConfirmDeletePageId(null);
         if (activePageIdRef.current === pageId) {
-          const next = res.state.pages[0];
+          const next = firstPageToOpen(res.state.pages);
           if (next) {
             const payload = await window.endpaper.getPage(next.id);
             activePageIdRef.current = next.id;
@@ -333,13 +455,82 @@ export function App() {
     [applyState, showToast, t],
   );
 
+  const handleSetPageParent = useCallback(
+    async (pageId: string, parentId: string | null) => {
+      try {
+        const res = await window.endpaper.setPageParent(pageId, parentId);
+        applyState(res.state);
+        if (activePageIdRef.current === pageId) setPageData(res.page);
+      } catch (error) {
+        setState((previous) => (previous ? { ...previous } : previous));
+        showToast(t('Move failed: {error}', { error: errorText(error) }));
+      }
+    },
+    [applyState, showToast, t],
+  );
+
+  const handleMovePage = useCallback(
+    async (pageId: string, direction: 'up' | 'down') => {
+      try {
+        const res = await window.endpaper.movePage(pageId, direction);
+        applyState(res.state);
+        if (activePageIdRef.current === pageId) setPageData(res.page);
+      } catch (error) {
+        showToast(t('Move failed: {error}', { error: errorText(error) }));
+      }
+    },
+    [applyState, showToast, t],
+  );
+
+  const handleToggleTrash = useCallback(() => {
+    if (!trashOpen) void refreshTrash();
+    setTrashOpen(!trashOpen);
+  }, [trashOpen, refreshTrash]);
+
+  const handleRestoreTrashPage = useCallback(
+    async (pageId: string) => {
+      try {
+        const res = await window.endpaper.restoreTrashPage(pageId);
+        applyState(res.state);
+        setTrash(res.trash);
+        setTrashError(null);
+        setTrashLoading(false);
+        setRenamingPageId(null);
+        setConfirmDeletePageId(null);
+        activePageIdRef.current = res.page.page.id;
+        setActivePageId(res.page.page.id);
+        setPageData(res.page);
+        setEditorReload((n) => n + 1);
+        setView('doc');
+      } catch (error) {
+        showToast(t('Restore failed: {error}', { error: errorText(error) }));
+      }
+    },
+    [applyState, showToast, t],
+  );
+
+  const handlePurgeTrashPage = useCallback(
+    async (pageId: string) => {
+      try {
+        const res = await window.endpaper.purgeTrashPage(pageId);
+        setTrash(res.trash);
+        setTrashError(null);
+        setTrashLoading(false);
+      } catch (error) {
+        showToast(t('Purge failed: {error}', { error: errorText(error) }));
+      }
+    },
+    [showToast, t],
+  );
+
   const afterOpChange = useCallback(
     async (res: { state: NotebookState }) => {
       applyState(res.state);
       const pageId = activePageIdRef.current;
       if (pageId) await reloadPage(pageId, true);
+      await refreshTrash();
     },
-    [applyState, reloadPage],
+    [applyState, reloadPage, refreshTrash],
   );
 
   const handleApprove = useCallback(
@@ -465,7 +656,10 @@ export function App() {
     async (nextState: NotebookState) => {
       applyState(nextState);
       const current = activePageIdRef.current;
-      const pageId = current && nextState.pages.some((page) => page.id === current) ? current : nextState.pages[0]?.id ?? null;
+      const pageId =
+        current && nextState.pages.some((page) => page.id === current)
+          ? current
+          : firstPageToOpen(nextState.pages)?.id ?? null;
       if (pageId) {
         const payload = await window.endpaper.getPage(pageId);
         activePageIdRef.current = pageId;
@@ -523,6 +717,7 @@ export function App() {
   const dialogSchema = dialogEntity ? state?.tags.find((tag) => tag.name === dialogEntity.tag) ?? null : null;
   const tagSettingsSchema = tagSettingsTag ? state?.tags.find((tag) => tag.name === tagSettingsTag) ?? null : null;
   const pendingCount = state ? state.ops.filter((op) => op.status === 'pending').length : 0;
+  const pageRows = useMemo(() => buildPageTree(state?.pages ?? []), [state?.pages]);
 
   const editorContext = useMemo<EditorContextValue>(
     () => ({
@@ -631,116 +826,263 @@ export function App() {
 
         <div className="side-section">{t('Pages')}</div>
         <div className="page-list">
-          {state.pages.map((page) => {
+          {pageRows.map(({ page, depth, siblingIndex, siblingCount }) => {
+            const indentStyle = { paddingLeft: depth * 16 };
             if (renamingPageId === page.id) {
               return (
-                <div key={page.id} className="page-row is-editing">
-                  <span className="page-icon" aria-hidden="true">
-                    ▤
-                  </span>
-                  <input
-                    className="page-rename-input"
-                    data-testid="rename-page-input"
-                    aria-label={t('Rename {title}', { title: page.title })}
-                    autoFocus
-                    value={renameDraft}
-                    onChange={(event) => setRenameDraft(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') {
-                        event.preventDefault();
-                        event.currentTarget.blur();
-                      } else if (event.key === 'Escape') {
-                        cancelRenameRef.current = true;
-                        event.currentTarget.blur();
-                      }
-                    }}
-                    onBlur={() => {
-                      if (cancelRenameRef.current) {
-                        cancelRenameRef.current = false;
-                        setRenamingPageId(null);
-                        return;
-                      }
-                      const nextTitle = renameDraft.trim();
-                      if (nextTitle && nextTitle !== page.title) void handleRenamePage(page.id, nextTitle);
-                      else setRenamingPageId(null);
-                    }}
-                  />
+                <div key={page.id} className="page-block" data-depth={depth} data-page-id={page.id} style={indentStyle}>
+                  <div className="page-row is-editing" data-testid={`page-row-${page.id}`} data-page-id={page.id} data-depth={depth}>
+                    <span className="page-icon" aria-hidden="true">
+                      ▤
+                    </span>
+                    <input
+                      className="page-rename-input"
+                      data-testid="rename-page-input"
+                      aria-label={t('Rename {title}', { title: page.title })}
+                      autoFocus
+                      value={renameDraft}
+                      onChange={(event) => setRenameDraft(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') {
+                          event.preventDefault();
+                          event.currentTarget.blur();
+                        } else if (event.key === 'Escape') {
+                          cancelRenameRef.current = true;
+                          event.currentTarget.blur();
+                        }
+                      }}
+                      onBlur={() => {
+                        if (cancelRenameRef.current) {
+                          cancelRenameRef.current = false;
+                          setRenamingPageId(null);
+                          return;
+                        }
+                        const nextTitle = renameDraft.trim();
+                        if (nextTitle && nextTitle !== page.title) void handleRenamePage(page.id, nextTitle);
+                        else setRenamingPageId(null);
+                      }}
+                    />
+                  </div>
                 </div>
               );
             }
             if (confirmDeletePageId === page.id) {
               return (
-                <div key={page.id} className="page-row is-confirming" data-testid={`delete-row-${page.id}`}>
-                  <span className="page-confirm-text">{t('Delete "{title}"?', { title: page.title })}</span>
-                  <button
-                    type="button"
-                    className="btn-small danger"
-                    data-testid={`confirm-delete-page-${page.id}`}
-                    onClick={() => void handleDeletePage(page.id)}
+                <div key={page.id} className="page-block" data-depth={depth} data-page-id={page.id} style={indentStyle}>
+                  <div
+                    className="page-row is-confirming"
+                    data-testid={`delete-row-${page.id}`}
+                    data-page-id={page.id}
+                    data-depth={depth}
                   >
-                    {t('Delete')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-small"
-                    data-testid={`cancel-delete-page-${page.id}`}
-                    onClick={() => setConfirmDeletePageId(null)}
-                  >
-                    {t('Cancel')}
-                  </button>
+                    <span className="page-confirm-text">{t('Delete "{title}"?', { title: page.title })}</span>
+                    <button
+                      type="button"
+                      className="btn-small danger"
+                      data-testid={`confirm-delete-page-${page.id}`}
+                      onClick={() => void handleDeletePage(page.id)}
+                    >
+                      {t('Delete')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-small"
+                      data-testid={`cancel-delete-page-${page.id}`}
+                      onClick={() => setConfirmDeletePageId(null)}
+                    >
+                      {t('Cancel')}
+                    </button>
+                  </div>
                 </div>
               );
             }
+            const excluded = pageAndDescendantIds(state.pages, page.id);
+            const parentTargets = state.pages.filter((candidate) => !excluded.has(candidate.id));
+            const isCurrent = page.id === activePageId;
             return (
-              <div key={page.id} className={`page-row${page.id === activePageId ? ' is-current' : ''}`}>
-                <button
-                  type="button"
-                  className="page-item"
-                  data-testid={`page-${page.id}`}
+              <div
+                key={page.id}
+                className={`page-block${isCurrent ? ' is-current' : ''}`}
+                data-depth={depth}
+                data-page-id={page.id}
+                style={indentStyle}
+              >
+                <div
+                  className={`page-row${isCurrent ? ' is-current' : ''}`}
+                  data-testid={`page-row-${page.id}`}
                   data-page-id={page.id}
-                  onClick={() => void openPage(page.id)}
+                  data-depth={depth}
                 >
-                  <span aria-hidden="true">▤</span>
-                  <span className="page-item-title">{page.title}</span>
-                </button>
-                <span className="page-actions">
                   <button
                     type="button"
-                    className="page-action"
-                    title={t('Rename page')}
-                    aria-label={t('Rename {title}', { title: page.title })}
-                    data-testid={`rename-page-${page.id}`}
-                    onClick={() => {
-                      cancelRenameRef.current = false;
-                      setConfirmDeletePageId(null);
-                      setRenameDraft(page.title);
-                      setRenamingPageId(page.id);
-                    }}
+                    className="page-item"
+                    data-testid={`page-${page.id}`}
+                    data-page-id={page.id}
+                    data-depth={depth}
+                    onClick={() => void openPage(page.id)}
                   >
-                    ✎
+                    <span aria-hidden="true">▤</span>
+                    <span className="page-item-title">{page.title}</span>
                   </button>
-                  {state.pages.length > 1 ? (
+                  <span className="page-actions">
                     <button
                       type="button"
-                      className="page-action danger"
-                      title={t('Delete page')}
-                      aria-label={t('Delete {title}', { title: page.title })}
-                      data-testid={`delete-page-${page.id}`}
+                      className="page-action"
+                      title={t('Rename page')}
+                      aria-label={t('Rename {title}', { title: page.title })}
+                      data-testid={`rename-page-${page.id}`}
                       onClick={() => {
-                        setRenamingPageId(null);
-                        setConfirmDeletePageId(page.id);
+                        cancelRenameRef.current = false;
+                        setConfirmDeletePageId(null);
+                        setRenameDraft(page.title);
+                        setRenamingPageId(page.id);
                       }}
                     >
-                      ×
+                      ✎
                     </button>
-                  ) : null}
-                </span>
+                    {state.pages.length > 1 ? (
+                      <button
+                        type="button"
+                        className="page-action danger"
+                        title={t('Delete page')}
+                        aria-label={t('Delete {title}', { title: page.title })}
+                        data-testid={`delete-page-${page.id}`}
+                        onClick={() => {
+                          setRenamingPageId(null);
+                          setConfirmDeletePageId(page.id);
+                        }}
+                      >
+                        ×
+                      </button>
+                    ) : null}
+                  </span>
+                </div>
+                <div className="page-organize">
+                  <button
+                    type="button"
+                    className="page-order-btn"
+                    data-testid={`move-page-up-${page.id}`}
+                    disabled={siblingIndex === 0}
+                    title={t('Move {title} up', { title: page.title })}
+                    aria-label={t('Move {title} up', { title: page.title })}
+                    onClick={() => void handleMovePage(page.id, 'up')}
+                  >
+                    ↑
+                  </button>
+                  <select
+                    className="page-parent-select"
+                    data-testid={`move-page-parent-${page.id}`}
+                    aria-label={t('Parent page for {title}', { title: page.title })}
+                    value={page.parentId ?? ''}
+                    onChange={(event) => void handleSetPageParent(page.id, event.target.value || null)}
+                  >
+                    <option value="">{t('Top level')}</option>
+                    {parentTargets.map((target) => (
+                      <option key={target.id} value={target.id}>
+                        {target.title}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="page-order-btn"
+                    data-testid={`move-page-down-${page.id}`}
+                    disabled={siblingIndex === siblingCount - 1}
+                    title={t('Move {title} down', { title: page.title })}
+                    aria-label={t('Move {title} down', { title: page.title })}
+                    onClick={() => void handleMovePage(page.id, 'down')}
+                  >
+                    ↓
+                  </button>
+                </div>
               </div>
             );
           })}
           <button type="button" className="nav-item nav-new" data-testid="new-page" onClick={() => void handleNewPage()}>
             <span aria-hidden="true">＋</span> {t('New page')}
           </button>
+        </div>
+
+        <div className="trash-section">
+          <button
+            type="button"
+            className={`trash-toggle${trashOpen ? ' is-open' : ''}`}
+            data-testid="trash-toggle"
+            aria-expanded={trashOpen}
+            aria-controls="trash-panel"
+            onClick={handleToggleTrash}
+          >
+            <span className="trash-toggle-label">
+              <span aria-hidden="true">🗑</span> {t('Trash')}
+            </span>
+            <span className="trash-count" data-testid="trash-count">
+              {trash.length}
+            </span>
+            <span className="trash-chevron" aria-hidden="true">
+              {trashOpen ? '▾' : '▸'}
+            </span>
+          </button>
+          {trashOpen ? (
+            <div className="trash-panel" id="trash-panel" data-testid="trash-panel">
+              {trashLoading ? (
+                <p className="trash-note" data-testid="trash-loading">
+                  {t('Loading trash…')}
+                </p>
+              ) : trashError ? (
+                <div className="trash-error" data-testid="trash-error" role="alert">
+                  <span>{t('Could not load trash: {error}', { error: trashError })}</span>
+                  <button
+                    type="button"
+                    className="btn-small"
+                    data-testid="trash-retry"
+                    onClick={() => void refreshTrash()}
+                  >
+                    {t('Retry')}
+                  </button>
+                </div>
+              ) : trash.length === 0 ? (
+                <p className="trash-note" data-testid="trash-empty">
+                  {t('Trash is empty.')}
+                </p>
+              ) : (
+                trash.map((entry) => (
+                  <div
+                    key={entry.pageId}
+                    className="trash-entry"
+                    data-testid={`trash-entry-${entry.pageId}`}
+                    data-page-id={entry.pageId}
+                  >
+                    <div className="trash-entry-info">
+                      <span className="trash-entry-title" title={entry.title}>
+                        {entry.title}
+                      </span>
+                      <time className="trash-entry-time" dateTime={entry.deletedAt}>
+                        {t('Deleted {time}', { time: formatDeletedAt(entry.deletedAt, language) })}
+                      </time>
+                    </div>
+                    <div className="trash-entry-actions">
+                      <button
+                        type="button"
+                        className="btn-small"
+                        data-testid={`trash-restore-${entry.pageId}`}
+                        onClick={() => void handleRestoreTrashPage(entry.pageId)}
+                      >
+                        {t('Restore')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-small danger"
+                        data-testid={`trash-purge-${entry.pageId}`}
+                        onClick={() => void handlePurgeTrashPage(entry.pageId)}
+                      >
+                        {t('Delete forever')}
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          ) : null}
         </div>
 
         <div className="side-section">{t('Tags')}</div>

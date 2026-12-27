@@ -17,7 +17,7 @@ Status: **v0.2 alpha** under AGPL-3.0. Self-hosted encrypted sync and a Windows 
 - **Saved views** let a tag keep several named Table and Board views. Each view owns its filter, sort field and direction, and visible columns. **Save view** captures the current state, clicking a saved view reapplies it, and **Columns** hides table headers and cells, board card fields, or the rating footer. Name always stays visible. Board cards sort inside each first-choice group; number and rating fields sort numerically. Changing controls leaves the saved record alone until a new view is saved. Opening Table or Board starts from its default state, and the saved view list survives reloads.
 - **Tag settings** in Table or Board view adds, removes, and changes typed fields for any tag. Schema changes are logged in History and can be undone.
 - Append-only change log with per-change undo. History lists changes from you and from agents.
-- Pages can be created, renamed, and deleted. Page changes are logged and undoable.
+- **Page hierarchy and trash.** The sidebar shows pages as a nested tree. A page's arrow buttons move it among its siblings, and its parent selector nests it under another page or moves it to the top level. Self-parenting and cycles are rejected. A page with child pages cannot be deleted until its children are moved or deleted. **Trash** in the sidebar keeps a full local snapshot of each deleted page: **Restore** brings back its blocks, entities, fields, inline queries, attachments, and mentions under its parent, and **Delete forever** removes the entry. Trash is local-only in `sync_state` key `trash.pages`, not in sync snapshots or exports. History undo of a delete removes its trash entry. Page changes are logged and undoable.
 - **Global search** in the sidebar finds page titles, block text, entity names, and field values across the notebook. Results open their page in document view and scroll the matching block into view. Arrow keys move the active result, Enter opens it, and Escape clears the search.
 - **Mentions and backlinks** let a block mention a page or entity with `@`. Type `@` and a query to filter page titles and entity names, then choose with ArrowUp, ArrowDown, and Enter, or dismiss the menu with Escape. A mention renders as an inline pill. Click a page mention to open its page, or an entity mention to open its owning page and scroll to the entity block. The links panel below the editor lists outgoing page and entity targets and backlinks with their source page and readable snippet. Click a backlink to return to the source page with its block highlighted. Labels resolve from the current page title or entity name, and missing targets are marked.
 - **Attachments** add images and other files to a document with **＋ Attach file**. Images preview inline through a data URL; other files show a file card with name and size. **Rename** changes the stored name, **Remove** deletes the block, and **Open** copies the bytes to a temporary file under the OS temp directory and opens it with the default app. Files are capped at 5 MB and stored as base64 JSON in the block text, so undo, sync, and JSON export carry them. Markdown export writes an `Attachment: name` line.
@@ -52,7 +52,7 @@ pnpm start
 
 The app opens a seeded notebook on first run. Use **New page** in the sidebar to add a page.
 
-In the sidebar, hover a page and use the pencil button to rename it or the cross button to delete it. Deleting a page asks for confirmation. A deleted page can be restored from **History** with **Undo this**, including its blocks and entity fields.
+In the sidebar, hover a page and use the pencil button to rename it or the cross button to delete it. Deleting a page asks for confirmation. A deleted page can be restored from **History** with **Undo this**, including its blocks and entity fields, or later from **Trash**. History undo removes the page's trash entry. A page with child pages cannot be deleted until its children are moved or deleted. Trash entries live only in this notebook file and are not exported or synced.
 
 ## Windows installer
 
@@ -80,6 +80,8 @@ This starts `apps/desktop/release/win-unpacked/Endpaper.exe`, checks the Connect
 - Press **Enter** to insert a new block below the cursor. Press **Tab** to indent the block under the block above it. Press **Shift+Tab** to outdent it.
 - Click **＋ Add block** below the editor to append a new top-level paragraph and place the caret in it.
 - Click the arrow in the block gutter to fold or unfold its children.
+- In the sidebar, use the ↑ and ↓ buttons to reorder a page among its siblings, or its parent selector to nest it under another page or move it to **Top level**. The page tree indents children and the sidebar scrolls for many pages.
+- Open **Trash** under the page list to restore a deleted page or delete it forever. The trash panel is local to this notebook file.
 - Type `#book`, `#task`, or `#project` at the end of a block, then press **Space**, **Tab**, **Enter**, or click outside the block. The tag moves into a pill and the block gets the tag fields. Any other `#tag` creates a tag with no fields yet.
 - Type `@` in a block to open page and entity suggestions. Keep typing to filter by page title or entity name, use **ArrowUp** and **ArrowDown** to choose, **Enter** to insert a mention, or **Escape** to dismiss. Click a mention to open its page or the owning page of an entity.
 - Click **＋ Attach file** to append an image or file at the end of the page. Images preview inline; each attachment card has **Open**, **Rename**, and **Remove**.
@@ -238,12 +240,12 @@ Every notebook is one SQLite file in WAL mode. Open it with any SQLite tool. The
 
 | Table | Contents |
 |---|---|
-| `blocks` | Pages (`kind = 'page'`, `parent_id` is null) and all content blocks. `parent_id` builds the outline tree. `position` orders siblings. |
+| `blocks` | Pages (`kind = 'page'`, `parent_id` is null) and all content blocks. `parent_id` builds the outline tree. `page_parent_id` nests pages under other pages. `position` orders siblings. |
 | `tags` | Tag names plus `schema_json`, a JSON array of typed field definitions. |
 | `entities` | One row per tagged block. `id` equals the block id. `fields_json` stores field values. |
 | `op_log` | Append-only change log for people and agents. Columns include `actor_kind`, `actor_name`, `action`, `field`, `old_value`, `new_value`, `status`, `batch_id`, `revert_of`, and `reverted_by`. |
 | `connections` | Agent connection names and write policies (`approval` or `direct`). |
-| `sync_state` | Local-only sync settings: server URL, notebook id, optional token, derived key, base remote revision, and last local snapshot hash. Never included in sync snapshots. |
+| `sync_state` | Local-only sync settings (server URL, notebook id, optional token, derived key, base remote revision, last local snapshot hash) and the local-only page trash under `trash.pages`. Never included in sync snapshots. |
 | `readme` | One row per table with a short description. |
 
 Click **Export MD + JSON** to write both formats under `Exports/` next to the notebook file. Markdown keeps page headings, indentation, tasks, tags, field values, and readable `@Label` mention text. An inline query block exports to Markdown as a readable summary line (tag, filter, sort, limit), not a computed result table. An attachment block exports as an `Attachment: name` line with no base64, while JSON keeps the whole stored block. Mention tokens are stored in block text as `@[page:<pageId>]` and `@[entity:<entityId>]`; labels are not stored, so Markdown resolves them from the current names while JSON and sync snapshots keep the tokens. JSON includes tags, pages, blocks, entities, the change log, and connections.
@@ -279,7 +281,7 @@ pnpm package:win   # builds the Windows x64 installer under apps/desktop/release
 pnpm smoke:packaged  # starts the unpacked packaged app and its bundled MCP wrapper
 ```
 
-On 2026-12-27, `pnpm test` passed 71 tests: 49 core, 6 MCP, and 16 sync. `pnpm test:e2e` passed 17 checks with zero console errors. The E2E script covers these points:
+On 2026-12-27, `pnpm test` passed 83 tests: 58 core, 6 MCP, and 19 sync. `pnpm test:e2e` passed 18 checks with zero console errors. The E2E script covers these points:
 
 1. The app boots offline from one local SQLite file and the `readme` table lists all seven tables.
 2. The language selector switches the interface to Simplified Chinese and back to English. The choice is stored in `localStorage`, `document.documentElement.lang` follows it, and notebook data stays unchanged.
@@ -298,6 +300,7 @@ On 2026-12-27, `pnpm test` passed 71 tests: 49 core, 6 MCP, and 16 sync. `pnpm t
 15. **Saved views** keep separate Table and Board filters, sorts, and columns for one tag. Both views and their settings survive reloads, deleted views stay gone after another reload, and bad stored records or JSON do not crash the views.
 16. **Mentions and backlinks** create a temporary page, type `@` queries, and insert Reading list and The Hobbit with ArrowDown, ArrowUp, and Enter. The pills render from stored tokens; outgoing links and a target page's backlink appear; clicking the backlink returns to the highlighted source block, and the entity mention opens its owner with the entity block revealed. The mentions survive a reload, the menu and links panel stay within 1024 and 1440 widths, and deleting the temporary page restores the page list, blocks, and entities.
 17. **Attachments** insert a tiny PNG from the attach input, assert the stored attachment JSON and the inline image preview, and rename the file through the card. A unique text file shows its name and size, **Open** writes a temp file with the original bytes, the cards fit 1024 and 1440 widths, and removing both attachments restores the page-today block data.
+18. **Page hierarchy and trash** create three temporary pages, nest two under the first through the parent selects, assert sidebar depths and `pageId` parent state in the database, move a child down and up, nest a child at depth two, check that cycle choices are absent, and move a page to the top level and back. The hierarchy and sibling order survive a reload, and the parent select stays inside the sidebar at 1024 and 1440 widths. Deleting a nested page shows it in Trash with an updated count; History undo restores it and removes the trash entry. A second delete and **Restore** brings back its content under its parent; a third delete plus **Delete forever** removes it from trash. Deleting a page with children shows the core error toast and leaves the page intact. Temporary pages are purged and the original page list, order, and page-today blocks are restored.
 
 The E2E run writes screenshots to `apps/desktop/e2e-artifacts/` (ignored by git). The README uses copies in `docs/screenshots/`.
 
@@ -311,7 +314,7 @@ The remaining Fennick parity gaps are tracked in [docs/PARITY.md](docs/PARITY.md
 - Sharing, a web app, and mobile apps are not built.
 - Tags cannot be renamed or deleted yet. A new custom tag starts with no fields until you add them in **Tag settings**.
 - Custom tags with no fields have only a Name column in Table and a single All column in Board.
-- Pages cannot be reordered yet.
+- Page trash is local-only in `sync_state` key `trash.pages` and is not in sync snapshots, JSON or Markdown export, or another device. History undo of a delete removes its trash entry. Undo of a restore deletes the restored page and does not put it back in trash. A page with child pages cannot be deleted until its children are moved or deleted.
 - Undoing a delete restores that block alone. Deleting a parent logs one undo entry per descendant. Undoing a block creation that later gained children removes the children too, with no separate undo entry for each child.
 - Changing a block's tag resets its fields to the new tag defaults.
 - MCP relies on a local trust model. A connection name identifies the agent and sets its write policy. There is no per-connection token or user account. A source checkout runs the MCP server through Node; the installed app runs the bundled wrapper.

@@ -1,4 +1,11 @@
-import type { ConnectionRecord, SyncSnapshotBlock, SyncSnapshotData, SyncSnapshotOp, TagSchema } from './types.js';
+import type {
+  ConnectionRecord,
+  SyncSnapshotBlock,
+  SyncSnapshotData,
+  SyncSnapshotOp,
+  SyncSnapshotPage,
+  TagSchema,
+} from './types.js';
 
 export type SnapshotMergeResult =
   | { ok: true; snapshot: SyncSnapshotData; mergedDetails: string[] }
@@ -132,13 +139,16 @@ export function mergeSnapshots(base: SyncSnapshotData, local: SyncSnapshotData, 
     conflicts,
   ).sort((a, b) => a.name.localeCompare(b.name));
 
-  const pages = mergeByKey<{ id: string; title: string; position: number }>(
+  const pages = mergeByKey<SyncSnapshotPage>(
     base.pages,
     local.pages,
     remote.pages,
     (page) => page.id,
     'page',
-    (b, l, r, key, list) => ({ ...mergeRecord(b, l, r, `page ${key}`, list), id: key }),
+    (b, l, r, key, list) => {
+      const merged = mergeRecord(b, l, r, `page ${key}`, list);
+      return { ...merged, id: key, parentId: merged.parentId ?? null };
+    },
     conflicts,
   ).sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
 

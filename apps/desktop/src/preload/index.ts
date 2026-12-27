@@ -11,6 +11,7 @@ import type {
   SyncConfigInput,
   SyncConfigView,
   SyncResult,
+  TrashEntry,
   WriteResult,
 } from '@endpaper/core';
 
@@ -49,12 +50,21 @@ const api = {
     ipcRenderer.invoke('endpaper:savePage', pageId, blocks),
   updateEntityFields: (entityId: string, patch: Record<string, unknown>): Promise<{ state: NotebookState; result: WriteResult }> =>
     ipcRenderer.invoke('endpaper:updateEntityFields', entityId, patch),
-  createPage: (title: string): Promise<{ state: NotebookState; page: PagePayload }> =>
-    ipcRenderer.invoke('endpaper:createPage', title),
+  createPage: (title: string, parentPageId?: string | null): Promise<{ state: NotebookState; page: PagePayload }> =>
+    ipcRenderer.invoke('endpaper:createPage', title, parentPageId ?? null),
   renamePage: (pageId: string, title: string): Promise<{ state: NotebookState; page: PagePayload }> =>
     ipcRenderer.invoke('endpaper:renamePage', pageId, title),
-  deletePage: (pageId: string): Promise<{ state: NotebookState; removed: PageInfo }> =>
+  setPageParent: (pageId: string, parentId: string | null): Promise<{ state: NotebookState; page: PagePayload }> =>
+    ipcRenderer.invoke('endpaper:setPageParent', pageId, parentId),
+  movePage: (pageId: string, direction: 'up' | 'down'): Promise<{ state: NotebookState; page: PagePayload }> =>
+    ipcRenderer.invoke('endpaper:movePage', pageId, direction),
+  deletePage: (pageId: string): Promise<{ state: NotebookState; removed: PageInfo; trash: TrashEntry[] }> =>
     ipcRenderer.invoke('endpaper:deletePage', pageId),
+  listTrash: (): Promise<TrashEntry[]> => ipcRenderer.invoke('endpaper:listTrash'),
+  restoreTrashPage: (pageId: string): Promise<{ state: NotebookState; page: PagePayload; trash: TrashEntry[] }> =>
+    ipcRenderer.invoke('endpaper:restoreTrashPage', pageId),
+  purgeTrashPage: (pageId: string): Promise<{ trash: TrashEntry[] }> =>
+    ipcRenderer.invoke('endpaper:purgeTrashPage', pageId),
   approveOp: (id: number): Promise<{ state: NotebookState; op: OpRecord }> =>
     ipcRenderer.invoke('endpaper:approveOp', id),
   rejectOp: (id: number): Promise<{ state: NotebookState; op: OpRecord }> =>

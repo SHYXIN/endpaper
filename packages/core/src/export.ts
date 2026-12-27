@@ -79,6 +79,7 @@ export function exportJson(snapshot: ExportSnapshot & { opLog?: unknown[]; conne
       pages: snapshot.pages.map((page) => ({
         id: page.id,
         title: page.title,
+        parentId: page.parentId,
         blocks: snapshot.blocksByPage[page.id] ?? [],
       })),
       entities: snapshot.entities,

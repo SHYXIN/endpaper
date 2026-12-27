@@ -89,17 +89,34 @@ function registerIpc(): void {
     const result = nb().updateEntityFields(entityId, patch);
     return { state: nb().getState(), result };
   });
-  ipcMain.handle('endpaper:createPage', (_event, title: string) => {
-    const page = nb().createPage(title);
+  ipcMain.handle('endpaper:createPage', (_event, title: string, parentPageId?: string | null) => {
+    const page = nb().createPage(title, parentPageId ?? null);
     return { state: nb().getState(), page: nb().getPage(page.id) };
   });
   ipcMain.handle('endpaper:renamePage', (_event, pageId: string, title: string) => {
     const page = nb().renamePage(pageId, title);
     return { state: nb().getState(), page: nb().getPage(page.id) };
   });
+  ipcMain.handle('endpaper:setPageParent', (_event, pageId: string, parentId: string | null) => {
+    const page = nb().setPageParent(pageId, parentId ?? null);
+    return { state: nb().getState(), page: nb().getPage(page.id) };
+  });
+  ipcMain.handle('endpaper:movePage', (_event, pageId: string, direction: 'up' | 'down') => {
+    const page = nb().movePage(pageId, direction);
+    return { state: nb().getState(), page: nb().getPage(page.id) };
+  });
   ipcMain.handle('endpaper:deletePage', (_event, pageId: string) => {
     const removed = nb().deletePage(pageId);
-    return { state: nb().getState(), removed };
+    return { state: nb().getState(), removed, trash: nb().listTrash() };
+  });
+  ipcMain.handle('endpaper:listTrash', () => nb().listTrash());
+  ipcMain.handle('endpaper:restoreTrashPage', (_event, pageId: string) => {
+    const page = nb().restoreTrashPage(pageId);
+    return { state: nb().getState(), page: nb().getPage(page.id), trash: nb().listTrash() };
+  });
+  ipcMain.handle('endpaper:purgeTrashPage', (_event, pageId: string) => {
+    nb().purgeTrashPage(pageId);
+    return { trash: nb().listTrash() };
   });
   ipcMain.handle('endpaper:approveOp', (_event, id: number) => {
     const op = nb().approveOp(id);

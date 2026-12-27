@@ -33,25 +33,46 @@ import type {
   OpRecord,
   OpStatus,
   PageInfo,
+  PageSnapshot,
+  PageSnapshotBlock,
   SearchHit,
+  StoredTrashEntry,
   SyncConfigInput,
   SyncConfigView,
   SyncResult,
   SyncSnapshotBlock,
   SyncSnapshotData,
+  SyncSnapshotPage,
   TagSchema,
+  TrashEntry,
   WriteResult,
 } from './types.js';
 
 const HUMAN: Actor = { kind: 'human', name: 'you' };
+const TRASH_KEY = 'trash.pages';
 
 interface BlockRow {
   id: string;
   parent_id: string | null;
+  page_parent_id: string | null;
   position: number;
   kind: string;
   text: string;
   tag: string | null;
+}
+
+interface PageRow {
+  id: string;
+  text: string;
+  position: number;
+  page_parent_id: string | null;
+}
+
+interface PageMoveValue {
+  parentId: string | null;
+  position: number;
+  siblings?: Array<{ id: string; position: number }>;
+  direction?: 'up' | 'down';
 }
 
 interface EntityRow {
@@ -116,20 +137,6 @@ interface AgentEntityInput {
   tag: string;
   text: string;
   fields?: Record<string, unknown>;
-}
-
-interface StoredBlockSnapshot {
-  parentId: string | null;
-  position: number;
-  kind: string;
-  text: string;
-  tag: string | null;
-  fields?: Record<string, unknown>;
-}
-
-interface PageSnapshot {
-  page: StoredBlockSnapshot;
-  blocks: Array<StoredBlockSnapshot & { id: string }>;
 }
 
 function normalizeTagName(raw: string): string {
@@ -439,7 +446,7 @@ export class Notebook {
 
   private loadAllBlocks(): Map<string, BlockRow> {
     const rows = this.db
-      .prepare('SELECT id, parent_id, position, kind, text, tag FROM blocks')
+      .prepare('SELECT id, parent_id, page_parent_id, position, kind, text, tag FROM blocks')
       .all() as unknown as BlockRow[];
     return new Map(rows.map((row) => [row.id, row]));
   }
@@ -483,11 +490,66 @@ export class Notebook {
     return null;
   }
 
+  private mapPageRow(row: PageRow): PageInfo {
+    return { id: row.id, title: row.text, position: row.position, parentId: row.page_parent_id ?? null };
+  }
+
+  private getPageRow(pageId: string): PageRow | undefined {
+    return this.db
+      .prepare("SELECT id, text, position, page_parent_id FROM blocks WHERE id = ? AND kind = 'page'")
+      .get(pageId) as unknown as PageRow | undefined;
+  }
+
+  private requirePageRow(pageId: string): PageRow {
+    const row = this.getPageRow(pageId);
+    if (!row) throw new Error(`Page not found: ${pageId}`);
+    return row;
+  }
+
+  private normalizeParentId(parentId: string | null | undefined): string | null {
+    return parentId === null || parentId === undefined || parentId === '' ? null : String(parentId);
+  }
+
+  private requireParentPage(parentId: string | null): void {
+    if (parentId === null) return;
+    const row = this.db.prepare('SELECT kind FROM blocks WHERE id = ?').get(parentId) as { kind: string } | undefined;
+    if (!row) throw new Error(`Parent page not found: ${parentId}`);
+    if (row.kind !== 'page') throw new Error(`Parent is not a page: ${parentId}`);
+  }
+
+  private nextPagePosition(parentId: string | null, excludeId?: string): number {
+    const row = (
+      excludeId === undefined
+        ? this.db
+            .prepare("SELECT COALESCE(MAX(position), -1) AS maxPos FROM blocks WHERE kind = 'page' AND page_parent_id IS ?")
+            .get(parentId)
+        : this.db
+            .prepare(
+              "SELECT COALESCE(MAX(position), -1) AS maxPos FROM blocks WHERE kind = 'page' AND page_parent_id IS ? AND id <> ?",
+            )
+            .get(parentId, excludeId)
+    ) as { maxPos: number };
+    return Number(row.maxPos) + 1;
+  }
+
+  private childPageCount(pageId: string): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS n FROM blocks WHERE kind = 'page' AND page_parent_id = ?")
+      .get(pageId) as { n: number };
+    return Number(row.n);
+  }
+
+  private rejectPageWithChildren(pageId: string): void {
+    if (this.childPageCount(pageId) > 0) {
+      throw new Error('Cannot delete a page while it has child pages. Move or delete the child pages first.');
+    }
+  }
+
   listPages(): PageInfo[] {
     const rows = this.db
-      .prepare("SELECT id, text, position FROM blocks WHERE kind = 'page' ORDER BY position, id")
-      .all() as unknown as Array<{ id: string; text: string; position: number }>;
-    return rows.map((row) => ({ id: row.id, title: row.text, position: row.position }));
+      .prepare("SELECT id, text, position, page_parent_id FROM blocks WHERE kind = 'page' ORDER BY position, id")
+      .all() as unknown as PageRow[];
+    return rows.map((row) => this.mapPageRow(row));
   }
 
   getPage(pageId: string): { page: PageInfo; blocks: EditorBlock[] } {
@@ -510,7 +572,7 @@ export class Notebook {
       }
     };
     walk(pageId, 0);
-    return { page: { id: pageId, title: pageRow.text, position: pageRow.position }, blocks };
+    return { page: this.mapPageRow(pageRow), blocks };
   }
 
   /**
@@ -665,16 +727,57 @@ export class Notebook {
     return [...pageHits, ...entityHits, ...blockHits].slice(0, maxResults);
   }
 
-  createPage(title: string): PageInfo {
+  private siblingPages(parentId: string | null): PageRow[] {
+    const rows = this.db
+      .prepare("SELECT id, text, position, page_parent_id FROM blocks WHERE kind = 'page' AND page_parent_id IS ?")
+      .all(parentId) as unknown as PageRow[];
+    return rows.sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
+  }
+
+  private isPageDescendantOf(pageId: string, ancestorId: string): boolean {
+    const pages = this.db
+      .prepare("SELECT id, page_parent_id FROM blocks WHERE kind = 'page'")
+      .all() as unknown as Array<{ id: string; page_parent_id: string | null }>;
+    const byId = new Map(pages.map((page) => [page.id, page]));
+    const seen = new Set<string>();
+    let current = byId.get(pageId);
+    while (current) {
+      if (current.id === ancestorId) return true;
+      if (seen.has(current.id)) return false;
+      seen.add(current.id);
+      current = current.page_parent_id ? byId.get(current.page_parent_id) : undefined;
+    }
+    return false;
+  }
+
+  private logPageMove(pageId: string, actor: Actor, oldValue: PageMoveValue, newValue: PageMoveValue): void {
+    this.insertOp({
+      actor,
+      action: 'move_page',
+      targetTable: 'blocks',
+      targetId: pageId,
+      field: null,
+      oldValue,
+      newValue,
+      status: 'applied',
+      batchId: randomUUID(),
+    });
+    this.applyDirection(
+      { action: 'move_page', targetTable: 'blocks', targetId: pageId, field: null, oldValue, newValue },
+      'forward',
+    );
+  }
+
+  createPage(title: string, parentPageId?: string | null): PageInfo {
     return this.tx(() => {
       const name = String(title ?? '').trim() || 'Untitled page';
       if (name.length > 200) throw new Error('Page title is too long (max 200 characters)');
-      const max = this.db
-        .prepare("SELECT COALESCE(MAX(position), -1) AS maxPos FROM blocks WHERE kind = 'page'")
-        .get() as { maxPos: number };
-      const position = Number(max.maxPos) + 1;
+      const parentId = this.normalizeParentId(parentPageId);
+      this.requireParentPage(parentId);
+      const position = this.nextPagePosition(parentId);
       const id = randomUUID();
       const snapshot: PageSnapshot = {
+        parentId,
         page: { parentId: null, position, kind: 'page', text: name, tag: null },
         blocks: [{ id: randomUUID(), parentId: id, position: 0, kind: 'paragraph', text: '', tag: null }],
       };
@@ -693,7 +796,7 @@ export class Notebook {
         { action: 'create_page', targetTable: 'blocks', targetId: id, field: null, oldValue: null, newValue: snapshot },
         'forward',
       );
-      return { id, title: name, position };
+      return { id, title: name, position, parentId };
     });
   }
 
@@ -702,10 +805,7 @@ export class Notebook {
       const name = String(title ?? '').trim();
       if (!name) throw new Error('Page title is required');
       if (name.length > 200) throw new Error('Page title is too long (max 200 characters)');
-      const row = this.db
-        .prepare("SELECT id, text, position FROM blocks WHERE id = ? AND kind = 'page'")
-        .get(pageId) as { id: string; text: string; position: number } | undefined;
-      if (!row) throw new Error(`Page not found: ${pageId}`);
+      const row = this.requirePageRow(pageId);
       if (row.text !== name) {
         this.insertOp({
           actor,
@@ -723,19 +823,72 @@ export class Notebook {
           'forward',
         );
       }
-      return { id: row.id, title: name, position: row.position };
+      return { id: row.id, title: name, position: row.position, parentId: row.page_parent_id ?? null };
+    });
+  }
+
+  setPageParent(pageId: string, parentId: string | null, actor: Actor = HUMAN): PageInfo {
+    return this.tx(() => {
+      const row = this.requirePageRow(pageId);
+      const parent = this.normalizeParentId(parentId);
+      if (parent === pageId) throw new Error('A page cannot be its own parent');
+      const currentParent = row.page_parent_id ?? null;
+      if (currentParent === parent) return this.mapPageRow(row);
+      this.requireParentPage(parent);
+      if (parent !== null && this.isPageDescendantOf(parent, pageId)) {
+        throw new Error(`Cannot move a page under its descendant: ${parent}`);
+      }
+      const position = this.nextPagePosition(parent, pageId);
+      const oldValue: PageMoveValue = { parentId: currentParent, position: row.position };
+      const newValue: PageMoveValue = { parentId: parent, position };
+      this.logPageMove(pageId, actor, oldValue, newValue);
+      return { id: row.id, title: row.text, position, parentId: parent };
+    });
+  }
+
+  movePage(pageId: string, direction: 'up' | 'down', actor: Actor = HUMAN): PageInfo {
+    if (direction !== 'up' && direction !== 'down') {
+      throw new Error(`Invalid page move direction: ${String(direction)}`);
+    }
+    return this.tx(() => {
+      const row = this.requirePageRow(pageId);
+      const siblings = this.siblingPages(row.page_parent_id ?? null);
+      const index = siblings.findIndex((sibling) => sibling.id === pageId);
+      const targetIndex = direction === 'up' ? index - 1 : index + 1;
+      if (index < 0 || targetIndex < 0 || targetIndex >= siblings.length) return this.mapPageRow(row);
+      const reordered = [...siblings];
+      [reordered[index], reordered[targetIndex]] = [reordered[targetIndex], reordered[index]];
+      const oldValue: PageMoveValue = {
+        parentId: row.page_parent_id ?? null,
+        position: row.position,
+        siblings: siblings.map((sibling) => ({ id: sibling.id, position: sibling.position })),
+      };
+      const siblingsAfter = reordered.map((sibling, position) => ({ id: sibling.id, position }));
+      const newValue: PageMoveValue = {
+        parentId: row.page_parent_id ?? null,
+        position: siblingsAfter.find((sibling) => sibling.id === pageId)?.position ?? row.position,
+        siblings: siblingsAfter,
+        direction,
+      };
+      this.logPageMove(pageId, actor, oldValue, newValue);
+      return this.mapPageRow(this.getPageRow(pageId) ?? row);
     });
   }
 
   deletePage(pageId: string, actor: Actor = HUMAN): PageInfo {
     return this.tx(() => {
-      const row = this.db
-        .prepare("SELECT id, text, position FROM blocks WHERE id = ? AND kind = 'page'")
-        .get(pageId) as { id: string; text: string; position: number } | undefined;
-      if (!row) throw new Error(`Page not found: ${pageId}`);
+      const row = this.requirePageRow(pageId);
       const count = this.db.prepare("SELECT COUNT(*) AS n FROM blocks WHERE kind = 'page'").get() as { n: number };
       if (Number(count.n) <= 1) throw new Error('Cannot delete the last page');
+      this.rejectPageWithChildren(pageId);
       const snapshot = this.pageSnapshot(pageId);
+      const entry: StoredTrashEntry = {
+        pageId,
+        title: row.text,
+        deletedAt: new Date().toISOString(),
+        snapshot,
+      };
+      this.writeTrashRecords([entry, ...this.readTrashRecords().filter((candidate) => candidate.pageId !== pageId)]);
       this.insertOp({
         actor,
         action: 'delete_page',
@@ -751,7 +904,7 @@ export class Notebook {
         { action: 'delete_page', targetTable: 'blocks', targetId: pageId, field: null, oldValue: snapshot, newValue: null },
         'forward',
       );
-      return { id: row.id, title: row.text, position: row.position };
+      return this.mapPageRow(row);
     });
   }
 
@@ -760,7 +913,7 @@ export class Notebook {
     const pageRow = all.get(pageId);
     if (!pageRow || pageRow.kind !== 'page') throw new Error(`Page not found: ${pageId}`);
     const descendants = this.collectDescendants(pageId, all);
-    const toSnapshot = (id: string): StoredBlockSnapshot & { id: string } => {
+    const toSnapshot = (id: string): PageSnapshotBlock & { id: string } => {
       const snap = this.blockSnapshot(id);
       return {
         id,
@@ -773,6 +926,7 @@ export class Notebook {
       };
     };
     return {
+      parentId: pageRow.page_parent_id ?? null,
       page: toSnapshot(pageId),
       blocks: [...descendants.keys()].map((id) => toSnapshot(id)),
     };
@@ -1125,7 +1279,7 @@ export class Notebook {
       const fields = { ...defaultFieldsFor(tag), ...validatePatch(tag, input.fields ?? {}) };
       const pages = this.listPages();
       if (pages.length === 0) throw new Error('Notebook has no pages');
-      const pageId = pages[0].id;
+      const pageId = (pages.find((page) => page.parentId === null) ?? pages[0]).id;
       const max = this.db
         .prepare('SELECT COALESCE(MAX(position), -1) AS maxPos FROM blocks WHERE parent_id = ?')
         .get(pageId) as { maxPos: number };
@@ -1285,6 +1439,19 @@ export class Notebook {
         const snap = oldValue as PageSnapshot | null;
         return `${actor} deleted page "${truncate(String(snap?.page?.text ?? row.target_id), 40)}" with ${snap?.blocks?.length ?? 0} blocks`;
       }
+      case 'move_page': {
+        const page = this.db.prepare("SELECT text FROM blocks WHERE id = ? AND kind = 'page'").get(row.target_id) as
+          | { text: string }
+          | undefined;
+        const title = truncate(page?.text ?? row.target_id, 40);
+        const move = newValue as PageMoveValue | null;
+        if (move?.direction) return `${actor} moved page "${title}" ${move.direction}`;
+        if (!move?.parentId) return `${actor} moved page "${title}" to top level`;
+        const parent = this.db.prepare("SELECT text FROM blocks WHERE id = ? AND kind = 'page'").get(move.parentId) as
+          | { text: string }
+          | undefined;
+        return `${actor} moved page "${title}" under "${truncate(parent?.text ?? move.parentId, 40)}"`;
+      }
       case 'update_tag_schema': {
         const before = oldValue as { fields?: unknown[] } | null;
         const after = newValue as { fields?: unknown[] } | null;
@@ -1421,12 +1588,28 @@ export class Notebook {
           .run(move.parentId, move.position, op.targetId);
         break;
       }
+      case 'move_page': {
+        const move = value as PageMoveValue | null;
+        if (!move || !Number.isFinite(Number(move.position))) throw new Error('Invalid page move');
+        const result = this.db
+          .prepare("UPDATE blocks SET page_parent_id = ?, position = ? WHERE id = ? AND kind = 'page'")
+          .run(move.parentId ?? null, move.position, op.targetId);
+        if (Number(result.changes) === 0) throw new Error(`Page not found: ${op.targetId}`);
+        for (const sibling of move.siblings ?? []) {
+          this.db
+            .prepare("UPDATE blocks SET position = ? WHERE id = ? AND kind = 'page'")
+            .run(sibling.position, sibling.id);
+        }
+        break;
+      }
       case 'create_page': {
         if (direction === 'forward') {
           const snap = op.newValue as PageSnapshot;
           this.db
-            .prepare("INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, NULL, ?, 'page', ?, NULL)")
-            .run(op.targetId, snap.page.position, snap.page.text);
+            .prepare(
+              "INSERT INTO blocks (id, parent_id, page_parent_id, position, kind, text, tag) VALUES (?, NULL, ?, ?, 'page', ?, NULL)",
+            )
+            .run(op.targetId, snap.parentId ?? null, snap.page.position, snap.page.text);
           for (const block of snap.blocks) {
             if (block.tag) this.ensureTag(block.tag);
             this.db
@@ -1440,6 +1623,7 @@ export class Notebook {
             }
           }
         } else {
+          this.rejectPageWithChildren(op.targetId);
           this.db.prepare('DELETE FROM blocks WHERE id = ?').run(op.targetId);
         }
         break;
@@ -1453,12 +1637,15 @@ export class Notebook {
       }
       case 'delete_page': {
         if (direction === 'forward') {
+          this.rejectPageWithChildren(op.targetId);
           this.db.prepare('DELETE FROM blocks WHERE id = ?').run(op.targetId);
         } else {
           const snap = op.oldValue as PageSnapshot;
           this.db
-            .prepare("INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, NULL, ?, 'page', ?, NULL)")
-            .run(op.targetId, snap.page.position, snap.page.text);
+            .prepare(
+              "INSERT INTO blocks (id, parent_id, page_parent_id, position, kind, text, tag) VALUES (?, NULL, ?, ?, 'page', ?, NULL)",
+            )
+            .run(op.targetId, snap.parentId ?? null, snap.page.position, snap.page.text);
           for (const block of snap.blocks) {
             if (block.tag) this.ensureTag(block.tag);
             this.db
@@ -1570,6 +1757,7 @@ export class Notebook {
         revertOf: opId,
       });
       this.applyDirection(op, 'backward');
+      if (op.action === 'delete_page') this.removeTrashEntry(op.targetId);
       this.db.prepare("UPDATE op_log SET status = 'reverted', reverted_by = ? WHERE id = ?").run(inverseId, opId);
       return this.getOp(inverseId)!;
     });
@@ -1578,6 +1766,102 @@ export class Notebook {
   /* ------------------------------------------------------------------ */
   /* state + export                                                      */
   /* ------------------------------------------------------------------ */
+
+  /* ------------------------------------------------------------------ */
+  /* local-only page trash                                               */
+  /* ------------------------------------------------------------------ */
+
+  private isStoredTrashEntry(value: unknown): value is StoredTrashEntry {
+    if (value === null || typeof value !== 'object') return false;
+    const entry = value as { pageId?: unknown; title?: unknown; deletedAt?: unknown; snapshot?: unknown };
+    if (typeof entry.pageId !== 'string' || typeof entry.title !== 'string' || typeof entry.deletedAt !== 'string') return false;
+    const snapshot = entry.snapshot as { page?: unknown; blocks?: unknown } | null;
+    return Boolean(
+      snapshot &&
+        typeof snapshot === 'object' &&
+        snapshot.page !== null &&
+        typeof snapshot.page === 'object' &&
+        Array.isArray(snapshot.blocks),
+    );
+  }
+
+  private readTrashRecords(): StoredTrashEntry[] {
+    const row = this.db.prepare('SELECT value FROM sync_state WHERE key = ?').get(TRASH_KEY) as { value: string } | undefined;
+    if (!row) return [];
+    const parsed = parseJson<unknown>(row.value);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((entry): entry is StoredTrashEntry => this.isStoredTrashEntry(entry));
+  }
+
+  private writeTrashRecords(entries: StoredTrashEntry[]): void {
+    if (entries.length === 0) {
+      this.db.prepare('DELETE FROM sync_state WHERE key = ?').run(TRASH_KEY);
+      return;
+    }
+    this.db
+      .prepare('INSERT INTO sync_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(TRASH_KEY, JSON.stringify(entries));
+  }
+
+  private removeTrashEntry(pageId: string): void {
+    const records = this.readTrashRecords();
+    if (!records.some((entry) => entry.pageId === pageId)) return;
+    this.writeTrashRecords(records.filter((entry) => entry.pageId !== pageId));
+  }
+
+  listTrash(): TrashEntry[] {
+    return this.readTrashRecords().map((entry) => ({
+      pageId: entry.pageId,
+      title: entry.title,
+      deletedAt: entry.deletedAt,
+    }));
+  }
+
+  restoreTrashPage(pageId: string): PageInfo {
+    return this.tx(() => {
+      const records = this.readTrashRecords();
+      const entry = records.find((candidate) => candidate.pageId === pageId);
+      if (!entry) throw new Error(`Trash entry not found: ${pageId}`);
+      const existing = this.getPageRow(pageId);
+      if (existing) {
+        this.writeTrashRecords(records.filter((candidate) => candidate.pageId !== pageId));
+        return this.mapPageRow(existing);
+      }
+      const collision = this.db.prepare('SELECT id FROM blocks WHERE id = ?').get(pageId);
+      if (collision) throw new Error(`Cannot restore page because its id is already in use: ${pageId}`);
+      const snapshot: PageSnapshot = {
+        ...entry.snapshot,
+        parentId: entry.snapshot.parentId ?? null,
+        page: { ...entry.snapshot.page, parentId: entry.snapshot.page.parentId ?? null },
+        blocks: entry.snapshot.blocks.map((block) => ({ ...block, parentId: block.parentId ?? null })),
+      };
+      this.insertOp({
+        actor: HUMAN,
+        action: 'create_page',
+        targetTable: 'blocks',
+        targetId: pageId,
+        field: null,
+        oldValue: null,
+        newValue: snapshot,
+        status: 'applied',
+        batchId: randomUUID(),
+      });
+      this.applyDirection(
+        { action: 'create_page', targetTable: 'blocks', targetId: pageId, field: null, oldValue: null, newValue: snapshot },
+        'forward',
+      );
+      this.writeTrashRecords(records.filter((candidate) => candidate.pageId !== pageId));
+      return this.mapPageRow(this.requirePageRow(pageId));
+    });
+  }
+
+  purgeTrashPage(pageId: string): void {
+    this.tx(() => {
+      const records = this.readTrashRecords();
+      if (!records.some((entry) => entry.pageId === pageId)) throw new Error(`Trash entry not found: ${pageId}`);
+      this.writeTrashRecords(records.filter((entry) => entry.pageId !== pageId));
+    });
+  }
 
   getSyncStateValues(): Record<string, string> {
     const rows = this.db.prepare('SELECT key, value FROM sync_state').all() as unknown as Array<{ key: string; value: string }>;
@@ -1597,7 +1881,12 @@ export class Notebook {
 
   exportSyncSnapshot(notebookId: string): SyncSnapshotData {
     const tags = this.listTags();
-    const pages = this.listPages().map((page) => ({ id: page.id, title: page.title, position: page.position }));
+    const pages: SyncSnapshotPage[] = this.listPages().map((page) => ({
+      id: page.id,
+      title: page.title,
+      position: page.position,
+      parentId: page.parentId,
+    }));
     const blockRows = this.db
       .prepare("SELECT id, parent_id, position, kind, text, tag FROM blocks WHERE kind <> 'page' ORDER BY id")
       .all() as unknown as BlockRow[];
@@ -1672,11 +1961,15 @@ export class Notebook {
         insertTag.run(tag.name, String(tag.icon ?? ''), String(tag.color ?? ''), JSON.stringify(tag.fields));
       }
       const insertBlock = this.db.prepare('INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)');
+      const insertPage = this.db.prepare(
+        "INSERT INTO blocks (id, parent_id, page_parent_id, position, kind, text, tag) VALUES (?, NULL, ?, ?, 'page', ?, NULL)",
+      );
       const pageIds = new Set<string>();
-      for (const page of pages as Array<{ id: string; title: string; position: number }>) {
+      for (const page of pages as Array<SyncSnapshotPage & { parentId?: unknown }>) {
         if (!page || typeof page.id !== 'string') throw new Error('Invalid page in sync snapshot.');
         pageIds.add(page.id);
-        insertBlock.run(page.id, null, Math.floor(Number(page.position) || 0), 'page', String(page.title ?? ''), null);
+        const parentId = typeof page.parentId === 'string' && page.parentId !== '' ? page.parentId : null;
+        insertPage.run(page.id, parentId, Math.floor(Number(page.position) || 0), String(page.title ?? ''));
       }
       const blockList = blocks as SyncSnapshotBlock[];
       const blockById = new Map(blockList.map((block) => [block.id, block]));

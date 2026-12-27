@@ -160,4 +160,38 @@ describe('three-way snapshot merge', () => {
     expect(mergedBlock.text).toBe(querySpec('Tolkien'));
     expect(result.snapshot.entities.find((entity) => entity.id === 'book-hobbit')?.fields.rating).toBe(5);
   });
+
+  it('merges a page parentId change with an unrelated remote edit and keeps sibling order stable', () => {
+    const nested = nb.createPage('Merge nested', 'page-today');
+    const start = nb.exportSyncSnapshot('merge-nb');
+    const local = clone(start);
+    const remote = clone(start);
+    const localPage = local.pages.find((page) => page.id === nested.id)!;
+    localPage.parentId = null;
+    localPage.position = 2;
+    remote.entities.find((entity) => entity.id === 'book-hobbit')!.fields.rating = 5;
+    const result = mergeSnapshots(start, local, remote);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const merged = result.snapshot.pages.find((page) => page.id === nested.id)!;
+    expect(merged).toMatchObject({ parentId: null, position: 2 });
+    expect(result.snapshot.entities.find((entity) => entity.id === 'book-hobbit')?.fields.rating).toBe(5);
+    const sorted = [...result.snapshot.pages].sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
+    expect(result.snapshot.pages.map((page) => page.id)).toEqual(sorted.map((page) => page.id));
+  });
+
+  it('treats missing page parentId in older snapshots as null and merges a new parentId from one side', () => {
+    const oldBase = clone(base);
+    for (const page of oldBase.pages) delete (page as Partial<(typeof oldBase.pages)[number]>).parentId;
+    const local = clone(oldBase);
+    const remote = clone(oldBase);
+    local.pages.find((page) => page.id === 'page-reading')!.parentId = 'page-today';
+    remote.entities.find((entity) => entity.id === 'book-hobbit')!.fields.rating = 5;
+    const result = mergeSnapshots(oldBase, local, remote);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.snapshot.pages.find((page) => page.id === 'page-reading')?.parentId).toBe('page-today');
+    expect(result.snapshot.pages.find((page) => page.id === 'page-today')?.parentId).toBeNull();
+    expect(result.snapshot.pages.every((page) => typeof page.parentId === 'string' || page.parentId === null)).toBe(true);
+  });
 });
