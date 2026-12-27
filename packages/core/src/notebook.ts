@@ -5,6 +5,16 @@ import type { DatabaseSync } from 'node:sqlite';
 import { openDatabase } from './db.js';
 import { attachmentText, parseAttachment } from './attachments.js';
 import { exportJson, exportMarkdown, type ExportSnapshot } from './export.js';
+import {
+  MAX_IMPORT_ROWS,
+  findImportField,
+  importFieldKey,
+  importFieldLabel,
+  parseCsvRecords,
+  parseImportCell,
+  parseMarkdownImport,
+  type MarkdownImportBlock,
+} from './import.js';
 import { parseInlineQuery } from './inline-query.js';
 import { deriveComputedFields, isComputedField } from './computed.js';
 import { parseMentions, renderMentions, type Backlink, type MentionRef, type OutgoingLink, type PageLinks } from './mentions.js';
@@ -30,10 +40,13 @@ import type {
   ConnectionPolicy,
   ConnectionRecord,
   ContentBlockKind,
+  CsvImportInput,
   EditorBlock,
   EntityRecord,
   ExportResult,
   FieldDef,
+  ImportResult,
+  ImportSkip,
   NotebookState,
   OpAction,
   OpRecord,
@@ -2536,6 +2549,358 @@ export class Notebook {
       connections: this.listConnections(),
       ops: this.listOps(100),
     };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* import                                                              */
+  /* ------------------------------------------------------------------ */
+
+  private importRelationCandidates(targetTag: string | undefined): Array<{ id: string; name: string }> {
+    if (!targetTag) return [];
+    return this.db
+      .prepare('SELECT e.id AS id, b.text AS name FROM entities e JOIN blocks b ON b.id = e.id WHERE e.tag = ?')
+      .all(targetTag) as unknown as Array<{ id: string; name: string }>;
+  }
+
+  private resolveImportRelation(
+    def: FieldDef,
+    raw: string,
+    candidates: Array<{ id: string; name: string }>,
+  ): { id: string | null; reason?: string } {
+    const value = raw.trim();
+    if (value === '') return { id: null };
+    if (candidates.some((candidate) => candidate.id === value)) return { id: value };
+    const lower = value.toLowerCase();
+    const byName = candidates.filter((candidate) => candidate.name.trim().toLowerCase() === lower);
+    if (byName.length === 1) return { id: byName[0].id };
+    if (byName.length > 1) {
+      return {
+        id: null,
+        reason: `matches ${byName.length} #${def.targetTag} entities by the name "${value}"`,
+      };
+    }
+    return { id: null, reason: `could not resolve "${value}" to a #${def.targetTag} entity` };
+  }
+
+  importCsv(input: CsvImportInput): ImportResult {
+    const csvText = typeof input?.csv === 'string' ? input.csv : '';
+    const tagName = normalizeTagName(typeof input?.tag === 'string' ? input.tag : '');
+    const requestedTitle = typeof input?.pageTitle === 'string' ? input.pageTitle.trim() : '';
+    if (requestedTitle.length > 200) throw new Error('Page title is too long (max 200 characters)');
+
+    const warnings: string[] = [];
+    const skipped: ImportSkip[] = [];
+    const addWarning = (message: string) => {
+      if (!warnings.includes(message)) warnings.push(message);
+    };
+    const records = parseCsvRecords(csvText);
+    if (records.length === 0) {
+      return {
+        kind: 'csv',
+        pageIds: [],
+        imported: 0,
+        skipped: [{ row: 1, message: 'No header row found.' }],
+        warnings,
+      };
+    }
+
+    const headers = records[0].cells.map((cell) => cell.trim());
+    let nameColumn = headers.findIndex((header) => /^(name|title)$/i.test(header));
+    if (nameColumn < 0) {
+      nameColumn = 0;
+      addWarning('No Name or Title column was found; the first column was used as the entity name.');
+    }
+
+    const existingSchema = this.getTag(tagName);
+    const columns: Array<{ index: number; header: string; def: FieldDef }> = [];
+    let schema: TagSchema;
+    if (existingSchema) {
+      schema = existingSchema;
+      for (let index = 0; index < headers.length; index += 1) {
+        if (index === nameColumn) continue;
+        const header = headers[index];
+        if (!header) continue;
+        const def = findImportField(schema, header);
+        if (!def) {
+          addWarning(`Column "${header}" does not match a field in #${tagName} and was ignored.`);
+          continue;
+        }
+        if (isComputedField(def)) {
+          addWarning(`Column "${header}" maps to computed field "${def.key}" and was ignored.`);
+          continue;
+        }
+        if (columns.some((column) => column.def.key === def.key)) {
+          addWarning(`Column "${header}" maps to field "${def.key}", which was already mapped; the duplicate column was ignored.`);
+          continue;
+        }
+        columns.push({ index, header, def });
+      }
+    } else {
+      const taken = new Set<string>();
+      for (let index = 0; index < headers.length; index += 1) {
+        if (index === nameColumn) continue;
+        const header = headers[index];
+        if (!header) continue;
+        if (columns.length >= 40) {
+          addWarning(`Column "${header}" was ignored: an imported tag can have at most 40 fields.`);
+          continue;
+        }
+        const label = importFieldLabel(header);
+        const def: FieldDef = { key: importFieldKey(label, taken), label, type: 'text', default: '' };
+        columns.push({ index, header, def });
+      }
+      schema = { ...emptyTagSchema(tagName), fields: columns.map((column) => column.def) };
+      addWarning(
+        `Tag #${tagName} did not exist; it was created with ${schema.fields.length} text fields. Typed preservation needs an existing tag schema.`,
+      );
+    }
+
+    const allDataRecords = records.slice(1);
+    let dataRecords = allDataRecords;
+    if (allDataRecords.length > MAX_IMPORT_ROWS) {
+      const firstSkipped = allDataRecords[MAX_IMPORT_ROWS];
+      skipped.push({
+        row: firstSkipped.row,
+        message: `CSV import handles at most ${MAX_IMPORT_ROWS} data rows; this row and later rows were not imported.`,
+      });
+      addWarning(`CSV import stopped after ${MAX_IMPORT_ROWS} data rows.`);
+      dataRecords = allDataRecords.slice(0, MAX_IMPORT_ROWS);
+    }
+
+    const relationCache = new Map<string, Array<{ id: string; name: string }>>();
+    const candidatesFor = (targetTag: string | undefined) => {
+      const key = targetTag ?? '';
+      let list = relationCache.get(key);
+      if (!list) {
+        list = this.importRelationCandidates(targetTag);
+        relationCache.set(key, list);
+      }
+      return list;
+    };
+
+    const validRows: Array<{ row: number; name: string; patch: Record<string, unknown> }> = [];
+    for (const record of dataRecords) {
+      const name = (record.cells[nameColumn] ?? '').trim();
+      if (!name) {
+        skipped.push({ row: record.row, message: 'Missing name or title.' });
+        continue;
+      }
+      if (record.cells.length > headers.length) {
+        addWarning(
+          `Row ${record.row}: ${record.cells.length - headers.length} extra cell(s) beyond the header were ignored.`,
+        );
+      }
+      const rowWarnings: string[] = [];
+      const patch: Record<string, unknown> = {};
+      const errors: string[] = [];
+      for (const column of columns) {
+        const { def } = column;
+        const raw = record.cells[column.index] ?? '';
+        if (def.type === 'relation') {
+          const value = raw.trim();
+          if (value === '') continue;
+          const resolved = this.resolveImportRelation(def, value, candidatesFor(def.targetTag));
+          if (resolved.id) {
+            patch[def.key] = resolved.id;
+          } else {
+            rowWarnings.push(
+              `Row ${record.row}: Field "${def.label}" ${resolved.reason}; the cell was left blank.`,
+            );
+          }
+          continue;
+        }
+        const parsed = parseImportCell(def, raw);
+        if (parsed.status === 'blank') continue;
+        if (parsed.status === 'ignore') continue;
+        if (parsed.status === 'invalid') {
+          errors.push(parsed.message);
+          continue;
+        }
+        patch[def.key] = parsed.value;
+      }
+      if (errors.length > 0) {
+        skipped.push({ row: record.row, message: errors.join('; ') });
+        continue;
+      }
+      for (const warning of rowWarnings) addWarning(warning);
+      validRows.push({ row: record.row, name, patch });
+    }
+
+    if (validRows.length === 0) {
+      return { kind: 'csv', pageIds: [], imported: 0, skipped, warnings };
+    }
+
+    if (!existingSchema) {
+      this.ensureTag(tagName);
+      if (schema.fields.length > 0) this.updateTagSchema(tagName, schema.fields);
+    }
+
+    const page = this.createPage(requestedTitle || `Imported ${tagName}`);
+    const blocks: BlockInput[] = validRows.map((row) => ({
+      id: randomUUID(),
+      kind: 'bullet' as const,
+      text: row.name,
+      tag: tagName,
+      depth: 0,
+    }));
+    this.savePage(page.id, blocks);
+    for (let index = 0; index < blocks.length; index += 1) {
+      const fields = validRows[index].patch;
+      if (Object.keys(fields).length > 0) this.updateEntityFields(blocks[index].id, fields);
+    }
+    return { kind: 'csv', pageIds: [page.id], imported: validRows.length, skipped, warnings };
+  }
+
+  importMarkdown(markdown: string): ImportResult {
+    const text = typeof markdown === 'string' ? markdown : '';
+    const tags = this.listTags();
+    const existing = new Map(tags.map((tag) => [tag.name, tag]));
+    const parsed = parseMarkdownImport(text, tags);
+    const warnings = [...parsed.warnings];
+    const skipped = [...parsed.skipped];
+    const addWarning = (message: string) => {
+      if (!warnings.includes(message)) warnings.push(message);
+    };
+
+    if (parsed.pages.length === 0) {
+      if (skipped.length === 0) skipped.push({ row: 1, message: 'Markdown is empty.' });
+      return { kind: 'markdown', pageIds: [], imported: 0, skipped, warnings };
+    }
+    for (const page of parsed.pages) {
+      if (page.title.length > 200) throw new Error('Page title is too long (max 200 characters)');
+    }
+
+    // Unknown tags become text fields built from every field label they use.
+    const unknownLabels = new Map<string, Map<string, string>>();
+    for (const page of parsed.pages) {
+      for (const block of page.blocks) {
+        if (!block.tag || existing.has(block.tag)) continue;
+        let labels = unknownLabels.get(block.tag);
+        if (!labels) {
+          labels = new Map();
+          unknownLabels.set(block.tag, labels);
+        }
+        for (const pair of block.pairs) {
+          const label = importFieldLabel(pair.label);
+          const norm = label.toLowerCase();
+          if (!labels.has(norm)) labels.set(norm, label);
+        }
+      }
+    }
+    const createdSchemas = new Map<string, TagSchema>();
+    for (const [tagName, labels] of unknownLabels) {
+      const taken = new Set<string>();
+      const fields: FieldDef[] = [];
+      for (const label of labels.values()) {
+        if (fields.length >= 40) {
+          addWarning(`Tag #${tagName} has more than 40 imported fields; extra fields were ignored.`);
+          break;
+        }
+        fields.push({ key: importFieldKey(label, taken), label, type: 'text', default: '' });
+      }
+      createdSchemas.set(tagName, { ...emptyTagSchema(tagName), fields });
+      addWarning(
+        `Tag #${tagName} did not exist; it was created with ${fields.length} text fields. Typed preservation needs an existing tag schema.`,
+      );
+    }
+    for (const [tagName, schema] of createdSchemas) {
+      if (this.getTag(tagName)) continue;
+      this.ensureTag(tagName);
+      if (schema.fields.length > 0) this.updateTagSchema(tagName, schema.fields);
+    }
+    const allSchemas = new Map(this.listTags().map((tag) => [tag.name, tag]));
+
+    const relationCache = new Map<string, Array<{ id: string; name: string }>>();
+    const candidatesFor = (targetTag: string | undefined) => {
+      const key = targetTag ?? '';
+      let list = relationCache.get(key);
+      if (!list) {
+        list = this.importRelationCandidates(targetTag);
+        relationCache.set(key, list);
+      }
+      return list;
+    };
+
+    const buildPatch = (schema: TagSchema, block: MarkdownImportBlock): Record<string, unknown> => {
+      const patch: Record<string, unknown> = {};
+      const seen = new Set<string>();
+      for (const pair of block.pairs) {
+        const def = findImportField(schema, pair.label);
+        if (!def) {
+          addWarning(`Line ${block.line}: Field "${pair.label}" does not exist on #${schema.name} and was ignored.`);
+          continue;
+        }
+        if (seen.has(def.key)) {
+          addWarning(`Line ${block.line}: Field "${def.label}" appeared more than once; the later value was ignored.`);
+          continue;
+        }
+        seen.add(def.key);
+        if (isComputedField(def)) {
+          addWarning(`Line ${block.line}: Field "${def.label}" is computed and read-only and was ignored.`);
+          continue;
+        }
+        if (def.type === 'relation') {
+          const value = pair.value.trim();
+          if (value === '') continue;
+          const resolved = this.resolveImportRelation(def, value, candidatesFor(def.targetTag));
+          if (resolved.id) {
+            patch[def.key] = resolved.id;
+          } else {
+            addWarning(
+              `Line ${block.line}: Field "${def.label}" ${resolved.reason}; the value was ignored.`,
+            );
+          }
+          continue;
+        }
+        const parsedValue = parseImportCell(def, pair.value);
+        if (parsedValue.status === 'blank') continue;
+        if (parsedValue.status === 'invalid') {
+          addWarning(`Line ${block.line}: ${parsedValue.message}; the default was kept.`);
+          continue;
+        }
+        if (parsedValue.status === 'value') patch[def.key] = parsedValue.value;
+      }
+      if (block.kind === 'task' && block.checked && !('status' in patch)) {
+        const status = schema.fields.find(
+          (def) => def.key === 'status' && def.type === 'choice' && (def.options ?? []).includes('Done'),
+        );
+        if (status) patch.status = 'Done';
+      }
+      return patch;
+    };
+
+    const pageIds: string[] = [];
+    let imported = 0;
+    for (const pageDraft of parsed.pages) {
+      const page = this.createPage(pageDraft.title);
+      pageIds.push(page.id);
+      const blocks: BlockInput[] = [];
+      const patches: Array<Record<string, unknown>> = [];
+      for (const block of pageDraft.blocks) {
+        blocks.push({
+          id: randomUUID(),
+          kind: block.kind,
+          text: block.text,
+          tag: block.tag,
+          depth: block.depth,
+        });
+        let patch: Record<string, unknown> = {};
+        if (block.tag) {
+          const schema = allSchemas.get(block.tag);
+          if (schema) patch = buildPatch(schema, block);
+          else addWarning(`Line ${block.line}: Unknown tag #${block.tag} was ignored.`);
+        }
+        patches.push(patch);
+      }
+      if (blocks.length > 0) this.savePage(page.id, blocks);
+      for (let index = 0; index < blocks.length; index += 1) {
+        if (Object.keys(patches[index]).length > 0) {
+          this.updateEntityFields(blocks[index].id, patches[index]);
+        }
+        imported += 1;
+      }
+    }
+    return { kind: 'markdown', pageIds, imported, skipped, warnings };
   }
 
   private exportSnapshot(): ExportSnapshot {

@@ -4469,6 +4469,412 @@ try {
     };
   });
 
+  await step('criterion 4g: CSV and Markdown imports keep typed values, report skips and clean up', async () => {
+    expect((await page.locator('[data-testid="document-view"]').count()) === 1, 'import check should start in document view');
+    expect(
+      (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'import check should start on page-today',
+    );
+    const baselinePages = nb.listPages();
+    const baselinePageIds = new Set(baselinePages.map((candidate) => candidate.id));
+    const pagesBefore = JSON.stringify(baselinePages);
+    const todayBefore = JSON.stringify(nb.getPage('page-today').blocks);
+    const trashBefore = JSON.stringify(nb.listTrash());
+    const entitiesBefore = JSON.stringify(nb.listEntities({ limit: 100000 }));
+    const bookSchemaBefore = JSON.stringify(nb.getTag('book')?.fields);
+    const taskSchemaBefore = JSON.stringify(nb.getTag('task')?.fields);
+    const tagNamesBefore = JSON.stringify(nb.listTags().map((tag) => tag.name));
+    const originalViewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+
+    await page.locator('[data-testid="import-button"]').click();
+    await page.waitForSelector('[data-testid="import-dialog"]');
+    const tagOptions = await page
+      .locator('[data-testid="import-tag-select"] option')
+      .evaluateAll((options) => options.map((option) => option.value));
+    expect(
+      tagOptions.includes('book') && tagOptions.includes('task') && tagOptions.includes('project'),
+      `import target tag selector is missing seeded tags: ${JSON.stringify(tagOptions)}`,
+    );
+
+    const checkImportFit = async (width, shotName) => {
+      await page.setViewportSize({ width, height: 900 });
+      await waitFor(
+        async () => (await page.evaluate(() => window.innerWidth)) === width,
+        `window did not resize to ${width}px for the import dialog`,
+      );
+      await page.waitForTimeout(150);
+      await assertTopbarContained();
+      const metrics = await page.evaluate(() => {
+        const dialog = document.querySelector('[data-testid="import-dialog"]');
+        const rect = dialog ? dialog.getBoundingClientRect() : null;
+        return {
+          innerWidth: window.innerWidth,
+          docScroll: document.documentElement.scrollWidth,
+          dialog: rect ? { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom } : null,
+        };
+      });
+      expect(metrics.docScroll <= width + 1, `import dialog page scrolls sideways at ${width}px: ${JSON.stringify(metrics)}`);
+      expect(
+        metrics.dialog &&
+          metrics.dialog.left >= 0 &&
+          metrics.dialog.right <= width + 1 &&
+          metrics.dialog.top >= 0 &&
+          metrics.dialog.bottom <= 901,
+        `import dialog leaves the viewport at ${width}px: ${JSON.stringify(metrics.dialog)}`,
+      );
+      await shot(shotName);
+    };
+    await checkImportFit(1024, '04g-import-dialog-1024.png');
+    await checkImportFit(1440, '04g-import-dialog-1440.png');
+    await page.setViewportSize(originalViewport);
+    await waitFor(
+      async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width,
+      'window did not return to its original width after import layout checks',
+    );
+
+    // CSV: two valid typed rows, one row with an invalid choice and rating, and one unknown column.
+    const csvText = [
+      'Name,Author,Status,Rating,Shelf',
+      'CSV Book One,"Le Guin, Ursula K.",Reading,4,Top',
+      'CSV Book Two,Ursula K. Le Guin,Finished,5,Top',
+      'Bad CSV Book,Broken Author,Borrowed,9,Top',
+    ].join('\n');
+    await page.locator('[data-testid="import-tag-select"]').selectOption('book');
+    await page.locator('[data-testid="import-file-input"]').setInputFiles({
+      name: 'Books.CSV',
+      mimeType: 'text/csv',
+      buffer: Buffer.from(csvText, 'utf8'),
+    });
+    await waitFor(
+      async () => !(await page.locator('[data-testid="import-submit"]').isDisabled()),
+      'import submit did not enable after reading the CSV file',
+    );
+    const csvPageTitle = 'Imported CSV Books';
+    await page.locator('[data-testid="import-page-title"]').fill(csvPageTitle);
+    await page.locator('[data-testid="import-submit"]').click();
+    const csvResult = page.locator('[data-testid="import-result"]');
+    await csvResult.waitFor();
+    await waitFor(
+      async () => (await csvResult.getAttribute('data-imported')) === '2',
+      'CSV import result did not report 2 imported rows',
+    );
+    expect((await csvResult.getAttribute('data-kind')) === 'csv', 'CSV import result kind mismatch');
+    expect((await csvResult.getAttribute('data-skipped')) === '1', 'CSV import result did not report 1 skipped row');
+    expect((await csvResult.getAttribute('data-warnings')) === '1', 'CSV import result did not report the unknown-column warning');
+    expect((await csvResult.getAttribute('data-pages')) === '1', 'CSV import result did not report one new page');
+    const csvResultText = (await csvResult.textContent()) ?? '';
+    expect(csvResultText.includes('Imported 2 rows'), `CSV import summary is missing its imported count: ${csvResultText}`);
+    const csvSkip = page.locator('[data-testid="import-skipped-0"]');
+    const csvSkipText = (await csvSkip.textContent()) ?? '';
+    expect(csvSkipText.includes('Row 4'), `CSV skip should be row-numbered: ${csvSkipText}`);
+    expect(csvSkipText.includes('Status') && csvSkipText.includes('Rating'), `CSV skip should name the bad fields: ${csvSkipText}`);
+    expect((await csvSkip.getAttribute('data-kind')) === 'skip', 'CSV skipped row lost its data-kind');
+    expect((await csvSkip.getAttribute('data-row')) === '4', 'CSV skipped row lost its data-row');
+    const csvWarning = page.locator('[data-testid="import-skipped-1"]');
+    await csvWarning.waitFor();
+    expect((await csvWarning.getAttribute('data-kind')) === 'warning', 'CSV unknown column was not reported as a warning');
+    expect(((await csvWarning.textContent()) ?? '').includes('Shelf'), 'CSV warning should name the ignored column');
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === csvPageTitle,
+      'CSV import did not open the new page',
+    );
+    await shot('04g-import-csv-result.png');
+
+    await waitFor(() => nb.listPages().length === baselinePages.length + 1, 'CSV import did not create exactly one page');
+    const csvPage = nb.listPages().find((candidate) => !baselinePageIds.has(candidate.id));
+    expect(Boolean(csvPage), 'CSV imported page is missing from the database');
+    expect(csvPage.title === csvPageTitle, `CSV page title=${csvPage.title}`);
+    const csvPageBlocks = nb.getPage(csvPage.id).blocks;
+    expect(csvPageBlocks.length === 2, `CSV page should have 2 blocks, got ${csvPageBlocks.length}`);
+    expect(
+      csvPageBlocks.every((block) => block.kind === 'bullet' && block.tag === 'book' && block.depth === 0),
+      'CSV blocks should be tagged top-level bullets',
+    );
+    expect(
+      JSON.stringify(csvPageBlocks.map((block) => block.text)) === JSON.stringify(['CSV Book One', 'CSV Book Two']),
+      `CSV block texts=${JSON.stringify(csvPageBlocks.map((block) => block.text))}`,
+    );
+    const csvEntities = nb
+      .listEntities({ tag: 'book', limit: 100000 })
+      .filter((entity) => entity.pageId === csvPage.id);
+    expect(csvEntities.length === 2, `CSV page should have 2 book entities, got ${csvEntities.length}`);
+    const csvOne = csvEntities.find((entity) => entity.name === 'CSV Book One');
+    const csvTwo = csvEntities.find((entity) => entity.name === 'CSV Book Two');
+    expect(Boolean(csvOne && csvTwo), 'CSV imported entity names are missing');
+    expect(
+      JSON.stringify(csvOne.fields) ===
+        JSON.stringify({ author: 'Le Guin, Ursula K.', status: 'Reading', rating: 4 }),
+      `CSV Book One fields=${JSON.stringify(csvOne.fields)}`,
+    );
+    expect(
+      JSON.stringify(csvTwo.fields) ===
+        JSON.stringify({ author: 'Ursula K. Le Guin', status: 'Finished', rating: 5 }),
+      `CSV Book Two fields=${JSON.stringify(csvTwo.fields)}`,
+    );
+    expect(typeof csvOne.fields.rating === 'number' && typeof csvTwo.fields.rating === 'number', 'CSV ratings should be numbers');
+    const rawCsvOne = JSON.parse(raw.prepare('SELECT fields_json FROM entities WHERE id = ?').get(csvOne.id).fields_json);
+    expect(
+      rawCsvOne.author === 'Le Guin, Ursula K.' && rawCsvOne.status === 'Reading' && rawCsvOne.rating === 4,
+      `CSV fields_json mismatch: ${JSON.stringify(rawCsvOne)}`,
+    );
+    expect(nb.listEntities({ limit: 100000 }).some((entity) => entity.name === 'Bad CSV Book') === false, 'invalid CSV row became an entity');
+    expect(
+      raw.prepare("SELECT COUNT(*) AS n FROM blocks WHERE text = 'Bad CSV Book'").get().n === 0,
+      'invalid CSV row became a block',
+    );
+    expect(
+      raw.prepare("SELECT COUNT(*) AS n FROM op_log WHERE action = 'create_page' AND target_id = ?").get(csvPage.id).n === 1,
+      'CSV create_page op is missing from op_log',
+    );
+    expect(
+      raw
+        .prepare("SELECT COUNT(*) AS n FROM op_log WHERE action = 'create_block' AND target_id IN (?, ?)")
+        .get(csvOne.id, csvTwo.id).n === 2,
+      'CSV create_block ops are missing from op_log',
+    );
+    expect(
+      raw
+        .prepare("SELECT COUNT(*) AS n FROM op_log WHERE action = 'update_field' AND target_id IN (?, ?)")
+        .get(csvOne.id, csvTwo.id).n === 6,
+      'CSV update_field ops are missing from op_log',
+    );
+
+    await page.locator('[data-testid="import-result-close"]').click();
+    await page.waitForSelector('[data-testid="import-dialog"]', { state: 'hidden' });
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === csvPageTitle,
+      'CSV imported page is not open after closing the result',
+    );
+    expect((await page.locator(`[data-testid="block-${csvOne.id}"]`).count()) === 1, 'CSV book block did not render');
+    expect((await page.locator(`[data-testid="tag-${csvOne.id}"]`).textContent())?.trim() === '#book', 'CSV book block lost its tag');
+    expect(
+      (await page.locator(`[data-testid="chip-${csvOne.id}-author"]`).textContent())?.trim() === 'Le Guin, Ursula K.',
+      'CSV book block did not show its typed author',
+    );
+
+    // Markdown: a new page with heading, paragraph, bullet, task, typed entities and one malformed line.
+    const markdownText = [
+      '# Imported Markdown Page',
+      '',
+      '## Reading notes',
+      '',
+      'A paragraph about imported notes.',
+      '',
+      '- A plain bullet',
+      '',
+      '- [x] Imported task #task [Status: Done, Due: Fri, Oct 23]',
+      '',
+      '- Markdown book #book [Author: Octavia E. Butler, Status: Reading, Rating: 5]',
+      '',
+      '- Malformed entity #book [Author: Missing bracket',
+      '',
+    ].join('\n');
+    await page.locator('[data-testid="import-button"]').click();
+    await page.waitForSelector('[data-testid="import-dialog"]');
+    await page.locator('[data-testid="import-file-input"]').setInputFiles({
+      name: 'notes.markdown',
+      mimeType: 'text/markdown',
+      buffer: Buffer.from(markdownText, 'utf8'),
+    });
+    await waitFor(
+      async () => !(await page.locator('[data-testid="import-submit"]').isDisabled()),
+      'import submit did not enable after reading the Markdown file',
+    );
+    await page.locator('[data-testid="import-submit"]').click();
+    const mdResult = page.locator('[data-testid="import-result"]');
+    await mdResult.waitFor();
+    await waitFor(
+      async () => (await mdResult.getAttribute('data-imported')) === '6',
+      'Markdown import result did not report 6 imported blocks',
+    );
+    expect((await mdResult.getAttribute('data-kind')) === 'markdown', 'Markdown import result kind mismatch');
+    expect((await mdResult.getAttribute('data-skipped')) === '1', 'Markdown import result did not report 1 skipped line');
+    expect((await mdResult.getAttribute('data-warnings')) === '0', 'Markdown import result should have no warnings');
+    expect((await mdResult.getAttribute('data-pages')) === '1', 'Markdown import result did not report one new page');
+    expect(
+      ((await mdResult.textContent()) ?? '').includes('Imported 6 blocks'),
+      'Markdown import summary is missing its imported count',
+    );
+    const mdSkip = page.locator('[data-testid="import-skipped-0"]');
+    const mdSkipText = (await mdSkip.textContent()) ?? '';
+    expect(mdSkipText.includes('Line 13'), `Markdown skip should be line-numbered: ${mdSkipText}`);
+    expect(mdSkipText.includes('Malformed entity fields'), `Markdown skip message=${mdSkipText}`);
+    expect((await mdSkip.getAttribute('data-kind')) === 'skip', 'Markdown skipped line lost its data-kind');
+
+    await waitFor(() => nb.listPages().length === baselinePages.length + 2, 'Markdown import did not create exactly one more page');
+    const mdPage = nb
+      .listPages()
+      .find((candidate) => !baselinePageIds.has(candidate.id) && candidate.id !== csvPage.id);
+    expect(Boolean(mdPage), 'Markdown imported page is missing from the database');
+    expect(mdPage.title === 'Imported Markdown Page', `Markdown page title=${mdPage.title}`);
+    const mdPageBlocks = nb.getPage(mdPage.id).blocks;
+    expect(
+      mdPageBlocks.map((block) => block.kind).join(',') === 'heading,paragraph,bullet,task,bullet,bullet',
+      `Markdown block kinds=${JSON.stringify(mdPageBlocks.map((block) => block.kind))}`,
+    );
+    expect(
+      JSON.stringify(mdPageBlocks.map((block) => block.tag)) === JSON.stringify([null, null, null, 'task', 'book', null]),
+      `Markdown block tags=${JSON.stringify(mdPageBlocks.map((block) => block.tag))}`,
+    );
+    expect(
+      JSON.stringify(mdPageBlocks.map((block) => block.text)) ===
+        JSON.stringify([
+          'Reading notes',
+          'A paragraph about imported notes.',
+          'A plain bullet',
+          'Imported task',
+          'Markdown book',
+          'Malformed entity #book [Author: Missing bracket',
+        ]),
+      `Markdown block texts=${JSON.stringify(mdPageBlocks.map((block) => block.text))}`,
+    );
+    expect(mdPageBlocks.every((block) => block.depth === 0), 'Markdown blocks should be top-level');
+    const mdTaskEntity = nb.getEntity(mdPageBlocks[3].id);
+    const mdBookEntity = nb.getEntity(mdPageBlocks[4].id);
+    expect(Boolean(mdTaskEntity && mdBookEntity), 'Markdown entities are missing');
+    expect(
+      JSON.stringify(mdTaskEntity.fields) === JSON.stringify({ status: 'Done', due: 'Fri, Oct 23' }),
+      `Markdown task fields=${JSON.stringify(mdTaskEntity.fields)}`,
+    );
+    expect(
+      JSON.stringify(mdBookEntity.fields) === JSON.stringify({ author: 'Octavia E. Butler', status: 'Reading', rating: 5 }),
+      `Markdown book fields=${JSON.stringify(mdBookEntity.fields)}`,
+    );
+    expect(typeof mdBookEntity.fields.rating === 'number', 'Markdown rating should be a number');
+    expect(nb.getEntity(mdPageBlocks[5].id) === null, 'Malformed Markdown line should not become an entity');
+    const rawMdTask = JSON.parse(raw.prepare('SELECT fields_json FROM entities WHERE id = ?').get(mdTaskEntity.id).fields_json);
+    const rawMdBook = JSON.parse(raw.prepare('SELECT fields_json FROM entities WHERE id = ?').get(mdBookEntity.id).fields_json);
+    expect(rawMdTask.status === 'Done' && rawMdTask.due === 'Fri, Oct 23', `Markdown task fields_json=${JSON.stringify(rawMdTask)}`);
+    expect(
+      rawMdBook.author === 'Octavia E. Butler' && rawMdBook.status === 'Reading' && rawMdBook.rating === 5,
+      `Markdown book fields_json=${JSON.stringify(rawMdBook)}`,
+    );
+    expect(
+      raw.prepare("SELECT COUNT(*) AS n FROM op_log WHERE action = 'create_page' AND target_id = ?").get(mdPage.id).n === 1,
+      'Markdown create_page op is missing from op_log',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Imported Markdown Page',
+      'Markdown import did not open the new page',
+    );
+    await shot('04g-import-md-result.png');
+
+    await page.locator('[data-testid="import-result-close"]').click();
+    await page.waitForSelector('[data-testid="import-dialog"]', { state: 'hidden' });
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Imported Markdown Page',
+      'Markdown imported page is not open after closing the result',
+    );
+    const headingEl = page.locator(`[data-testid="block-${mdPageBlocks[0].id}"]`);
+    const taskEl = page.locator(`[data-testid="block-${mdPageBlocks[3].id}"]`);
+    const bookEl = page.locator(`[data-testid="block-${mdPageBlocks[4].id}"]`);
+    await headingEl.waitFor();
+    await taskEl.waitFor();
+    await bookEl.waitFor();
+    expect(((await headingEl.getAttribute('class')) ?? '').includes('blk-heading'), 'Markdown heading did not render as a heading');
+    expect(((await taskEl.getAttribute('class')) ?? '').includes('blk-task'), 'Markdown task did not render as a task');
+    expect(((await bookEl.getAttribute('class')) ?? '').includes('blk-bullet'), 'Markdown book block did not render as a bullet');
+    expect((await page.locator(`[data-testid="tag-${mdTaskEntity.id}"]`).textContent())?.trim() === '#task', 'Markdown task lost its tag pill');
+    expect((await page.locator(`[data-testid="tag-${mdBookEntity.id}"]`).textContent())?.trim() === '#book', 'Markdown book lost its tag pill');
+    expect(
+      (await page.locator(`[data-testid="chip-${mdTaskEntity.id}-status"]`).textContent())?.trim() === 'Done',
+      'Markdown task did not show its typed Done status',
+    );
+    expect(
+      (await page.locator(`[data-testid="chip-${mdBookEntity.id}-author"]`).textContent())?.trim() === 'Octavia E. Butler',
+      'Markdown book did not show its typed author',
+    );
+
+    // Cleanup: delete both imported pages through the UI, purge their trash entries, restore the baseline.
+    if ((await page.locator('[data-testid="trash-panel"]').count()) === 0) {
+      await page.locator('[data-testid="trash-toggle"]').click();
+      await page.waitForSelector('[data-testid="trash-panel"]');
+    }
+    const deleteAndPurge = async (pageId, label) => {
+      await page.locator(`[data-testid="delete-page-${pageId}"]`).click();
+      await page.locator(`[data-testid="confirm-delete-page-${pageId}"]`).click();
+      await waitFor(
+        () => !nb.listPages().some((candidate) => candidate.id === pageId),
+        `${label} was not deleted during import cleanup`,
+      );
+      await waitFor(
+        () => nb.listTrash().some((entry) => entry.pageId === pageId),
+        `${label} did not enter trash during import cleanup`,
+      );
+      await waitFor(
+        async () => (await page.locator(`[data-testid="trash-purge-${pageId}"]`).count()) === 1,
+        `${label} purge button missing during import cleanup`,
+      );
+      await page.locator(`[data-testid="trash-purge-${pageId}"]`).click();
+      await waitFor(
+        () => !nb.listTrash().some((entry) => entry.pageId === pageId),
+        `${label} was not purged during import cleanup`,
+      );
+    };
+    await deleteAndPurge(mdPage.id, 'Imported Markdown Page');
+    await deleteAndPurge(csvPage.id, 'Imported CSV Books');
+
+    await waitFor(
+      () => JSON.stringify(nb.listPages()) === pagesBefore,
+      'page list and order were not restored after import cleanup',
+    );
+    expect(JSON.stringify(nb.listTrash()) === trashBefore, 'trash did not return to its baseline after import cleanup');
+    expect(
+      JSON.stringify(nb.getPage('page-today').blocks) === todayBefore,
+      'page-today blocks changed during the import check',
+    );
+    expect(
+      JSON.stringify(nb.listEntities({ limit: 100000 })) === entitiesBefore,
+      'entities did not return to their baseline after import cleanup',
+    );
+    expect(JSON.stringify(nb.getTag('book')?.fields) === bookSchemaBefore, '#book schema changed during the import check');
+    expect(JSON.stringify(nb.getTag('task')?.fields) === taskSchemaBefore, '#task schema changed during the import check');
+    expect(JSON.stringify(nb.listTags().map((tag) => tag.name)) === tagNamesBefore, 'import changed the tag list');
+
+    if ((await page.locator('[data-testid="trash-panel"]').count()) > 0) {
+      await page.locator('[data-testid="trash-toggle"]').click();
+    }
+    await page.locator('[data-testid="page-page-today"]').click();
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'import cleanup did not return to page-today',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="document-view"]').count()) === 1,
+      'import cleanup did not return to document view',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved',
+      'save status did not settle after import cleanup',
+    );
+    await waitFor(
+      async () => (await page.locator('.endpaper-editor .blk').count()) === JSON.parse(todayBefore).length,
+      'page-today editor did not return to its baseline blocks after import cleanup',
+    );
+    await shot('04g-import-cleanup.png');
+
+    return {
+      csv: {
+        imported: 2,
+        skippedRows: 1,
+        warningCount: 1,
+        pageId: csvPage.id,
+        entityIds: [csvOne.id, csvTwo.id],
+        skippedRow: 4,
+      },
+      markdown: {
+        importedBlocks: 6,
+        skippedLines: 1,
+        pageId: mdPage.id,
+        blockKinds: ['heading', 'paragraph', 'bullet', 'task', 'book bullet', 'malformed bullet'],
+        taskId: mdTaskEntity.id,
+        bookId: mdBookEntity.id,
+      },
+      layoutWidths: [1024, 1440],
+      cleanup: 'imported pages deleted and purged; pages, page-today blocks, entities, tag schemas and trash restored',
+    };
+  });
+
   let pendingOpId = null;
 
   await step('criterion 5: MCP reads entities; approval connection queues writes in History; approve applies them', async () => {

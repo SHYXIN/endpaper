@@ -223,6 +223,28 @@ export interface ExportResult {
   jsonPath: string;
 }
 
+export interface ImportSkip {
+  /** 1-based CSV record number (header is 1) or 1-based Markdown line number. */
+  row: number;
+  message: string;
+}
+
+export interface ImportResult {
+  kind: 'csv' | 'markdown';
+  /** New page ids in creation order. Empty when no valid data was imported. */
+  pageIds: string[];
+  /** CSV: imported entity rows. Markdown: imported blocks. */
+  imported: number;
+  skipped: ImportSkip[];
+  warnings: string[];
+}
+
+export interface CsvImportInput {
+  tag: string;
+  csv: string;
+  pageTitle?: string;
+}
+
 export interface SyncSnapshotBlock {
   id: string;
   parentId: string | null;

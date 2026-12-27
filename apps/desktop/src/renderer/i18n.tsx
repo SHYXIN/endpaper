@@ -389,6 +389,30 @@ const zh: Record<string, string> = {
   'Rename {name}': '重命名 {name}',
   'Remove {name}': '移除 {name}',
   'Remove attachment': '移除附件',
+
+  // Import
+  Import: '导入',
+  'Import CSV or Markdown': '导入 CSV 或 Markdown',
+  'Close import': '关闭导入',
+  'Choose a .csv, .md, or .markdown file.': '选择 .csv、.md 或 .markdown 文件。',
+  'CSV target tag': 'CSV 目标标签',
+  'CSV rows become entities of this tag. Markdown uses the tags written in the file.':
+    'CSV 行会成为此标签的实体。Markdown 使用文件中写明的标签。',
+  'Page title (optional)': '页面标题（可选）',
+  'Imported {tag}': '导入的 {tag}',
+  'Unsupported file type. Choose a .csv, .md, or .markdown file.':
+    '不支持的文件类型。请选择 .csv、.md 或 .markdown 文件。',
+  'Choose a CSV or Markdown file to import.': '请选择要导入的 CSV 或 Markdown 文件。',
+  'Importing…': '正在导入…',
+  Close: '关闭',
+  'Import creates new pages and keeps History, sync, and export working.':
+    '导入会创建新页面，并保持历史、同步和导出正常工作。',
+  'Imported {imported} rows. Pages: {pages}. Skipped: {skipped}. Warnings: {warnings}.':
+    '已导入 {imported} 行。页面：{pages}。跳过：{skipped}。警告：{warnings}。',
+  'Imported {imported} blocks. Pages: {pages}. Skipped: {skipped}. Warnings: {warnings}.':
+    '已导入 {imported} 个块。页面：{pages}。跳过：{skipped}。警告：{warnings}。',
+  'Row {row}: {message}': '第 {row} 行：{message}',
+  'Line {row}: {message}': '第 {row} 行：{message}',
 };
 
 export function languageLocale(language: Language): string {

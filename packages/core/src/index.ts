@@ -37,6 +37,27 @@ export { openDatabase, migrate, README_ROWS } from './db.js';
 export { deriveSyncKey, snapshotHash, encryptSnapshot, decryptSnapshot } from './sync.js';
 export { mergeSnapshots, type SnapshotMergeResult } from './sync-merge.js';
 export { exportMarkdown, exportJson } from './export.js';
+export {
+  MAX_IMPORT_ROWS,
+  parseCsvRecords,
+  parseImportCell,
+  findImportField,
+  importFieldLabel,
+  importFieldKey,
+  splitMarkdownEntitySuffix,
+  parseMarkdownFieldSummary,
+  parseMarkdownImport,
+} from './import.js';
+export type {
+  CsvRecord,
+  MarkdownFieldPair,
+  MarkdownImportKind,
+  MarkdownImportBlock,
+  MarkdownImportPage,
+  ParsedMarkdownImport,
+  ImportCellResult,
+  MarkdownSuffix,
+} from './import.js';
 export { parseInlineQuery, runInlineQuery, INLINE_QUERY_DEFAULT_LIMIT, INLINE_QUERY_MAX_LIMIT } from './inline-query.js';
 export {
   MAX_ATTACHMENT_BYTES,

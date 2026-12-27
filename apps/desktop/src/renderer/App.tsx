@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Backlink, BlockInput, ConnectionPolicy, EditorBlock, NotebookState, PageInfo, SearchHit, SyncConfigInput, SyncConfigView, SyncResult, TagMeta, TagSchema, TrashEntry } from '@endpaper/core';
+import type { Backlink, BlockInput, ConnectionPolicy, EditorBlock, ImportResult, NotebookState, PageInfo, SearchHit, SyncConfigInput, SyncConfigView, SyncResult, TagMeta, TagSchema, TrashEntry } from '@endpaper/core';
 import type { AppInfo, PagePayload } from '../preload/index';
 import { BoardView } from './components/BoardView';
 import { CalendarView } from './components/CalendarView';
@@ -8,6 +8,7 @@ import { FieldDialog } from './components/FieldDialog';
 import { GalleryView } from './components/GalleryView';
 import { GlobalSearch } from './components/GlobalSearch';
 import { HistoryDrawer } from './components/HistoryDrawer';
+import { ImportDialog } from './components/ImportDialog';
 import { PageLinksPanel } from './components/PageLinksPanel';
 import { TableView } from './components/TableView';
 import { TagSettingsDialog } from './components/TagSettingsDialog';
@@ -150,6 +151,7 @@ export function App() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [syncConfig, setSyncConfig] = useState<SyncConfigView | null>(null);
   const [syncConflict, setSyncConflict] = useState<string | null>(null);
   const [tagSettingsTag, setTagSettingsTag] = useState<string | null>(null);
@@ -543,6 +545,15 @@ export function App() {
     setDialogEntityId((current) => (current && next.entities.some((entity) => entity.id === current) ? current : null));
     if (next.tags.length === 0) setView((current) => (current === 'doc' ? current : 'doc'));
   }, []);
+
+  const handleImported = useCallback(
+    async (next: NotebookState, result: ImportResult) => {
+      applyState(next);
+      reconcileTagSelection(next);
+      if (result.pageIds.length > 0) await openPage(result.pageIds[0]);
+    },
+    [applyState, reconcileTagSelection, openPage],
+  );
 
   const afterOpChange = useCallback(
     async (res: { state: NotebookState }) => {
@@ -1233,6 +1244,9 @@ export function App() {
             <button type="button" className="top-btn" data-testid="export-button" onClick={() => void handleExport()}>
               {t('Export MD + JSON')}
             </button>
+            <button type="button" className="top-btn" data-testid="import-button" onClick={() => setImportOpen(true)}>
+              {t('Import')}
+            </button>
             <button type="button" className="top-btn" data-testid="connections-button" onClick={() => setConnectionsOpen(true)}>
               {t('Connections')}
             </button>
@@ -1382,6 +1396,15 @@ export function App() {
           onDisable={handleDisableSync}
           onSync={handleSyncNow}
           onSetAutoSync={handleSetAutoSync}
+        />
+      ) : null}
+
+      {importOpen ? (
+        <ImportDialog
+          tags={state.tags}
+          defaultTag={activeSchema?.name ?? state.tags[0]?.name ?? ''}
+          onClose={() => setImportOpen(false)}
+          onImported={handleImported}
         />
       ) : null}
 

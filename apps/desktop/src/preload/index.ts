@@ -2,7 +2,9 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type {
   BlockInput,
   ConnectionPolicy,
+  CsvImportInput,
   ExportResult,
+  ImportResult,
   NotebookState,
   OpRecord,
   PageInfo,
@@ -105,6 +107,10 @@ const api = {
     ipcRenderer.invoke('endpaper:setSyncAutoSync', enabled),
   exportNotebook: (): Promise<{ state: NotebookState; files: ExportResult }> =>
     ipcRenderer.invoke('endpaper:exportNotebook'),
+  importCsv: (payload: CsvImportInput): Promise<{ state: NotebookState; result: ImportResult }> =>
+    ipcRenderer.invoke('endpaper:importCsv', payload),
+  importMarkdown: (text: string): Promise<{ state: NotebookState; result: ImportResult }> =>
+    ipcRenderer.invoke('endpaper:importMarkdown', text),
   openAttachment: (payload: OpenAttachmentPayload): Promise<OpenAttachmentResult> =>
     ipcRenderer.invoke('endpaper:openAttachment', payload),
   openLink: (url: string): Promise<OpenLinkResult> => ipcRenderer.invoke('endpaper:openLink', url),

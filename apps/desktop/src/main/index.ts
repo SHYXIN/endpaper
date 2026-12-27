@@ -9,6 +9,7 @@ import {
   parseAttachment,
   type BlockInput,
   type ConnectionPolicy,
+  type CsvImportInput,
   type SyncConfigInput,
   type TagMeta,
 } from '@endpaper/core';
@@ -202,6 +203,28 @@ function registerIpc(): void {
   ipcMain.handle('endpaper:exportNotebook', () => {
     const files = nb().exportToFiles();
     return { state: nb().getState(), files };
+  });
+  ipcMain.handle('endpaper:importCsv', (_event, payload: CsvImportInput) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new Error('Invalid CSV import payload.');
+    }
+    if (typeof payload.tag !== 'string' || typeof payload.csv !== 'string') {
+      throw new Error('Invalid CSV import payload.');
+    }
+    if (payload.pageTitle !== undefined && typeof payload.pageTitle !== 'string') {
+      throw new Error('Invalid CSV import payload.');
+    }
+    const result = nb().importCsv({
+      tag: payload.tag,
+      csv: payload.csv,
+      pageTitle: payload.pageTitle,
+    });
+    return { state: nb().getState(), result };
+  });
+  ipcMain.handle('endpaper:importMarkdown', (_event, text: unknown) => {
+    if (typeof text !== 'string') throw new Error('Invalid Markdown import payload.');
+    const result = nb().importMarkdown(text);
+    return { state: nb().getState(), result };
   });
   ipcMain.handle('endpaper:getRevision', () => nb().getRevision());
   ipcMain.handle('endpaper:openAttachment', (_event, payload: AttachmentOpenPayload) => openAttachment(payload));
