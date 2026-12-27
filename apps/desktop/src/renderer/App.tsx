@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Backlink, BlockInput, ConnectionPolicy, EditorBlock, ImportResult, MergeConflictChoice, NotebookState, PageInfo, SearchHit, SyncConfigInput, SyncConfigView, SyncConflict, SyncResult, SyncWatchStatus, TagMeta, TagSchema, TrashEntry, VersionInfo } from '@endpaper/core';
 import type { AppInfo, PagePayload } from '../preload/index';
+import type { UpdateStatus } from '../shared/update';
 import { BoardView } from './components/BoardView';
 import { CalendarView } from './components/CalendarView';
 import { CommentsPanel } from './components/CommentsPanel';
@@ -14,6 +15,7 @@ import { PageLinksPanel } from './components/PageLinksPanel';
 import { TableView } from './components/TableView';
 import { TagSettingsDialog } from './components/TagSettingsDialog';
 import { SyncDrawer } from './components/SyncDrawer';
+import { UpdatesDrawer } from './components/UpdatesDrawer';
 import { BlockEditor } from './editor/BlockEditor';
 import { EditorContext, type EditorContextValue } from './editor/EditorContext';
 import { useI18n, type Language } from './i18n';
@@ -169,6 +171,8 @@ export function App() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
+  const [updateOpen, setUpdateOpen] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [syncConfig, setSyncConfig] = useState<SyncConfigView | null>(null);
   const [watchStatus, setWatchStatus] = useState<SyncWatchStatus | null>(null);
@@ -229,19 +233,23 @@ export function App() {
     lastRevisionRef.current = next.revision;
   }, []);
 
+  useEffect(() => window.endpaper.onUpdateStatus((status) => setUpdateStatus(status)), []);
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const [st, appInfo, syncCfg] = await Promise.all([
+        const [st, appInfo, syncCfg, update] = await Promise.all([
           window.endpaper.getState(),
           window.endpaper.getInfo(),
           window.endpaper.getSyncConfig(),
+          window.endpaper.getUpdateStatus(),
         ]);
         if (cancelled) return;
         applyState(st);
         setInfo(appInfo);
         setSyncConfig(syncCfg);
+        setUpdateStatus(update);
         const firstPage = firstPageToOpen(st.pages);
         if (firstPage) {
           const payload = await window.endpaper.getPage(firstPage.id);
@@ -934,6 +942,30 @@ export function App() {
     return res.result;
   }, []);
 
+  const handleCheckForUpdates = useCallback(async () => {
+    try {
+      setUpdateStatus(await window.endpaper.checkForUpdates());
+    } catch (error) {
+      showToast(t('Update failed: {error}', { error: errorText(error) }));
+    }
+  }, [showToast, t]);
+
+  const handleDownloadUpdate = useCallback(async () => {
+    try {
+      setUpdateStatus(await window.endpaper.downloadUpdate());
+    } catch (error) {
+      showToast(t('Update failed: {error}', { error: errorText(error) }));
+    }
+  }, [showToast, t]);
+
+  const handleInstallUpdate = useCallback(async () => {
+    try {
+      await window.endpaper.installUpdate();
+    } catch (error) {
+      showToast(t('Update failed: {error}', { error: errorText(error) }));
+    }
+  }, [showToast, t]);
+
   const activeSchema: TagSchema | null = useMemo(() => {
     if (!state) return null;
     return state.tags.find((tag) => tag.name === dataTag) ?? state.tags[0] ?? null;
@@ -1474,6 +1506,15 @@ export function App() {
                 <span className="sync-on-dot" aria-label={t('Sync enabled')} />
               ) : null}
             </button>
+            <button type="button" className="top-btn" data-testid="update-open-button" onClick={() => setUpdateOpen(true)}>
+              {t('Updates')}
+              {updateStatus?.enabled && (updateStatus.state === 'available' || updateStatus.state === 'downloaded') ? (
+                <span
+                  className="update-dot"
+                  aria-label={t(updateStatus.state === 'downloaded' ? 'Update downloaded' : 'Update available')}
+                />
+              ) : null}
+            </button>
             <button type="button" className="top-btn" data-testid="export-button" onClick={() => void handleExport()}>
               {t('Export MD + JSON')}
             </button>
@@ -1650,6 +1691,16 @@ export function App() {
           onDelete={handleDeleteConnection}
           onGenerateToken={handleGenerateConnectionToken}
           onRevokeToken={handleRevokeConnectionToken}
+        />
+      ) : null}
+
+      {updateOpen && updateStatus ? (
+        <UpdatesDrawer
+          status={updateStatus}
+          onClose={() => setUpdateOpen(false)}
+          onCheck={() => void handleCheckForUpdates()}
+          onDownload={() => void handleDownloadUpdate()}
+          onInstall={() => void handleInstallUpdate()}
         />
       ) : null}
 

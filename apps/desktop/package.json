@@ -13,7 +13,11 @@
     "smoke": "node e2e/smoke.mjs",
     "smoke:packaged": "node e2e/packaged-smoke.mjs",
     "test:e2e": "node scripts/build.mjs && node e2e/verify.mjs",
-    "package:win": "node scripts/build.mjs && electron-builder --win nsis --x64 --publish never"
+    "package:win": "node scripts/build.mjs && node scripts/package.mjs win",
+    "package:mac": "node scripts/build.mjs && node scripts/package.mjs mac",
+    "package:linux": "node scripts/build.mjs && node scripts/package.mjs linux",
+    "package:linux:dir": "node scripts/build.mjs && node scripts/package.mjs linux-dir",
+    "dist:check": "node scripts/verify-release-config.mjs"
   },
   "devDependencies": {
     "@endpaper/core": "workspace:*",
@@ -36,19 +40,120 @@
     "appId": "app.endpaper.desktop",
     "productName": "Endpaper",
     "copyright": "Copyright © 2026 Endpaper contributors",
-    "directories": { "output": "release" },
-    "files": ["dist/**/*", "package.json"],
-    "asarUnpack": ["dist/mcp/cli.cjs"],
-    "extraResources": [{ "from": "resources", "to": "." }],
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "dist/mcp/cli.cjs"
+    ],
+    "extraResources": [
+      {
+        "from": "resources",
+        "to": "."
+      },
+      {
+        "from": "build/icon.png",
+        "to": "icon.png"
+      }
+    ],
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "SHYXIN",
+        "repo": "endpaper",
+        "releaseType": "prerelease"
+      }
+    ],
     "win": {
-      "target": [{ "target": "nsis", "arch": ["x64"] }],
-      "artifactName": "Endpaper-Setup-${version}.${ext}"
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "Endpaper-Setup-${version}.${ext}",
+      "verifyUpdateCodeSignature": true,
+      "signtoolOptions": {
+        "signingHashAlgorithms": [
+          "sha256"
+        ]
+      }
     },
     "nsis": {
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true
+      "createDesktopShortcut": true,
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico"
+    },
+    "mac": {
+      "icon": "build/icon.icns",
+      "category": "public.app-category.productivity",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "artifactName": "Endpaper-${version}-mac-${arch}.${ext}",
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist"
+    },
+    "linux": {
+      "icon": "build/icons",
+      "category": "Office",
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "executableName": "endpaper",
+      "artifactName": "Endpaper-${version}-linux-${arch}.${ext}",
+      "synopsis": "Local-first notebook",
+      "description": "Endpaper is a local-first notebook with typed entities and live views.",
+      "desktop": {
+        "entry": {
+          "Name": "Endpaper",
+          "Comment": "Local-first notebook",
+          "Categories": "Office;Utility;",
+          "StartupWMClass": "Endpaper",
+          "Terminal": "false"
+        }
+      }
     }
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
   }
 }

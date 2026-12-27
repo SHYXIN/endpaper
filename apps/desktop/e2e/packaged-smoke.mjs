@@ -8,10 +8,12 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { Notebook } from '@endpaper/core';
 
-const exePath = fileURLToPath(new URL('../release/win-unpacked/Endpaper.exe', import.meta.url));
+const defaultExePath = fileURLToPath(new URL('../release/win-unpacked/Endpaper.exe', import.meta.url));
+const exePath = process.env.ENDPAPER_SMOKE_EXE ? path.resolve(process.env.ENDPAPER_SMOKE_EXE) : defaultExePath;
 const mcpWrapper = path.join(path.dirname(exePath), 'resources', 'endpaper-mcp.cmd');
 const tempRoot = mkdtempSync(path.join(tmpdir(), 'endpaper-packaged-'));
 const dbPath = path.join(tempRoot, 'Notebook.sqlite');
+const userDataDir = path.join(tempRoot, 'user-data');
 const env = Object.fromEntries(Object.entries(process.env).filter(([, value]) => value !== undefined));
 
 const seed = Notebook.open(dbPath);
@@ -23,7 +25,13 @@ try {
   app = await electron.launch({
     executablePath: exePath,
     args: [],
-    env: { ...env, ENDPAPER_NOTEBOOK: dbPath, ENDPAPER_SYNC_INTERVAL_MS: '60000' },
+    env: {
+      ...env,
+      ENDPAPER_NOTEBOOK: dbPath,
+      ENDPAPER_USER_DATA_DIR: userDataDir,
+      ENDPAPER_SYNC_INTERVAL_MS: '60000',
+      ENDPAPER_DISABLE_UPDATE_CHECK: '1',
+    },
     timeout: 30000,
   });
   const page = await app.firstWindow();

@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish assets to a GitHub Release (dispatch from a tag named v plus the desktop version)
+        required: false
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: endpaper-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Package ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - os: windows-latest
+            target: win
+            artifact: endpaper-windows
+          - os: macos-latest
+            target: mac
+            artifact: endpaper-macos
+          - os: ubuntu-latest
+            target: linux
+            artifact: endpaper-linux
+    env:
+      GH_TOKEN: ${{ secrets.GH_TOKEN || github.token }}
+      ENDPAPER_PUBLISH: ${{ (github.event_name == 'push' || inputs.publish == true) && 'always' || 'never' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check release configuration
+        run: pnpm dist:check
+
+      - name: Build app
+        run: pnpm build
+
+      - name: Validate release tag
+        if: env.ENDPAPER_PUBLISH == 'always'
+        shell: bash
+        run: |
+          test "$GITHUB_REF_TYPE" = "tag" || { echo "Publishing requires a tag ref."; exit 1; }
+          expected="v$(node -p "require('./apps/desktop/package.json').version")"
+          test "$GITHUB_REF_NAME" = "$expected" || { echo "Tag $GITHUB_REF_NAME must match $expected."; exit 1; }
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK || secrets.CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD || secrets.CSC_KEY_PASSWORD }}
+        run: pnpm package:win
+
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        env:
+          CSC_LINK: ${{ secrets.MAC_CSC_LINK || secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD || secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: pnpm package:mac
+
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: pnpm package:linux
+
+      - name: Verify Windows installer
+        if: runner.os == 'Windows'
+        env:
+          ENDPAPER_INSTALLER_SKIP_BUILD: '1'
+        run: pnpm verify:installer
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.exe.blockmap
+            apps/desktop/release/latest.yml
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.zip
+            apps/desktop/release/*.zip.blockmap
+            apps/desktop/release/latest-mac.yml
+            apps/desktop/release/*.AppImage
+            apps/desktop/release/*.AppImage.blockmap
+            apps/desktop/release/latest-linux.yml
+            apps/desktop/release/*.deb

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">Endpaper</title>
+  <desc id="desc">A warm folded page with a coral bookmark and a bold evergreen E on a deep forest tile.</desc>
+  <defs>
+    <linearGradient id="tile" x1="160" y1="64" x2="880" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#215A4F"/>
+      <stop offset="1" stop-color="#0A2926"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="300" y1="170" x2="700" y2="860" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFF8E7"/>
+      <stop offset="1" stop-color="#F6E6BF"/>
+    </linearGradient>
+  </defs>
+  <rect x="32" y="32" width="960" height="960" rx="232" fill="url(#tile)"/>
+  <rect x="54" y="54" width="916" height="916" rx="210" fill="none" stroke="#FFFFFF" stroke-opacity=".13" stroke-width="8"/>
+  <g transform="rotate(-3 512 512)">
+    <path d="M276 174H624L828 378V852Q828 884 796 884H276Q244 884 244 852V206Q244 174 276 174Z" fill="#071E1C" fill-opacity=".34" transform="translate(14 20)"/>
+    <path d="M276 158H626L820 352V846Q820 876 790 876H276Q246 876 246 846V188Q246 158 276 158Z" fill="url(#paper)"/>
+    <path d="M626 158L820 352H674Q626 352 626 304Z" fill="#E8D09A"/>
+    <path d="M626 158V304Q626 352 674 352H820" fill="none" stroke="#C5A86B" stroke-width="12" stroke-linejoin="round"/>
+    <path d="M712 357H798V834L755 794L712 834Z" fill="#EE8159"/>
+    <path d="M712 357H742V834L712 806Z" fill="#D96945"/>
+    <path d="M342 421H572M342 421V666M342 545H632M342 666H532" fill="none" stroke="#153D36" stroke-width="62" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

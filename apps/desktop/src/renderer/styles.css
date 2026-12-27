@@ -962,6 +962,18 @@ dialog.import-dialog { width: min(94vw, 560px); max-height: 88vh; overflow-y: au
 
 /* sync drawer */
 .sync-on-dot { width: 7px; height: 7px; border-radius: 50%; background: #22c55e; display: inline-block; margin-left: 1px; }
+.update-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--blue); display: inline-block; margin-left: 1px; }
+.update-status {
+  margin: 0; padding: 11px 12px; border: 1px solid var(--line); border-radius: 10px;
+  background: #fbfaf8; color: var(--ink-2); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere;
+}
+.update-status.state-available, .update-status.state-downloaded {
+  color: #166534; background: #f0fdf4; border-color: #bbf7d0;
+}
+.update-status.state-error { color: #b91c1c; background: #fff7f7; border-color: #fecaca; }
+.update-progress { height: 7px; border-radius: 999px; background: #ece9e3; overflow: hidden; }
+.update-progress > span { display: block; height: 100%; background: var(--blue); transition: width .15s ease; }
+.update-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .sync-form { display: flex; flex-direction: column; gap: 12px; }
 .sync-configured { display: flex; flex-direction: column; gap: 14px; }
 .sync-meta {

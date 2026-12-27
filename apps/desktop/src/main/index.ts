@@ -19,10 +19,19 @@ import {
   type SyncWatchTarget,
   type TagMeta,
 } from '@endpaper/core';
+import { UpdateService } from './update';
+
+const requestedUserDataDir = process.env.ENDPAPER_USER_DATA_DIR;
+if (requestedUserDataDir) {
+  const userDataDir = path.resolve(requestedUserDataDir);
+  mkdirSync(userDataDir, { recursive: true });
+  app.setPath('userData', userDataDir);
+}
 
 let notebook: Notebook | null = null;
 let mainWindow: BrowserWindow | null = null;
 let syncWatcher: SyncWatchHandle | null = null;
+let updateService: UpdateService | null = null;
 
 function parseSyncOptions(value: unknown): SyncNowOptions {
   if (value === undefined || value === null) return {};
@@ -83,6 +92,11 @@ function createNotebook(): Notebook {
 function nb(): Notebook {
   if (!notebook) throw new Error('Notebook is not open yet');
   return notebook;
+}
+
+function updates(): UpdateService {
+  if (!updateService) throw new Error('Update service is not ready yet');
+  return updateService;
 }
 
 interface AttachmentOpenPayload {
@@ -385,9 +399,16 @@ function registerIpc(): void {
       syncIntervalMs,
     };
   });
+  ipcMain.handle('endpaper:getUpdateStatus', () => updates().getStatus());
+  ipcMain.handle('endpaper:checkForUpdates', () => updates().check());
+  ipcMain.handle('endpaper:downloadUpdate', () => updates().download());
+  ipcMain.handle('endpaper:installUpdate', () => updates().install());
 }
 
 async function createWindow(): Promise<void> {
+  const iconPath = app.isPackaged
+    ? path.join(process.resourcesPath, 'icon.png')
+    : path.join(__dirname, '../../build/icon.png');
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 960,
@@ -395,6 +416,7 @@ async function createWindow(): Promise<void> {
     minHeight: 680,
     backgroundColor: '#ffffff',
     title: 'Endpaper',
+    icon: existsSync(iconPath) ? iconPath : undefined,
     show: false,
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.cjs'),
@@ -429,8 +451,19 @@ if (!gotLock) {
   app.whenReady().then(async () => {
     Menu.setApplicationMenu(null);
     createNotebook();
+    updateService = new UpdateService({
+      isPackaged: app.isPackaged,
+      currentVersion: app.getVersion(),
+      env: process.env,
+      onStatusChange: (status) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('endpaper:updateStatus', status);
+        }
+      },
+    });
     registerIpc();
     await createWindow();
+    updateService.start();
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) void createWindow();
     });

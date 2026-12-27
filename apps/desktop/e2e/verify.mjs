@@ -1,6 +1,7 @@
 // End-to-end acceptance for Endpaper v0.1. Drives the real Electron app and a real stdio MCP client.
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -23,6 +24,9 @@ const tmp = mkdtempSync(path.join(tmpdir(), 'endpaper-e2e-'));
 const notebookPath = path.join(tmp, 'Notebook.sqlite');
 const env = Object.fromEntries(Object.entries(process.env).filter(([, value]) => value !== undefined));
 delete env.ELECTRON_RUN_AS_NODE;
+delete env.ENDPAPER_UPDATE_DEV_FEED_URL;
+delete env.ENDPAPER_DISABLE_UPDATE_CHECK;
+delete env.ENDPAPER_USER_DATA_DIR;
 env.ENDPAPER_NOTEBOOK = notebookPath;
 env.ENDPAPER_SYNC_INTERVAL_MS = '400';
 env.ENDPAPER_DISABLE_EXTERNAL_OPEN = '1';
@@ -8197,6 +8201,108 @@ try {
           if (nb.getConnection(connection)) nb.deleteConnection(connection);
         } catch {}
       }
+    }
+  });
+
+  await step('criterion 36: updater UI stays disabled in normal dev, then reads a local feed through electron-updater', async () => {
+    await page.locator('[data-testid="update-open-button"]').click();
+    await page.waitForSelector('[data-testid="updates-drawer"]');
+    const devStatus = page.locator('[data-testid="update-status"]');
+    await waitFor(
+      async () => (await devStatus.getAttribute('data-enabled')) === 'false',
+      'normal dev launch should leave update checks disabled',
+    );
+    expect((await devStatus.getAttribute('data-state')) === 'idle', 'normal dev update status should stay idle');
+    expect(
+      ((await devStatus.textContent()) ?? '').includes('packaged'),
+      'disabled updater copy should explain that checks are for packaged builds',
+    );
+    for (const id of ['update-check-button', 'update-download-button', 'update-install-button']) {
+      expect(await page.locator(`[data-testid="${id}"]`).isDisabled(), `${id} should be disabled in normal dev`);
+    }
+    await page.locator('[data-testid="updates-close"]').click();
+    await page.waitForSelector('[data-testid="updates-drawer"]', { state: 'detached' });
+
+    const requests = [];
+    const updateBytes = Buffer.from('Endpaper local update feed metadata check. No installer is downloaded.');
+    const sha512 = createHash('sha512').update(updateBytes).digest('base64');
+    const latestYml = [
+      'version: 0.2.0-alpha.2',
+      'files:',
+      '  - url: Endpaper-Setup-0.2.0-alpha.2.exe',
+      `    sha512: ${sha512}`,
+      `    size: ${updateBytes.length}`,
+      'path: Endpaper-Setup-0.2.0-alpha.2.exe',
+      `sha512: ${sha512}`,
+      'releaseDate: "2026-12-28T00:00:00.000Z"',
+      'releaseName: Endpaper 0.2.0-alpha.2',
+      '',
+    ].join('\n');
+    const feed = createServer((request, response) => {
+      const requestUrl = request.url ?? '';
+      requests.push(requestUrl);
+      if (requestUrl === '/latest.yml' || requestUrl.startsWith('/latest.yml?')) {
+        response.writeHead(200, { 'content-type': 'text/yaml' });
+        response.end(latestYml);
+      } else {
+        response.writeHead(404, { 'content-type': 'text/plain' });
+        response.end('Not found');
+      }
+    });
+    await new Promise((resolve, reject) => {
+      feed.once('error', reject);
+      feed.listen(0, '127.0.0.1', resolve);
+    });
+    const address = feed.address();
+    const port = address && typeof address === 'object' ? address.port : 0;
+    let updateApp = null;
+    try {
+      updateApp = await electron.launch({
+        executablePath: electronPath,
+        args: ['.'],
+        cwd: appRoot,
+        env: {
+          ...env,
+          ENDPAPER_NOTEBOOK: path.join(tmp, 'update-Notebook.sqlite'),
+          ENDPAPER_USER_DATA_DIR: path.join(tmp, 'update-user-data'),
+          ENDPAPER_UPDATE_DEV_FEED_URL: `http://127.0.0.1:${port}/`,
+          ENDPAPER_SYNC_INTERVAL_MS: '60000',
+        },
+      });
+      const updatePage = await updateApp.firstWindow();
+      updatePage.setDefaultTimeout(15000);
+      await updatePage.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+      await updatePage.locator('[data-testid="update-open-button"]').click();
+      await updatePage.waitForSelector('[data-testid="updates-drawer"]');
+      const status = updatePage.locator('[data-testid="update-status"]');
+      await waitFor(
+        async () => (await status.getAttribute('data-state')) === 'available',
+        'electron-updater did not read the local latest.yml as an available update',
+        20000,
+      );
+      expect((await status.getAttribute('data-enabled')) === 'true', 'dev feed override should enable update checks');
+      expect((await status.getAttribute('data-version')) === '0.2.0-alpha.2', 'available status has the wrong version');
+      expect(((await status.textContent()) ?? '').includes('0.2.0-alpha.2'), 'available status does not name the version');
+      expect(!(await updatePage.locator('[data-testid="update-check-button"]').isDisabled()), 'check should be enabled after an available result');
+      expect(!(await updatePage.locator('[data-testid="update-download-button"]').isDisabled()), 'download should be enabled for an available update');
+      expect(await updatePage.locator('[data-testid="update-install-button"]').isDisabled(), 'install must stay disabled before a download finishes');
+      expect(requests.length > 0, 'the local update feed did not receive a request');
+      expect(
+        requests.every((requestUrl) => requestUrl === '/latest.yml' || requestUrl.startsWith('/latest.yml?')),
+        `unexpected update requests: ${requests.join(', ')}`,
+      );
+      return {
+        devDisabled: true,
+        localFeed: 'generic latest.yml',
+        state: 'available',
+        version: '0.2.0-alpha.2',
+        requests,
+        downloaded: false,
+        installed: false,
+      };
+    } finally {
+      if (updateApp) await updateApp.close().catch(() => {});
+      await new Promise((resolve) => feed.close(() => resolve()));
     }
   });
 

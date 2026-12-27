@@ -25,6 +25,7 @@ import type {
   VersionInfo,
   WriteResult,
 } from '@endpaper/core';
+import type { UpdateStatus } from '../shared/update';
 
 export interface PagePayload {
   page: PageInfo;
@@ -159,6 +160,19 @@ const api = {
     ipcRenderer.on('endpaper:syncWatchStatus', listener);
     return () => {
       ipcRenderer.removeListener('endpaper:syncWatchStatus', listener);
+    };
+  },
+  getUpdateStatus: (): Promise<UpdateStatus> => ipcRenderer.invoke('endpaper:getUpdateStatus'),
+  checkForUpdates: (): Promise<UpdateStatus> => ipcRenderer.invoke('endpaper:checkForUpdates'),
+  downloadUpdate: (): Promise<UpdateStatus> => ipcRenderer.invoke('endpaper:downloadUpdate'),
+  installUpdate: (): Promise<boolean> => ipcRenderer.invoke('endpaper:installUpdate'),
+  onUpdateStatus: (callback: (status: UpdateStatus) => void): (() => void) => {
+    const listener = (_event: unknown, status: UpdateStatus) => {
+      if (status && typeof status === 'object' && typeof status.state === 'string') callback(status);
+    };
+    ipcRenderer.on('endpaper:updateStatus', listener);
+    return () => {
+      ipcRenderer.removeListener('endpaper:updateStatus', listener);
     };
   },
   exportNotebook: (): Promise<{ state: NotebookState; files: ExportResult }> =>

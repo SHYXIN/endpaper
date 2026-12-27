@@ -2,7 +2,7 @@
 
 Endpaper is an open-source, local-first notebook. It mixes paragraphs and outlines on one page, turns tagged blocks into entities with typed fields, and shows the same entities as a table, board, calendar, or gallery. Each notebook is one SQLite file you own.
 
-Status: **v0.2 alpha** under AGPL-3.0. Self-hosted encrypted sync with opt-in accounts, read-only or edit share links, page comments, live revision notifications, per-change redo and local named versions, a read-only web reader installable as a PWA, and a Windows installer are in. Native iOS and Android packages are not built.
+Status: **v0.2 alpha** under AGPL-3.0. Self-hosted encrypted sync with opt-in accounts, read-only or edit share links, page comments, live revision notifications, per-change redo and local named versions, a read-only web reader installable as a PWA, and a custom-branded Windows installer with update plumbing are in. macOS and Linux package targets are configured for CI but have not been built here. Native iOS and Android packages are not built.
 
 ![Endpaper document view](docs/screenshots/document.png)
 
@@ -87,6 +87,32 @@ pnpm --filter @endpaper/desktop smoke:packaged
 ```
 
 This starts `apps/desktop/release/win-unpacked/Endpaper.exe`, checks the Connections command, then launches the bundled MCP CLI through its wrapper and calls `list_tags` and `search_entities`.
+
+## Platform releases
+
+Endpaper has release targets for Windows x64 (NSIS), macOS x64 and arm64 (dmg and zip), and Linux x64 (AppImage and deb). The electron-builder configuration is in `apps/desktop/package.json`. The Endpaper mark and its generated assets live in `apps/desktop/build`: `icon.svg` is the source, with a 1024 px `icon.png`, a 16-256 px `icon.ico`, a multi-resolution `icon.icns`, and Linux size PNGs. `pnpm dist:check` validates those assets, the build targets, signing settings, publisher, updater dependency, and workflow.
+
+```powershell
+pnpm package:win       # NSIS x64 -> apps/desktop/release/Endpaper-Setup-<version>.exe
+pnpm package:mac       # dmg + zip for x64 and arm64
+pnpm package:linux     # AppImage + deb for x64
+pnpm package:linux:dir # unpacked Linux x64 directory
+pnpm dist:check        # static release configuration check
+```
+
+Only the Windows x64 package has been built and smoke tested on this Windows host. The macOS and Linux targets are configured for GitHub's native runners and have not been run here. Windows builds are unsigned until signing credentials exist.
+
+`.github/workflows/release.yml` runs on `workflow_dispatch` and on `v*` tags. A tag push matching the desktop version packages all three platforms, publishes a GitHub prerelease with installers, blockmaps, and `latest*.yml`, and uploads workflow artifacts. A manual dispatch builds and uploads without publishing unless `publish` is checked from the matching tag. Publishing uses `GH_TOKEN` or the built-in GitHub token with contents write. Optional signing secrets are `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD` (or `CSC_LINK` and `CSC_KEY_PASSWORD`), `MAC_CSC_LINK` and `MAC_CSC_KEY_PASSWORD` (or the generic pair), and the Apple ID notarization trio `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, and `APPLE_TEAM_ID`. Missing secrets leave the build unsigned rather than failing it; the Windows no-secret path was verified locally, while the workflow and macOS path are configuration only until CI runs. The repository has no signing secrets configured. See [docs/RELEASE.md](docs/RELEASE.md) for the exact secret and tag contract.
+
+On a clean Windows runner or VM, `pnpm verify:installer` runs `pnpm package:win`, installs the NSIS installer silently into a unique temp directory with `/S /D=<temp>`, verifies installed resources and update metadata, runs the installed-app and bundled MCP smoke, then runs the silent uninstaller and checks removal. It refuses to run when an Endpaper install or process exists. Windows CI runs it after packaging with `ENDPAPER_INSTALLER_SKIP_BUILD=1`.
+
+## Auto-update
+
+The packaged app uses `electron-updater` and its GitHub publisher for `SHYXIN/endpaper`. The main process checks once at startup only when `app.isPackaged`; normal development and E2E launches make no update requests. The **Updates** button opens a drawer with localized status and three actions: **Check for updates**, **Download update**, and **Install and restart**. Nothing downloads or installs automatically. Statuses are `idle`, `checking`, `available`, `not-available`, `downloading`, `downloaded`, and `error`. Test ids are `update-status`, `update-check-button`, `update-download-button`, and `update-install-button`.
+
+The preload API exposes `window.endpaper.checkForUpdates()`, `downloadUpdate()`, `installUpdate()`, `getUpdateStatus()`, and `onUpdateStatus(callback)`, which returns an unsubscribe function. A local dev check can be enabled with `ENDPAPER_UPDATE_DEV_FEED_URL`; E2E check 36 uses a local `latest.yml` and stops at `available` without downloading. `ENDPAPER_DISABLE_UPDATE_CHECK=1` disables checks for smoke tests.
+
+Auto-update needs a new GitHub release containing `latest.yml` with the Windows installer and blockmap, `latest-mac.yml` with the zip and dmg, and `latest-linux.yml` with the AppImage. The existing `v0.2.0-alpha.1` release predates this plumbing and has no `latest.yml`, so installed builds cannot update from it. The new version must be greater semver than the installed one. Windows update signature verification stays enabled; it is meaningful only after a signing certificate is configured. When no update server is reachable, the drawer reports `error` and the app remains usable. Signed artifacts, a published update download, and actual update installation have not been verified.
 
 ## Use the editor
 
@@ -511,9 +537,15 @@ pnpm verify        # runs both
 pnpm typecheck     # tsc for core, MCP, sync-server, and desktop
 pnpm package:win   # builds the Windows x64 installer under apps/desktop/release
 pnpm smoke:packaged  # starts the unpacked packaged app and its bundled MCP wrapper
+pnpm package:mac     # macOS dmg + zip for x64 and arm64 on a Mac or CI runner
+pnpm package:linux   # Linux AppImage + deb for x64 on Linux or CI
+pnpm package:linux:dir # unpacked Linux directory
+pnpm dist:check      # validates icons, builder targets, signing settings and release workflow
+pnpm verify:signing -- --platform win --require-signing  # signing credential preflight
+pnpm verify:installer # clean Windows installer, installed smoke and uninstall
 ```
 
-On 2026-12-28, `pnpm test` passed 273 tests: 188 core, 16 MCP, and 69 sync. `pnpm test:e2e` passed 35 checks with zero unexpected console errors. The accounts check intentionally receives one last-owner HTTP 409 that the browser logs as an expected network console entry, the sharing check intentionally loads a revoked landing page whose HTTP 410 is logged as another expected network console entry, and the web check intentionally sends one request without a token whose HTTP 401 is logged as a third expected network console entry; the harness records all three separately. The E2E script covers these points:
+On 2026-12-28, `pnpm test` passed 289 tests: 188 core, 16 MCP, 69 sync, and 16 desktop release/update tests. `pnpm test:e2e` passed 36 checks with zero unexpected console errors. The accounts check intentionally receives one last-owner HTTP 409 that the browser logs as an expected network console entry, the sharing check intentionally loads a revoked landing page whose HTTP 410 is logged as another expected network console entry, and the web check intentionally sends one request without a token whose HTTP 401 is logged as a third expected network console entry; the harness records all three separately. The E2E script covers these points:
 
 1. The app boots offline from one local SQLite file and the `readme` table lists all eight tables.
 2. The language selector switches the interface to Simplified Chinese and back to English. The choice is stored in `localStorage`, `document.documentElement.lang` follows it, and notebook data stays unchanged.
@@ -555,6 +587,8 @@ On 2026-12-28, `pnpm test` passed 273 tests: 188 core, 16 MCP, and 69 sync. `pnp
 
 35. **MCP breadth and connection tokens** (P3-03) opens Connections, adds a temporary approval connection and a direct connection through the UI, generates a different token for each, and reads both from the one-time read-only fields. It checks active status, the generic token help and command placeholder (neither embeds the secret), the copy or select fallback, and the expanded drawer at 1024 and 1440 widths. Closing and reopening the drawer removes both plaintext fields while status stays active; renderer state and `localStorage` contain no plaintext token or hash, and SQLite/WAL/SHM contain no plaintext token while each `connections.token_hash` equals the SHA-256 hash. A real stdio MCP client with the approval token lists pages, reads page-today content blocks with nested parent ids, reads the `book` schema, and queues `update_tag_schema`; the pending row appears in History with the agent name, does not change the schema or field maps before **Approve**, then applies the new field default, and History undo restores the old schema and field maps. The direct token applies `update_tag_schema` immediately with agent attribution; its undo restores the schema and fields. Missing and wrong tokens, a token for the other connection, and a rotated or revoked old token return `Unauthorized` `isError` results with no data, op, schema, or field change on an already running server. Rotating the direct token from the drawer invalidates the old token, and the new token works through `ENDPAPER_CONNECTION_TOKEN`. Revoking both tokens hides their values and invalidates them. The temporary connections are deleted, and the original no-token connection, seeded schemas, entity fields, and connection list are restored.
 
+36. **Auto-update UI and dev feed** (P3-04) opens Updates in the normal E2E dev window and checks `data-enabled="false"`, `data-state="idle"`, packaged-build copy, and disabled Check, Download, and Install buttons. It then launches a second real Electron app with an isolated user-data directory and an explicit local generic update feed. The real `electron-updater` reads that feed's `latest.yml`, and the drawer reports `available` for `0.2.0-alpha.2`, enables Check and Download, and leaves Install disabled. The feed sees only the `latest.yml` request. The check does not click Download or Install and does not claim a downloaded or installed update.
+
 The E2E run writes screenshots to `apps/desktop/e2e-artifacts/` (ignored by git). The README uses copies in `docs/screenshots/`.
 
 ## Known limits and next steps
@@ -580,7 +614,7 @@ The remaining Fennick parity gaps are tracked in [docs/PARITY.md](docs/PARITY.md
 - Relation fields hold a single target entity id, not a list, and there are no reverse-relation fields yet. A rollup uses the single-target relation field named by `relationKey`; evaluators also accept an array of ids defensively, but the UI and schema store one link. A relation field targets one tag and **Tag settings** requires a target; a legacy target tag that is missing stays readable as the current option. Deleting the target tag or moving its entity to another tag leaves the stored id in place, so the relation renders **Missing entity**; undo of a tag delete restores the link. Changing a relation's target tag treats the old id as incompatible and sets the field to empty. Search and Markdown export show the target name; JSON and sync snapshots keep the stored id.
 - Formula fields support only decimal numbers, field keys on the same entity, parentheses, unary signs, and `+ - * /`. There are no functions, strings, booleans, exponent operators, arbitrary JavaScript expressions, cross-entity formulas, or plugin-defined formulas. Rollups read one numeric, rating, formula, or rollup field across the resolved targets of a single-target relation and support Sum, Average, Minimum, Maximum, and Count only. Missing, invalid, or cyclic formulas and unresolved, empty, or wrong-type rollup values show `—`; Count returns `0` for an empty or unresolved valid relation. Derived values recompute on every read and are read-only: they never live in `fields_json`, sync snapshots, or op log writes, and attempted field writes that include a computed key are rejected.
 - MCP connection tokens are device-local bearer secrets, not user accounts. There is no OAuth, per-tool allowlist, role, or per-entity scope beyond the ten tools: a connection can read all pages and tag schemas and, when its policy allows writes, replace any existing tag's field list and edit entities. A token is shown once, stored only as a local SHA-256 hash, and is not synced, exported, logged, or recoverable. Another device must generate its own token. Connections without a token keep the local no-auth behavior. A source checkout runs the MCP server through Node; the installed app runs the bundled wrapper.
-- Only Windows x64 was packaged and tested. The installer is not code signed, uses the default Electron icon, and has no auto-update yet. The packaged app and its bundled MCP were smoke tested; the installer wizard itself has not been run in CI. The sync server is not in the installer.
+- Only Windows x64 was packaged and tested on this host. macOS and Linux targets are configured in the workflow but have not been built or run. Windows signing and macOS notarization require external credentials; without them the artifacts are unsigned, and the Windows update publisher name is absent until signing exists. Auto-update reaches `available` from a local feed in E2E; no published download, install, or signed update has been verified, and the current published prerelease has no update metadata. The installer automation exists and runs after packaging in the Windows CI job, but was not run on this host because an existing Endpaper installation was detected. The sync server is not in the installer.
 - Global search is a case-insensitive literal substring match over page titles, block text, entity names, and field values. There is no fuzzy ranking or full-text index yet.
 - Mentions use stable tokens in block text, not a separate table. Labels resolve from current page titles and entity names, so renames update the display and missing targets are marked; a deleted target is not restored by a mention. Markdown export writes readable `@Label` text rather than rich-text Markdown links. Backlinks are derived by scanning existing block text and ignore query, attachment, code, and divider blocks; there is no backlink index.
 - Inline views keep one declarative query in a document block and show the tag's schema columns, including formula and rollup columns. They have no nested queries or ad-hoc computed columns. An unknown sort field falls back to Name. Markdown export writes the query summary, not the computed result table.
