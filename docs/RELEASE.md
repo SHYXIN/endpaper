@@ -29,6 +29,7 @@ Run these from the repository root. Package scripts write to `apps/desktop/relea
 | `pnpm verify:signing -- --platform mac --require-signing --require-notarization` | Require a macOS certificate and notarization credentials |
 | `pnpm verify:signing -- --platform all` | Informational signing readiness for Windows and macOS |
 | `pnpm verify:installer` | Full Windows installer install, installed-app smoke, and silent uninstall |
+| `pnpm verify:update-download` | Local generic-feed updater check: real installer download to downloaded, SHA-512/size verification, Install enabled; never installs |
 
 `ENDPAPER_INSTALLER_SKIP_BUILD=1` or `--skip-build` reuses an existing Windows installer. The installer check refuses to run when Endpaper is already installed or running, because the NSIS installer can replace or unregister an existing installation. Run it on a clean CI runner or VM.
 
@@ -105,3 +106,11 @@ All three jobs succeeded via manual workflow_dispatch with publish=false. Artifa
 - macOS: unsigned x64 and arm64 dmg and zip artifacts with blockmaps built on macos-latest.
 - Linux: unsigned x64 AppImage and deb artifacts built on ubuntu-latest.
 - No GitHub release was published. Windows signing credentials and Apple notarization credentials were absent, so artifacts are unsigned and a real update download/install is still unverified.
+
+## Windows signing and updater download checks (2026-12-29)
+
+The Windows signing pipeline was exercised locally with an ephemeral self-signed code-signing certificate. The PFX and password were not committed and were removed after the check. With `CSC_LINK` and `CSC_KEY_PASSWORD` set, `pnpm package:win` signed `win-unpacked/Endpaper.exe`, the uninstaller and `Endpaper-Setup-0.2.0-alpha.1.exe`. `Get-AuthenticodeSignature` reported the correct signer certificate and thumbprint with status `UnknownError`, because the self-signed root is not trusted. The packaged `app-update.yml` contained `publisherName: Endpaper Test Signing`. `pnpm --filter @endpaper/desktop smoke:packaged` passed against that signed win-unpacked app. This verifies certificate loading, signtool invocation and publisher derivation; a publicly trusted certificate remains an external operator-supplied secret and was not tested.
+
+`pnpm verify:update-download` requires a built Windows installer (`pnpm package:win` or `ENDPAPER_UPDATE_ARTIFACT`). It starts a local generic feed with a next-alpha `latest.yml` that points at the built installer, creates a temporary `dev-app-update.yml` for the dev Electron process (restored or removed afterwards), opens the real Update drawer and clicks Download. It waits for `downloaded`, requires the Install button to be enabled, checks the cached installer size and SHA-512, and removes its isolated cache and profile. It never calls Install and never launches the installer. On 2026-12-29 the script passed for the 122,866,880-byte signed installer: state `downloaded`, version `0.2.0-alpha.2`, SHA-512 verified, Install enabled, requests `/latest.yml`, the blockmap and the installer. This covers the download half of auto-update through a local feed, not a GitHub update publication or an installed update.
+
+Manual run 52334879524 on commit `235a52c` passed the Windows package and silent installer lifecycle and the Linux package. Its macOS job was cancelled twice while queued for a hosted runner with no runner assigned. The latest successful macOS x64/arm64 dmg and zip artifacts therefore remain those from run 52305404091 on commit `f28250f`.

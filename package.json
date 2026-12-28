@@ -25,7 +25,8 @@
     "package:linux:dir": "pnpm --filter @endpaper/core build && pnpm --filter @endpaper/mcp build && pnpm --filter @endpaper/sync-server build && pnpm --filter @endpaper/desktop package:linux:dir",
     "dist:check": "node apps/desktop/scripts/verify-release-config.mjs",
     "verify:signing": "node apps/desktop/scripts/verify-release-signing.mjs",
-    "verify:installer": "node apps/desktop/scripts/verify-installer.mjs"
+    "verify:installer": "node apps/desktop/scripts/verify-installer.mjs",
+    "verify:update-download": "pnpm --filter @endpaper/desktop verify:update-download"
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",

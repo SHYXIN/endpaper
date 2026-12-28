@@ -21,7 +21,8 @@
     "package:mac": "node scripts/build.mjs && node scripts/package.mjs mac",
     "package:linux": "node scripts/build.mjs && node scripts/package.mjs linux",
     "package:linux:dir": "node scripts/build.mjs && node scripts/package.mjs linux-dir",
-    "dist:check": "node scripts/verify-release-config.mjs"
+    "dist:check": "node scripts/verify-release-config.mjs",
+    "verify:update-download": "node scripts/verify-update-download.mjs"
   },
   "devDependencies": {
     "@endpaper/core": "workspace:*",
