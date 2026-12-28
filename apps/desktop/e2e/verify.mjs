@@ -11,7 +11,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { deflateSync } from 'node:zlib';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { Notebook, deriveSyncKey, encryptSnapshot, fieldsForTagChange, normalizeTagFields } from '@endpaper/core';
+import {
+  ATTACHMENT_BLOB_CHUNK_BYTES,
+  Notebook,
+  deriveSyncKey,
+  encryptSnapshot,
+  fieldsForTagChange,
+  normalizeTagFields,
+} from '@endpaper/core';
 import { _electron as electron } from 'playwright';
 
 const require = createRequire(import.meta.url);
@@ -30,6 +37,8 @@ delete env.ENDPAPER_USER_DATA_DIR;
 env.ENDPAPER_NOTEBOOK = notebookPath;
 env.ENDPAPER_SYNC_INTERVAL_MS = '400';
 env.ENDPAPER_DISABLE_EXTERNAL_OPEN = '1';
+env.ENDPAPER_ATTACHMENT_TEMP_DIR = path.join(tmp, 'attachment-temp');
+env.ENDPAPER_ATTACHMENT_TEMP_TTL_MS = '10000';
 
 const results = [];
 const consoleErrors = [];
@@ -346,10 +355,10 @@ try {
     const remote = await page.evaluate(() => performance.getEntriesByType('resource').map((r) => r.name).filter((name) => /^https?:/i.test(name)));
     expect(remote.length === 0, `expected no network resources, found ${remote.join(', ')}`);
     const tables = raw.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((row) => row.name);
-    expect(JSON.stringify(tables) === JSON.stringify(['blocks', 'comments', 'connections', 'entities', 'op_log', 'readme', 'saved_views', 'sync_state', 'tags']), `unexpected tables ${tables.join(',')}`);
+    expect(JSON.stringify(tables) === JSON.stringify(['attachment_blob_chunks', 'attachment_blobs', 'blocks', 'comments', 'connections', 'entities', 'op_log', 'readme', 'saved_views', 'sync_state', 'tags']), `unexpected tables ${tables.join(',')}`);
     const readmeCount = raw.prepare('SELECT COUNT(*) AS n FROM readme').get().n;
     const blocksNote = raw.prepare("SELECT description FROM readme WHERE table_name='blocks'").get().description;
-    expect(Number(readmeCount) === 9, `readme rows=${readmeCount}`);
+    expect(Number(readmeCount) === 11, `readme rows=${readmeCount}`);
     expect(blocksNote.includes('Every editable block'), 'blocks readme row missing');
     await shot('01-document.png');
     return { notebookPath, tables, readmeRows: Number(readmeCount) };
@@ -1475,6 +1484,14 @@ try {
     const renamedName = `renamed-preview-${stamp}.png`;
     const fileInput = page.locator('[data-testid="attach-file-input"]');
     expect((await fileInput.count()) === 1, 'the attach file input should be present');
+    const attachmentDir = env.ENDPAPER_ATTACHMENT_TEMP_DIR || path.join(tmpdir(), 'endpaper-attachments');
+    const blobBytes = (blobId) =>
+      Buffer.concat(
+        raw
+          .prepare('SELECT data FROM attachment_blob_chunks WHERE blob_id = ? ORDER BY seq')
+          .all(blobId)
+          .map((row) => Buffer.from(row.data)),
+      );
 
     const findAttachment = (fileName) =>
       nb.getPage('page-today').blocks.find((block) => {
@@ -1525,7 +1542,7 @@ try {
       return metrics;
     };
 
-    // Image attachment: insert from the hidden file input, then verify the stored JSON and the inline preview.
+    // Image attachment: insert from the hidden file input, then verify the v2 blob reference and on-demand preview.
     const png = tinyPng(2, 2);
     const pngName = 'tiny-preview.png';
     await fileInput.setInputFiles({ name: pngName, mimeType: 'image/png', buffer: png });
@@ -1533,16 +1550,20 @@ try {
     expect(imageBlock.kind === 'attachment', `image block kind=${imageBlock.kind}`);
     const imageSpec = JSON.parse(imageBlock.text);
     expect(
-      imageSpec.version === 1 &&
+      imageSpec.version === 2 &&
         imageSpec.fileName === pngName &&
         imageSpec.mimeType === 'image/png' &&
-        imageSpec.data === png.toString('base64'),
-      `stored image attachment JSON is wrong: ${JSON.stringify({ ...imageSpec, data: imageSpec.data?.slice(0, 16) })}`,
+        imageSpec.size === png.length &&
+        /^[a-f0-9]{64}$/.test(imageSpec.blobId) &&
+        !('data' in imageSpec),
+      `stored image attachment JSON is wrong: ${imageBlock.text}`,
     );
+    expect(imageBlock.text.length < 300, `new attachment block text should be small: ${imageBlock.text.length}`);
+    expect(blobBytes(imageSpec.blobId).equals(png), 'the stored image blob bytes differ from the file');
     const imagePreview = page.locator(`[data-testid="attachment-image-${imageBlock.id}"]`);
     await imagePreview.waitFor();
     await waitFor(async () => (await imagePreview.evaluate((element) => element.naturalWidth)) > 0, 'the inline image preview did not load');
-    expect((await imagePreview.getAttribute('src'))?.startsWith('data:image/png;base64,'), 'the inline image preview should use a data URL');
+    expect((await imagePreview.getAttribute('src'))?.startsWith('blob:'), 'the v2 image preview should use a revoked-later object URL, not inline bytes');
     const imageCardText = (await page.locator(`[data-testid="attachment-${imageBlock.id}"]`).textContent()) ?? '';
     expect(imageCardText.includes(pngName), `the image card is missing its name: ${imageCardText}`);
     expect(!imageCardText.includes('"base64"') && !imageCardText.includes('"mimeType"'), 'the attachment card exposed its stored JSON');
@@ -1559,7 +1580,11 @@ try {
     expect(renamedBlock.id === imageBlock.id, 'the rename changed the attachment block id');
     const renamedSpec = JSON.parse(renamedBlock.text);
     expect(
-      renamedSpec.version === 1 && renamedSpec.mimeType === 'image/png' && renamedSpec.data === png.toString('base64'),
+      renamedSpec.version === 2 &&
+        renamedSpec.mimeType === 'image/png' &&
+        renamedSpec.blobId === imageSpec.blobId &&
+        renamedSpec.size === png.length &&
+        !('data' in renamedSpec),
       'the rename changed the attachment bytes or mime type',
     );
     await waitFor(
@@ -1569,7 +1594,6 @@ try {
     await waitFor(async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved', 'the renamed attachment did not finish saving');
 
     // Opening uses the current (renamed) name and writes the original bytes to the temp directory.
-    const attachmentDir = path.join(tmpdir(), 'endpaper-attachments');
     const waitForOpened = (fileName) =>
       waitFor(() => {
         if (!existsSync(attachmentDir)) return null;
@@ -1589,12 +1613,15 @@ try {
     expect(textBlock.kind === 'attachment', `text block kind=${textBlock.kind}`);
     const textSpec = JSON.parse(textBlock.text);
     expect(
-      textSpec.version === 1 &&
+      textSpec.version === 2 &&
         textSpec.fileName === textName &&
         textSpec.mimeType === 'text/plain' &&
-        textSpec.data === textBytes.toString('base64'),
+        textSpec.size === textBytes.length &&
+        /^[a-f0-9]{64}$/.test(textSpec.blobId) &&
+        !('data' in textSpec),
       'stored text attachment JSON is wrong',
     );
+    expect(blobBytes(textSpec.blobId).equals(textBytes), 'the stored text blob bytes differ from the file');
     await page.locator(`[data-testid="attachment-${textBlock.id}"]`).waitFor();
     await waitFor(
       async () => (await page.locator(`[data-testid="attachment-name-${textBlock.id}"]`).textContent())?.trim() === textName,
@@ -5556,7 +5583,7 @@ try {
     );
     expect(existsSync(jsonPath), 'json export missing');
     const readmeRows = raw.prepare('SELECT table_name, description FROM readme ORDER BY table_name').all();
-    expect(readmeRows.length === 9, 'readme table incomplete');
+    expect(readmeRows.length === 11, 'readme table incomplete');
     const exportedDir = path.dirname(mdPath);
     expect(exportedDir.includes('Exports'), `exports not under Exports directory: ${exportedDir}`);
     return { mdPath, jsonPath, mdLines: md.split('\n').length, jsonEntities: json.entities.length };
@@ -9839,6 +9866,206 @@ try {
         syncState: 'baseline restored',
         localStorage: 'baseline restored',
       },
+    };
+  });
+
+  await step('criterion 41: P3-08 large attachments stream into the blob store, dedupe, survive reload, open exactly and auto-clean temp files', async () => {
+    expect(
+      (await page.locator('[data-testid="document-view"]').count()) === 1,
+      'criterion 41 should start in document view',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'criterion 41 should start on page-today',
+    );
+    const baselineBlocks = JSON.stringify(nb.getPage('page-today').blocks);
+    const baselineBlobs = JSON.stringify(nb.listAttachmentBlobs());
+    const attachmentDir = env.ENDPAPER_ATTACHMENT_TEMP_DIR || path.join(tmpdir(), 'endpaper-attachments');
+    const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const fileName = `large-attachment-${stamp}.bin`;
+    const bytes = Buffer.alloc(6 * 1024 * 1024 + 777);
+    Buffer.from(`endpaper-large-${stamp}`).copy(bytes, 0);
+    for (let index = 0; index < bytes.length; index += 1) {
+      bytes[index] = (bytes[index] + index * 31 + (index >> 8)) & 0xff;
+    }
+    const largePath = path.join(tmp, fileName);
+    writeFileSync(largePath, bytes);
+    const expectedHash = createHash('sha256').update(bytes).digest('hex');
+    const fileInput = page.locator('[data-testid="attach-file-input"]');
+    const findAttachment = (name) =>
+      nb.getPage('page-today').blocks.find((block) => {
+        if (block.kind !== 'attachment') return false;
+        try {
+          return JSON.parse(block.text).fileName === name;
+        } catch {
+          return false;
+        }
+      });
+
+    // A real file on disk above the old 5 MB inline cap goes through the attach input.
+    await fileInput.setInputFiles(largePath);
+    const block = await waitFor(
+      () => findAttachment(fileName),
+      'the >5 MB attachment block was not saved',
+      20000,
+    );
+    const spec = JSON.parse(block.text);
+    expect(
+      spec.version === 2 &&
+        spec.fileName === fileName &&
+        spec.mimeType === 'application/octet-stream' &&
+        spec.size === bytes.length &&
+        spec.blobId === expectedHash &&
+        !('data' in spec),
+      `the >5 MB attachment is not a content-addressed v2 reference: ${block.text}`,
+    );
+    expect(block.text.length < 400, `large attachment block text should stay small: ${block.text.length}`);
+    expect(!block.text.includes(bytes.subarray(0, 96).toString('base64')), 'large attachment block text holds base64 data');
+    const info = nb.getAttachmentBlobInfo(spec.blobId);
+    expect(info && info.size === bytes.length, 'blob metadata is missing or has the wrong size');
+    expect(info.chunkCount > 1, `expected multiple blob chunks, got ${info.chunkCount}`);
+    const chunkRows = raw
+      .prepare('SELECT seq, data FROM attachment_blob_chunks WHERE blob_id = ? ORDER BY seq')
+      .all(spec.blobId);
+    expect(chunkRows.length === info.chunkCount, `chunk rows=${chunkRows.length} expected=${info.chunkCount}`);
+    expect(
+      Buffer.concat(chunkRows.map((row) => Buffer.from(row.data))).equals(bytes),
+      'the stored blob chunks do not reassemble to the source file',
+    );
+    expect(nb.verifyAttachmentBlob(spec.blobId), 'the stored blob does not verify against its SHA-256 id');
+    await page.locator(`[data-testid="attachment-${block.id}"]`).waitFor();
+    await waitFor(
+      async () => (await page.locator(`[data-testid="attachment-name-${block.id}"]`).textContent())?.trim() === fileName,
+      'the large attachment card did not show its file name',
+    );
+    const sizeText = (await page.locator(`[data-testid="attachment-size-${block.id}"]`).textContent())?.trim();
+    expect(sizeText === `${(bytes.length / (1024 * 1024)).toFixed(1)} MB`, `large attachment size text is wrong: ${sizeText}`);
+    const exported = JSON.parse(nb.exportJSON());
+    const exportedBlob = (exported.blobs ?? []).find((candidate) => candidate.id === spec.blobId);
+    expect(
+      exportedBlob && exportedBlob.chunks.length === info.chunkCount,
+      'JSON export does not include the large attachment blob chunks',
+    );
+    expect(
+      Buffer.concat(exportedBlob.chunks.map((chunk) => Buffer.from(chunk, 'base64'))).equals(bytes),
+      'JSON export blob chunks do not rebuild the original bytes',
+    );
+    const syncSnapshot = nb.exportSyncSnapshot('e2e-large-attachments');
+    expect(
+      syncSnapshot.blobs?.some((blob) => blob.id === spec.blobId && blob.size === bytes.length),
+      'the sync snapshot does not include the large attachment blob',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved',
+      'the large attachment did not finish saving',
+    );
+
+    // Reload: the small reference and the rendered card persist.
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'reload after the large attachment did not return to page-today',
+    );
+    await page.locator(`[data-testid="attachment-${block.id}"]`).waitFor();
+    expect(
+      (await page.locator(`[data-testid="attachment-name-${block.id}"]`).textContent())?.trim() === fileName &&
+        nb.getPage('page-today').blocks.find((candidate) => candidate.id === block.id)?.text === block.text,
+      'the large attachment v2 block did not persist across reload',
+    );
+
+    // Importing the same bytes again dedupes the blob row and shares the content id.
+    await page.locator('[data-testid="attach-file-input"]').setInputFiles(largePath);
+    const second = await waitFor(() => {
+      const sameFile = nb
+        .getPage('page-today')
+        .blocks.filter((candidate) => candidate.kind === 'attachment' && candidate.id !== block.id)
+        .filter((candidate) => {
+          try {
+            return JSON.parse(candidate.text).fileName === fileName;
+          } catch {
+            return false;
+          }
+        });
+      return sameFile.length > 0 ? sameFile[0] : null;
+    }, 'importing the same large file twice did not create a second block', 20000);
+    expect(
+      JSON.parse(second.text).blobId === spec.blobId,
+      'the duplicate import did not reuse the same content-addressed blob id',
+    );
+    expect(
+      Number(raw.prepare('SELECT COUNT(*) AS n FROM attachment_blobs WHERE id = ?').get(spec.blobId).n) === 1,
+      'duplicate import stored a second blob row',
+    );
+    expect(
+      Number(raw.prepare('SELECT COUNT(*) AS n FROM attachment_blob_chunks WHERE blob_id = ?').get(spec.blobId).n) ===
+        info.chunkCount,
+      'duplicate import added chunk rows',
+    );
+    await page.locator(`[data-testid="attachment-remove-${second.id}"]`).click();
+    await waitFor(
+      () => !nb.getPage('page-today').blocks.some((candidate) => candidate.id === second.id),
+      'removing the duplicate large attachment did not delete its block',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved',
+      'save status did not settle after removing the duplicate attachment',
+    );
+
+    // Open writes the stored chunks to a temp file with the exact bytes, then the TTL removes it.
+    const beforeOpen = new Set(existsSync(attachmentDir) ? readdirSync(attachmentDir) : []);
+    await page.locator(`[data-testid="attachment-open-${block.id}"]`).click();
+    const openedPath = await waitFor(() => {
+      if (!existsSync(attachmentDir)) return null;
+      const entry = readdirSync(attachmentDir).find(
+        (candidate) => !beforeOpen.has(candidate) && candidate.endsWith(`-${fileName}`),
+      );
+      return entry ? path.join(attachmentDir, entry) : null;
+    }, 'Open did not write the >5 MB attachment temp file', 15000);
+    expect(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-/.test(path.basename(openedPath)),
+      `large attachment temp file name is not uuid-prefixed: ${openedPath}`,
+    );
+    expect(readFileSync(openedPath).equals(bytes), 'the opened large attachment temp file does not match the source bytes');
+    await waitFor(
+      () => !existsSync(openedPath),
+      'the opened large attachment temp file was not auto-removed after the TTL',
+      20000,
+    );
+
+    // Cleanup: remove the attachment through the card, restore the block baseline and drop only this run's blob.
+    await page.locator(`[data-testid="attachment-remove-${block.id}"]`).click();
+    await waitFor(
+      () => !nb.getPage('page-today').blocks.some((candidate) => candidate.id === block.id),
+      'removing the large attachment did not delete its block',
+    );
+    await waitFor(
+      () => !nb.getPage('page-today').blocks.some((candidate) => candidate.kind === 'attachment'),
+      'other attachment blocks remain on page-today after cleanup',
+    );
+    expect(JSON.stringify(nb.getPage('page-today').blocks) === baselineBlocks, 'large attachment cleanup did not restore page-today blocks');
+    await waitFor(
+      async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved',
+      'save status did not settle after removing the large attachment',
+    );
+    raw.prepare('DELETE FROM attachment_blob_chunks WHERE blob_id = ?').run(spec.blobId);
+    raw.prepare('DELETE FROM attachment_blobs WHERE id = ?').run(spec.blobId);
+    expect(JSON.stringify(nb.listAttachmentBlobs()) === baselineBlobs, 'large attachment cleanup did not restore blob metadata');
+    rmSync(largePath, { force: true });
+    return {
+      version: 2,
+      bytes: bytes.length,
+      blockTextBytes: block.text.length,
+      chunkCount: info.chunkCount,
+      chunkBytes: ATTACHMENT_BLOB_CHUNK_BYTES,
+      blobId: spec.blobId,
+      deduped: true,
+      reloaded: true,
+      openedTempFileBytes: bytes.length,
+      tempFileAutoRemoved: true,
+      jsonExportBlob: true,
+      syncSnapshotBlob: true,
+      cleanup: 'block, blob rows, source and temp files restored',
     };
   });
 

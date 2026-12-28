@@ -138,11 +138,46 @@ export interface InlineQuerySpec {
   limit: number;
 }
 
-export interface AttachmentSpec {
+/** Legacy inline attachment stored as base64 JSON in block text. */
+export interface AttachmentSpecV1 {
   version: 1;
   fileName: string;
   mimeType: string;
   data: string;
+}
+
+/** Content-addressed reference to the SQLite attachment blob store. */
+export interface AttachmentSpecV2 {
+  version: 2;
+  fileName: string;
+  mimeType: string;
+  blobId: string;
+  size: number;
+}
+
+export type AttachmentSpec = AttachmentSpecV1 | AttachmentSpecV2;
+
+/** Metadata for one stored blob. `id` is the SHA-256 hex of the bytes. */
+export interface AttachmentBlobInfo {
+  id: string;
+  size: number;
+  chunkCount: number;
+  createdAt: string;
+}
+
+/** One blob in sync and version snapshots; chunks are base64 in sequence order. */
+export interface SyncSnapshotBlob {
+  id: string;
+  size: number;
+  createdAt: string;
+  chunks: string[];
+}
+
+/** Result of migrating legacy inline attachments into blob references. */
+export interface MigrateAttachmentsResult {
+  migrated: number;
+  skipped: number;
+  opIds: number[];
 }
 
 export type BlockKind =
@@ -424,6 +459,8 @@ export interface SyncSnapshotData {
   comments: Comment[];
   /** Saved Table and Board views. Older snapshots without this field import as []. */
   savedViews?: SavedView[];
+  /** Attachment blob store. Older snapshots without this field carry inline v1 attachments only. */
+  blobs?: SyncSnapshotBlob[];
 }
 
 export interface SyncConfigInput {
@@ -478,6 +515,11 @@ export interface VersionContentSnapshot {
    * field; restoring one preserves the views that are currently stored.
    */
   savedViews?: SavedView[];
+  /**
+   * Attachment blob records needed by this version. Older versions carry only
+   * inline v1 attachments and omit this field.
+   */
+  blobs?: SyncSnapshotBlob[];
 }
 
 /** Stored locally in sync_state key `versions`. */

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
-  MAX_ATTACHMENT_BYTES,
+  MAX_INLINE_ATTACHMENT_BYTES,
   Notebook,
   attachmentByteLength,
   attachmentText,
@@ -102,13 +102,13 @@ describe('attachment helpers', () => {
     expect(isImageAttachment(pngSpec({ mimeType: 'text/plain' }))).toBe(false);
   });
 
-  it('enforces the 5 MB decoded byte cap', () => {
-    const maxData = Buffer.alloc(MAX_ATTACHMENT_BYTES).toString('base64');
+  it('enforces the 5 MB decoded byte cap for legacy inline version 1 blocks', () => {
+    const maxData = Buffer.alloc(MAX_INLINE_ATTACHMENT_BYTES).toString('base64');
     const atLimit = pngSpec({ data: maxData });
     expect(parseAttachment(attachmentText(atLimit))).not.toBeNull();
-    expect(attachmentByteLength(atLimit)).toBe(MAX_ATTACHMENT_BYTES);
+    expect(attachmentByteLength(atLimit)).toBe(MAX_INLINE_ATTACHMENT_BYTES);
 
-    const tooBig = pngSpec({ data: Buffer.alloc(MAX_ATTACHMENT_BYTES + 1).toString('base64') });
+    const tooBig = pngSpec({ data: Buffer.alloc(MAX_INLINE_ATTACHMENT_BYTES + 1).toString('base64') });
     expect(parseAttachment(attachmentText(tooBig))).toBeNull();
   });
 });

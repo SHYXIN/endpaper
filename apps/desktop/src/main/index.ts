@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import os from 'node:os';
+import { closeSync, existsSync, mkdirSync, openSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import path from 'node:path';
 import { app, BrowserWindow, ipcMain, Menu, shell } from 'electron';
 import {
+  MAX_ATTACHMENT_BYTES,
   Notebook,
+  isValidAttachmentBlobId,
   normalizeLinkUrl,
   parseAttachment,
   watchSyncRevisions,
+  type AttachmentSpec,
   type BlockInput,
   type ConnectionPolicy,
   type CsvImportInput,
@@ -19,6 +21,13 @@ import {
   type SyncWatchTarget,
   type TagMeta,
 } from '@endpaper/core';
+import {
+  AttachmentTempFiles,
+  newAttachmentTempPath,
+  newAttachmentUploadPath,
+  resolveAttachmentTempDir,
+  resolveAttachmentTempTtlMs,
+} from './attachment-temp';
 import { UpdateService } from './update';
 
 const requestedUserDataDir = process.env.ENDPAPER_USER_DATA_DIR;
@@ -32,6 +41,17 @@ let notebook: Notebook | null = null;
 let mainWindow: BrowserWindow | null = null;
 let syncWatcher: SyncWatchHandle | null = null;
 let updateService: UpdateService | null = null;
+let attachmentTemp: AttachmentTempFiles | null = null;
+
+interface AttachmentUpload {
+  fileName: string;
+  mimeType: string;
+  tempPath: string;
+  fd: number;
+  bytes: number;
+}
+
+const attachmentUploads = new Map<string, AttachmentUpload>();
 
 function parseSyncOptions(value: unknown): SyncNowOptions {
   if (value === undefined || value === null) return {};
@@ -99,45 +119,64 @@ function updates(): UpdateService {
   return updateService;
 }
 
-interface AttachmentOpenPayload {
-  fileName: unknown;
-  mimeType: unknown;
-  data: unknown;
-}
-
 interface AttachmentOpenResult {
   ok: boolean;
   path?: string;
   error?: string;
 }
 
-/** Remove directory parts and characters that are invalid in Windows file names. */
-function safeAttachmentFileName(fileName: string): string {
-  const base = path.win32.basename(fileName.replace(/\//g, '\\'));
-  const cleaned = base
-    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
-    .replace(/[. ]+$/g, '')
-    .trim();
-  if (!cleaned || cleaned === '.' || cleaned === '..') return 'attachment';
-  return cleaned;
+function attachmentTempFiles(): AttachmentTempFiles {
+  if (!attachmentTemp) {
+    attachmentTemp = new AttachmentTempFiles(resolveAttachmentTempDir(), resolveAttachmentTempTtlMs());
+  }
+  return attachmentTemp;
 }
 
-async function openAttachment(payload: AttachmentOpenPayload): Promise<AttachmentOpenResult> {
+function discardUpload(uploadId: string): void {
+  const session = attachmentUploads.get(uploadId);
+  if (!session) return;
+  attachmentUploads.delete(uploadId);
+  try {
+    closeSync(session.fd);
+  } catch {
+    // descriptor already closed
+  }
+  try {
+    rmSync(session.tempPath, { force: true });
+  } catch {
+    // staging file already removed
+  }
+}
+
+function discardAllUploads(): void {
+  for (const uploadId of [...attachmentUploads.keys()]) discardUpload(uploadId);
+}
+
+async function openAttachment(payload: unknown): Promise<AttachmentOpenResult> {
   if (!payload || typeof payload !== 'object') return { ok: false, error: 'Invalid attachment.' };
   try {
-    const spec = parseAttachment(
-      JSON.stringify({
-        version: 1,
-        fileName: payload.fileName,
-        mimeType: payload.mimeType,
-        data: payload.data,
-      }),
-    );
+    // parseAttachment enforces the exact v1/v2 shape, so unknown fields fail.
+    const spec = parseAttachment(JSON.stringify(payload));
     if (!spec) return { ok: false, error: 'Invalid attachment.' };
-    const dir = path.join(os.tmpdir(), 'endpaper-attachments');
-    mkdirSync(dir, { recursive: true });
-    const filePath = path.join(dir, `${randomUUID()}-${safeAttachmentFileName(spec.fileName)}`);
-    writeFileSync(filePath, Buffer.from(spec.data, 'base64'));
+    const temp = attachmentTempFiles();
+    mkdirSync(temp.dir, { recursive: true });
+    const filePath = newAttachmentTempPath(temp.dir, spec.fileName);
+    if (spec.version === 1) {
+      try {
+        writeFileSync(filePath, Buffer.from(spec.data, 'base64'));
+      } catch (error) {
+        try {
+          rmSync(filePath, { force: true });
+        } catch {
+          // no partial file to remove
+        }
+        throw error;
+      }
+    } else {
+      // Streams stored chunks into the temp file and removes a partial on failure.
+      nb().writeAttachmentBlobToFile(spec.blobId, filePath);
+    }
+    temp.track(filePath);
     if (process.env.ENDPAPER_DISABLE_EXTERNAL_OPEN === '1') return { ok: true, path: filePath };
     const error = await shell.openPath(filePath);
     if (error) return { ok: false, path: filePath, error };
@@ -358,6 +397,13 @@ function registerIpc(): void {
   });
   ipcMain.handle('endpaper:syncNow', async (_event, options?: unknown) => {
     const result = await nb().syncNow(parseSyncOptions(options));
+    try {
+      // Old snapshots can still carry inline v1 attachments. Move any that
+      // arrived into the blob store with normal append-only ops.
+      nb().migrateLegacyAttachments();
+    } catch (error) {
+      console.error('Legacy attachment migration failed:', error);
+    }
     return { result, config: nb().getSyncConfig(), state: nb().getState() };
   });
   ipcMain.handle('endpaper:pruneSyncRevisions', async (_event, keep: unknown) => {
@@ -396,7 +442,108 @@ function registerIpc(): void {
   });
   ipcMain.handle('endpaper:getRevision', () => nb().getRevision());
   ipcMain.handle('endpaper:getChangeStamp', () => nb().getChangeStamp());
-  ipcMain.handle('endpaper:openAttachment', (_event, payload: AttachmentOpenPayload) => openAttachment(payload));
+  ipcMain.handle('endpaper:importAttachmentFile', async (_event, payload: unknown) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new Error('Invalid attachment import request.');
+    }
+    const record = payload as Record<string, unknown>;
+    if (typeof record.path !== 'string' || record.path.length === 0) {
+      throw new Error('Invalid attachment import request.');
+    }
+    if (typeof record.fileName !== 'string' || typeof record.mimeType !== 'string') {
+      throw new Error('Invalid attachment import request.');
+    }
+    const spec = await nb().importAttachmentFile(record.path, {
+      fileName: record.fileName,
+      mimeType: record.mimeType,
+    });
+    return { spec, state: nb().getState() };
+  });
+  ipcMain.handle('endpaper:beginAttachmentUpload', (_event, payload: unknown) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new Error('Invalid attachment import request.');
+    }
+    const record = payload as Record<string, unknown>;
+    if (typeof record.fileName !== 'string' || typeof record.mimeType !== 'string') {
+      throw new Error('Invalid attachment import request.');
+    }
+    const fileName = record.fileName.trim();
+    if (fileName.length === 0 || fileName.length > 200) {
+      throw new Error('Attachment file name must be 1 to 200 characters.');
+    }
+    const temp = attachmentTempFiles();
+    mkdirSync(temp.dir, { recursive: true });
+    const tempPath = newAttachmentUploadPath(temp.dir);
+    const fd = openSync(tempPath, 'w');
+    const uploadId = randomUUID();
+    attachmentUploads.set(uploadId, {
+      fileName: record.fileName,
+      mimeType: record.mimeType,
+      tempPath,
+      fd,
+      bytes: 0,
+    });
+    return uploadId;
+  });
+  ipcMain.handle('endpaper:appendAttachmentUpload', (_event, uploadId: unknown, chunk: unknown) => {
+    if (typeof uploadId !== 'string') throw new Error('Invalid attachment upload.');
+    const session = attachmentUploads.get(uploadId);
+    if (!session) throw new Error('Invalid attachment upload.');
+    try {
+      if (!(chunk instanceof Uint8Array)) throw new Error('Invalid attachment upload chunk.');
+      if (session.bytes + chunk.byteLength > MAX_ATTACHMENT_BYTES) {
+        const limitMb = Math.floor(MAX_ATTACHMENT_BYTES / (1024 * 1024));
+        throw new Error(`File is too large. The attachment limit is ${limitMb} MB.`);
+      }
+      let offset = 0;
+      while (offset < chunk.byteLength) {
+        offset += writeSync(session.fd, chunk, offset, chunk.byteLength - offset);
+      }
+      session.bytes += chunk.byteLength;
+      return { bytes: session.bytes };
+    } catch (error) {
+      discardUpload(uploadId);
+      throw error;
+    }
+  });
+  ipcMain.handle('endpaper:finishAttachmentUpload', async (_event, uploadId: unknown) => {
+    if (typeof uploadId !== 'string') throw new Error('Invalid attachment upload.');
+    const session = attachmentUploads.get(uploadId);
+    if (!session) throw new Error('Invalid attachment upload.');
+    attachmentUploads.delete(uploadId);
+    try {
+      closeSync(session.fd);
+    } catch {
+      // descriptor already closed
+    }
+    try {
+      const spec = await nb().importAttachmentFile(session.tempPath, {
+        fileName: session.fileName,
+        mimeType: session.mimeType,
+      });
+      return { spec, state: nb().getState() };
+    } finally {
+      try {
+        rmSync(session.tempPath, { force: true });
+      } catch {
+        // staging file already removed
+      }
+    }
+  });
+  ipcMain.handle('endpaper:cancelAttachmentUpload', (_event, uploadId: unknown) => {
+    if (typeof uploadId === 'string') discardUpload(uploadId);
+  });
+  ipcMain.handle('endpaper:getAttachmentBlobPreview', (_event, blobId: unknown) => {
+    if (typeof blobId !== 'string' || !isValidAttachmentBlobId(blobId)) {
+      return { ok: false, error: 'Invalid attachment.' };
+    }
+    try {
+      return { ok: true, base64: nb().getAttachmentBlobBase64(blobId) };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+  ipcMain.handle('endpaper:openAttachment', (_event, payload: unknown) => openAttachment(payload));
   ipcMain.handle('endpaper:openLink', (_event, url: unknown) => openLink(url));
   ipcMain.handle('endpaper:getInfo', () => {
     const root = path.resolve(__dirname, '../../../..');
@@ -442,6 +589,8 @@ async function createWindow(): Promise<void> {
   mainWindow.on('closed', () => {
     mainWindow = null;
     stopSyncWatcher();
+    attachmentTemp?.cleanupAll();
+    discardAllUploads();
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//.test(url)) void shell.openExternal(url);
@@ -464,6 +613,20 @@ if (!gotLock) {
   app.whenReady().then(async () => {
     Menu.setApplicationMenu(null);
     createNotebook();
+    attachmentTemp = new AttachmentTempFiles(resolveAttachmentTempDir(), resolveAttachmentTempTtlMs());
+    try {
+      attachmentTemp.cleanupStale();
+    } catch {
+      // an unreadable temp directory must not block startup
+    }
+    try {
+      const migrated = nb().migrateLegacyAttachments();
+      if (migrated.migrated > 0) {
+        console.error(`Migrated ${migrated.migrated} legacy inline attachment(s) to the blob store.`);
+      }
+    } catch (error) {
+      console.error('Legacy attachment migration failed:', error);
+    }
     updateService = new UpdateService({
       isPackaged: app.isPackaged,
       currentVersion: app.getVersion(),
@@ -488,6 +651,8 @@ if (!gotLock) {
 
   app.on('before-quit', () => {
     stopSyncWatcher();
+    attachmentTemp?.cleanupAll();
+    discardAllUploads();
     try {
       notebook?.close();
     } catch {

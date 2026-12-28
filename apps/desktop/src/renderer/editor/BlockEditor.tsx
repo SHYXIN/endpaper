@@ -2,10 +2,9 @@ import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { DragEvent as ReactDragEvent } from 'react';
 import { useEditor, EditorContent } from '@tiptap/react';
 import { TextSelection } from '@tiptap/pm/state';
-import type { AttachmentSpec, BlockInput, EditorBlock } from '@endpaper/core';
+import type { BlockInput, EditorBlock } from '@endpaper/core';
 import { cleanLinkLabel, normalizeLinkUrl } from '@endpaper/core/links';
 import {
-  DEFAULT_ATTACHMENT_MIME_TYPE,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_FILE_NAME_LENGTH,
 } from '@endpaper/core/attachments';
@@ -35,15 +34,6 @@ import { useI18n } from '../i18n';
 
 function emptyBlock(): EditorBlock {
   return { id: `b-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, kind: 'paragraph', text: '', tag: null, depth: 0, position: 0 };
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let index = 0; index < bytes.length; index += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
-  }
-  return btoa(binary);
 }
 
 export function blocksToDoc(blocks: EditorBlock[]) {
@@ -387,25 +377,21 @@ export function BlockEditor({
       return;
     }
     if (file.size > MAX_ATTACHMENT_BYTES) {
-      setAttachError(t('File is too large. The limit is 5 MB.'));
+      setAttachError(
+        t('File is too large. The attachment limit is {limit} MB.', {
+          limit: Math.floor(MAX_ATTACHMENT_BYTES / (1024 * 1024)),
+        }),
+      );
       return;
     }
     setAttaching(true);
     try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
-        setAttachError(t('File is too large. The limit is 5 MB.'));
-        return;
-      }
-      const spec: AttachmentSpec = {
-        version: 1,
-        fileName,
-        mimeType: file.type.trim() || DEFAULT_ATTACHMENT_MIME_TYPE,
-        data: bytesToBase64(bytes),
-      };
-      appendAttachment(editor, spec);
-    } catch {
-      setAttachError(t('Could not read the file.'));
+      // Preload reads the real OS path with webUtils and main imports the file
+      // with a stream. Files without a path use the chunked-transfer fallback.
+      const imported = await window.endpaper.importAttachmentFile(file);
+      appendAttachment(editor, imported.spec);
+    } catch (error) {
+      setAttachError(error instanceof Error ? error.message : String(error));
     } finally {
       setAttaching(false);
     }

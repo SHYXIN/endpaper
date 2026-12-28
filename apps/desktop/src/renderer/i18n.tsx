@@ -494,7 +494,7 @@ const zh: Record<string, string> = {
   // Attachments
   '＋ Attach file': '＋ 附加文件',
   'Attach a file to this page': '向此页面附加文件',
-  'File is too large. The limit is 5 MB.': '文件过大。上限为 5 MB。',
+  'File is too large. The attachment limit is {limit} MB.': '文件过大。附件上限为 {limit} MB。',
   'The file name must be 1 to 200 characters.': '文件名长度必须为 1 到 200 个字符。',
   'Could not read the file.': '无法读取该文件。',
   'Could not read this attachment.': '无法读取此附件。',

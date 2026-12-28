@@ -4,6 +4,7 @@ import type {
   MergeConflictChoice,
   MergeConflictDetail,
   SavedView,
+  SyncSnapshotBlob,
   SyncSnapshotBlock,
   SyncSnapshotData,
   SyncSnapshotOp,
@@ -482,6 +483,62 @@ function mergeSavedViews(
   return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
 }
 
+/**
+ * Attachment blobs are content-addressed. Union by id keeps every blob any
+ * side knows, because deletion and garbage collection are not supported (old
+ * ops, versions and restored blocks may still reference it). If the same id
+ * carries different bytes or metadata, the guided `blob:<id>` conflict chooses
+ * one whole record.
+ */
+function mergeBlobs(
+  base: SyncSnapshotBlob[],
+  local: SyncSnapshotBlob[],
+  remote: SyncSnapshotBlob[],
+  state: MergeState,
+): SyncSnapshotBlob[] {
+  const baseMap = new Map(base.map((blob) => [blob.id, blob]));
+  const localMap = new Map(local.map((blob) => [blob.id, blob]));
+  const remoteMap = new Map(remote.map((blob) => [blob.id, blob]));
+  const ids = [...new Set([...baseMap.keys(), ...localMap.keys(), ...remoteMap.keys()])].sort();
+  const out: SyncSnapshotBlob[] = [];
+  for (const id of ids) {
+    const b = baseMap.get(id);
+    const l = localMap.get(id);
+    const r = remoteMap.get(id);
+    if (l && r && eq(l, r)) {
+      out.push(clone(l));
+      continue;
+    }
+    if (l && !r) {
+      out.push(clone(l));
+      continue;
+    }
+    if (r && !l) {
+      out.push(clone(r));
+      continue;
+    }
+    if (!l || !r) {
+      if (b) out.push(clone(b));
+      continue;
+    }
+    const label = `Attachment blob ${id.slice(0, 16)}…`;
+    const choice = resolveConflict(state, `attachment blob ${id} has different data across snapshots`, {
+      id: `blob:${id}`,
+      kind: 'other',
+      summary: `${label} has different bytes or metadata across snapshots. Choose which side to keep for this blob.`,
+      label,
+      localValue: `${l.size} bytes, ${l.chunks.length} chunks`,
+      remoteValue: `${r.size} bytes, ${r.chunks.length} chunks`,
+      localExists: true,
+      remoteExists: true,
+      choices: ['local', 'remote'],
+    });
+    if (choice === 'local') out.push(clone(l));
+    else if (choice === 'remote') out.push(clone(r));
+  }
+  return out;
+}
+
 export function mergeSnapshots(
   base: SyncSnapshotData,
   local: SyncSnapshotData,
@@ -643,6 +700,7 @@ export function mergeSnapshots(
   const localSavedViews = local.savedViews ?? [];
   const remoteSavedViews = remote.savedViews ?? [];
   const savedViews = mergeSavedViews(baseSavedViews, localSavedViews, remoteSavedViews, state);
+  const blobs = mergeBlobs(base.blobs ?? [], local.blobs ?? [], remote.blobs ?? [], state);
 
   let mergedOpLog: SyncSnapshotOp[] | null = null;
   const opLogResult = mergeOpLog(base.opLog, local.opLog, remote.opLog);
@@ -673,6 +731,7 @@ export function mergeSnapshots(
     connections,
     comments,
     savedViews,
+    blobs,
   };
   const mergedDetails = [
     ...(eq(local.blocks, remote.blocks) ? [] : ['blocks']),
@@ -680,6 +739,7 @@ export function mergeSnapshots(
     ...(eq(local.opLog, remote.opLog) ? [] : ['op_log']),
     ...(eq(localComments, remoteComments) ? [] : ['comments']),
     ...(eq(localSavedViews, remoteSavedViews) ? [] : ['savedViews']),
+    ...(eq(local.blobs ?? [], remote.blobs ?? []) ? [] : ['blobs']),
   ];
   return { ok: true, snapshot, mergedDetails };
 }

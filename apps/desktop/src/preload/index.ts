@@ -1,5 +1,7 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type {
+  AttachmentSpec,
+  AttachmentSpecV2,
   BlockInput,
   BulkWriteResult,
   Comment,
@@ -45,16 +47,15 @@ export interface AppInfo {
   syncIntervalMs: number;
 }
 
-export interface OpenAttachmentPayload {
-  fileName: string;
-  mimeType: string;
-  data: string;
-}
-
 export interface OpenAttachmentResult {
   ok: boolean;
   path?: string;
   error?: string;
+}
+
+export interface AttachmentImportResult {
+  spec: AttachmentSpecV2;
+  state: NotebookState;
 }
 
 export interface OpenLinkResult {
@@ -191,8 +192,50 @@ const api = {
     ipcRenderer.invoke('endpaper:importCsv', payload),
   importMarkdown: (text: string): Promise<{ state: NotebookState; result: ImportResult }> =>
     ipcRenderer.invoke('endpaper:importMarkdown', text),
-  openAttachment: (payload: OpenAttachmentPayload): Promise<OpenAttachmentResult> =>
-    ipcRenderer.invoke('endpaper:openAttachment', payload),
+  importAttachmentFile: async (file: File): Promise<AttachmentImportResult> => {
+    if (!file || typeof file.slice !== 'function' || typeof file.name !== 'string') {
+      throw new Error('Invalid attachment.');
+    }
+    let filePath = '';
+    try {
+      filePath = webUtils.getPathForFile(file);
+    } catch {
+      filePath = '';
+    }
+    if (filePath) {
+      return ipcRenderer.invoke('endpaper:importAttachmentFile', {
+        path: filePath,
+        fileName: file.name,
+        mimeType: file.type || '',
+      });
+    }
+    // A File with no OS path (for example an in-memory drag/drop source) is
+    // sent in bounded chunks. Main stages it on disk and calls the same
+    // streaming core import; inline base64 never enters block text.
+    const uploadId = await ipcRenderer.invoke('endpaper:beginAttachmentUpload', {
+      fileName: file.name,
+      mimeType: file.type || '',
+    });
+    try {
+      const chunkSize = 2 * 1024 * 1024;
+      for (let offset = 0; offset < file.size; offset += chunkSize) {
+        const buffer = await file.slice(offset, offset + chunkSize).arrayBuffer();
+        await ipcRenderer.invoke('endpaper:appendAttachmentUpload', uploadId, new Uint8Array(buffer));
+      }
+      return await ipcRenderer.invoke('endpaper:finishAttachmentUpload', uploadId);
+    } catch (error) {
+      try {
+        await ipcRenderer.invoke('endpaper:cancelAttachmentUpload', uploadId);
+      } catch {
+        // the failed upload was already discarded
+      }
+      throw error;
+    }
+  },
+  getAttachmentBlobPreview: (blobId: string): Promise<{ ok: boolean; base64?: string; error?: string }> =>
+    ipcRenderer.invoke('endpaper:getAttachmentBlobPreview', blobId),
+  openAttachment: (spec: AttachmentSpec): Promise<OpenAttachmentResult> =>
+    ipcRenderer.invoke('endpaper:openAttachment', spec),
   openLink: (url: string): Promise<OpenLinkResult> => ipcRenderer.invoke('endpaper:openLink', url),
   getRevision: (): Promise<number> => ipcRenderer.invoke('endpaper:getRevision'),
   getChangeStamp: (): Promise<NotebookChangeStamp> => ipcRenderer.invoke('endpaper:getChangeStamp'),

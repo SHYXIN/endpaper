@@ -437,6 +437,7 @@ describe('named versions and restore points', () => {
     const version = nb.saveVersion('Local only');
     const stored = JSON.parse(nb.getSyncStateValues()['versions']!) as Array<{ snapshot: Record<string, unknown> }>;
     expect(Object.keys(stored[0].snapshot).sort()).toEqual([
+      'blobs',
       'blocks',
       'comments',
       'connections',

@@ -21,6 +21,7 @@ import type {
   PageSnapshot,
   TagSchema,
 } from './types.js';
+import { parseAttachment } from './attachments.js';
 
 export type CoreLanguage = 'en' | 'zh';
 
@@ -152,6 +153,15 @@ function baseSummaryZh(op: OpRecord, context: OpSummaryContext): string | null {
         return `${actor}将块类型从 ${blockKindZh(String(op.oldValue))} 改为 ${blockKindZh(String(op.newValue))}`;
       }
       if (op.field === 'text') {
+        const beforeSpec = parseAttachment(String(op.oldValue ?? ''));
+        const afterSpec = parseAttachment(String(op.newValue ?? ''));
+        if (beforeSpec || afterSpec) {
+          const fileName = (afterSpec ?? beforeSpec)?.fileName ?? '';
+          if (beforeSpec?.version === 1 && afterSpec?.version === 2) {
+            return `${actor}将附件 “${fileName}” 移入数据块存储`;
+          }
+          return `${actor}更新了附件 “${fileName}”`;
+        }
         return `${actor}将 “${clip(String(op.oldValue ?? ''), 32)}” 改为 “${clip(String(op.newValue ?? ''), 32)}”`;
       }
       return `${actor}更新了块 ${op.targetId}`;
@@ -465,6 +475,15 @@ const errorRules: readonly CoreRule[] = [
   [/^Invalid inline query in block ([\s\S]+)$/, '块 {1} 中的内联查询无效'],
   [/^Attachment block ([\s\S]+?) cannot have a tag$/, '附件块 {1} 不能带标签'],
   [/^Invalid attachment in block ([\s\S]+)$/, '块 {1} 中的附件无效'],
+  [/^Attachment blob not found: ([\s\S]+)$/, '未找到附件数据块：{1}'],
+  [/^Attachment blob is damaged: ([\s\S]+)$/, '附件数据块已损坏：{1}'],
+  [/^Attachment blob not found or damaged: ([\s\S]+)$/, '附件数据块缺失或已损坏：{1}'],
+  [/^Attachment file name must be 1 to 200 characters\.$/, '附件文件名长度必须为 1 到 200 个字符。'],
+  [/^File is too large\. The attachment limit is (\d+) MB\.$/, '文件过大。附件上限为 {1} MB。'],
+  [/^File changed while it was being imported\.$/, '导入过程中文件已发生变化。'],
+  [/^Invalid attachment file path\.$/, '无效的附件文件路径。'],
+  [/^Invalid attachment blob snapshot\.$/, '无效的附件数据块快照。'],
+  [/^Attachment blob checksum mismatch\.$/, '附件数据块校验和不匹配。'],
   [/^(Code|Quote) block ([\s\S]+?) cannot have a tag$/, (match) => `${match[1] === 'Code' ? '代码块' : '引用块'} ${match[2]} 不能带标签`],
   [/^Divider block ([\s\S]+?) cannot have a tag$/, '分隔线块 {1} 不能带标签'],
   [/^Divider block ([\s\S]+?) must be empty$/, '分隔线块 {1} 必须为空'],
@@ -594,6 +613,9 @@ const errorRules: readonly CoreRule[] = [
   [/^Invalid CSV import payload\.$/, '无效的 CSV 导入数据。'],
   [/^Invalid Markdown import payload\.$/, '无效的 Markdown 导入数据。'],
   [/^Invalid attachment\.$/, '无效的附件。'],
+  [/^Invalid attachment import request\.$/, '无效的附件导入请求。'],
+  [/^Invalid attachment upload\.$/, '无效的附件上传。'],
+  [/^Invalid attachment upload chunk\.$/, '无效的附件上传分块。'],
   [/^Only http and https links can be opened\.$/, '只能打开 http 和 https 链接。'],
 
   // Shared generic UI fallback used inside composed renderer messages.

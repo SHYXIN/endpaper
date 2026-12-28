@@ -10,6 +10,8 @@ export const README_ROWS: Array<[string, string]> = [
   ['sync_state', 'Local-only sync settings (server URL, notebook id, token, derived key, base remote revision, last snapshot hash), the local-only page trash under trash.pages, and local-only named versions and restore points under versions. Never included in sync snapshots.'],
   ['comments', 'Page-level comments. id is a random UUID; page_id names the owning page; body is plain text; created_at is ISO time. Comments sync inside the encrypted snapshot.'],
   ['saved_views', 'Saved Table and Board views. id is a UUID; tag names an existing tag; name is 1-60 characters; kind is table or board; filter, sort_field, sort_direction and columns_json describe the view; created_at is ISO time. Views sync inside encrypted snapshots and travel in JSON export.'],
+  ['attachment_blobs', 'Content-addressed attachment blobs. id is the lowercase SHA-256 hex of the bytes; size is the byte length; chunk_count is the number of attachment_blob_chunks rows; created_at is ISO time. Blobs sync inside encrypted snapshots and travel in JSON export.'],
+  ['attachment_blob_chunks', 'Streamed attachment bytes split into 1 MiB chunks. blob_id references attachment_blobs(id) with ON DELETE CASCADE; seq orders chunks from 0. Rows keep large files out of block text.'],
 ];
 
 export function openDatabase(filePath: string): DatabaseSync {
@@ -109,6 +111,20 @@ export function migrate(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS idx_saved_views_tag ON saved_views(tag, kind, created_at, id);
     CREATE INDEX IF NOT EXISTS idx_saved_views_created ON saved_views(created_at, id);
+
+    CREATE TABLE IF NOT EXISTS attachment_blobs (
+      id TEXT PRIMARY KEY CHECK (length(id) = 64),
+      size INTEGER NOT NULL CHECK (size >= 0),
+      chunk_count INTEGER NOT NULL CHECK (chunk_count >= 0),
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS attachment_blob_chunks (
+      blob_id TEXT NOT NULL REFERENCES attachment_blobs(id) ON DELETE CASCADE,
+      seq INTEGER NOT NULL CHECK (seq >= 0),
+      data BLOB NOT NULL,
+      PRIMARY KEY (blob_id, seq)
+    );
   `);
 
   const blockColumns = db.prepare('PRAGMA table_info(blocks)').all() as unknown as Array<{ name: string }>;

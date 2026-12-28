@@ -1,9 +1,27 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  createReadStream,
+  mkdirSync,
+  openSync,
+  readSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { openDatabase } from './db.js';
-import { attachmentText, parseAttachment } from './attachments.js';
+import {
+  ATTACHMENT_BLOB_CHUNK_BYTES,
+  DEFAULT_ATTACHMENT_MIME_TYPE,
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_FILE_NAME_LENGTH,
+  attachmentText,
+  isValidAttachmentBlobId,
+  parseAttachment,
+} from './attachments.js';
+import { hashAttachmentBytes, parseSnapshotBlobs } from './attachment-blobs.js';
 import { exportJson, exportMarkdown, type ExportSnapshot } from './export.js';
 import {
   MAX_IMPORT_ROWS,
@@ -46,6 +64,9 @@ import {
 import type {
   Actor,
   AgentTagSchemaWriteResult,
+  AttachmentBlobInfo,
+  AttachmentSpec,
+  AttachmentSpecV2,
   BlockInput,
   BulkDeleteBlockSnapshot,
   BulkDeleteEntitiesValue,
@@ -64,6 +85,7 @@ import type {
   FieldDef,
   ImportResult,
   ImportSkip,
+  MigrateAttachmentsResult,
   NotebookChangeStamp,
   NotebookState,
   OpAction,
@@ -85,6 +107,7 @@ import type {
   SyncConfigView,
   SyncResult,
   SyncSnapshotBlock,
+  SyncSnapshotBlob,
   SyncSnapshotData,
   SyncSnapshotPage,
   TagMeta,
@@ -419,6 +442,342 @@ export class Notebook {
         // ignore rollback errors so the original error survives
       }
       throw error;
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* attachment blob store                                               */
+  /* ------------------------------------------------------------------ */
+
+  /** Metadata for one stored blob, or null for an unknown or invalid id. */
+  getAttachmentBlobInfo(blobId: string): AttachmentBlobInfo | null {
+    if (!isValidAttachmentBlobId(blobId)) return null;
+    const row = this.db
+      .prepare('SELECT id, size, chunk_count, created_at FROM attachment_blobs WHERE id = ?')
+      .get(blobId) as { id: string; size: number; chunk_count: number; created_at: string } | undefined;
+    if (!row) return null;
+    return { id: row.id, size: Number(row.size), chunkCount: Number(row.chunk_count), createdAt: row.created_at };
+  }
+
+  /** Stored blob metadata, sorted by content hash. No bytes are returned. */
+  listAttachmentBlobs(): AttachmentBlobInfo[] {
+    const rows = this.db
+      .prepare('SELECT id, size, chunk_count, created_at FROM attachment_blobs ORDER BY id')
+      .all() as unknown as Array<{ id: string; size: number; chunk_count: number; created_at: string }>;
+    return rows.map((row) => ({
+      id: row.id,
+      size: Number(row.size),
+      chunkCount: Number(row.chunk_count),
+      createdAt: row.created_at,
+    }));
+  }
+
+  /** True when metadata, chunk count and stored byte length all agree with the spec. */
+  private attachmentBlobIsUsable(blobId: string, size: number): boolean {
+    const row = this.db
+      .prepare('SELECT size, chunk_count FROM attachment_blobs WHERE id = ?')
+      .get(blobId) as { size: number; chunk_count: number } | undefined;
+    if (!row || Number(row.size) !== size) return false;
+    const stats = this.db
+      .prepare('SELECT COUNT(*) AS chunks, COALESCE(SUM(length(data)), 0) AS bytes FROM attachment_blob_chunks WHERE blob_id = ?')
+      .get(blobId) as { chunks: number; bytes: number };
+    return Number(stats.chunks) === Number(row.chunk_count) && Number(stats.bytes) === size;
+  }
+
+  private assertAttachmentBlob(spec: AttachmentSpecV2): void {
+    if (!this.attachmentBlobIsUsable(spec.blobId, spec.size)) {
+      throw new Error(`Attachment blob not found or damaged: ${spec.blobId}`);
+    }
+  }
+
+  /** Store bytes that are already in memory (legacy v1 migration and tests). */
+  private storeAttachmentBytes(bytes: Uint8Array): AttachmentBlobInfo {
+    if (bytes.length > MAX_ATTACHMENT_BYTES) {
+      throw new Error(`File is too large. The attachment limit is ${Math.floor(MAX_ATTACHMENT_BYTES / (1024 * 1024))} MB.`);
+    }
+    const id = hashAttachmentBytes(bytes);
+    const existing = this.getAttachmentBlobInfo(id);
+    if (existing) {
+      if (!this.attachmentBlobIsUsable(id, bytes.length)) throw new Error(`Attachment blob is damaged: ${id}`);
+      return existing;
+    }
+    const createdAt = new Date().toISOString();
+    const chunkCount = Math.ceil(bytes.length / ATTACHMENT_BLOB_CHUNK_BYTES);
+    this.db
+      .prepare('INSERT INTO attachment_blobs (id, size, chunk_count, created_at) VALUES (?, ?, ?, ?)')
+      .run(id, bytes.length, chunkCount, createdAt);
+    const insertChunk = this.db.prepare('INSERT INTO attachment_blob_chunks (blob_id, seq, data) VALUES (?, ?, ?)');
+    for (let seq = 0, offset = 0; offset < bytes.length; seq += 1, offset += ATTACHMENT_BLOB_CHUNK_BYTES) {
+      const end = Math.min(offset + ATTACHMENT_BLOB_CHUNK_BYTES, bytes.length);
+      insertChunk.run(id, seq, Buffer.from(bytes.subarray(offset, end)));
+    }
+    return { id, size: bytes.length, chunkCount, createdAt };
+  }
+
+  /**
+   * Import a file into the content-addressed blob store without loading the
+   * whole file. The first pass streams 64 KiB reads into SHA-256; inside one
+   * synchronous transaction the second pass reads bounded 1 MiB chunks into
+   * `attachment_blob_chunks`, re-hashes them and rolls back if the source
+   * changed. Identical bytes store once and return the same blob id.
+   */
+  async importAttachmentFile(
+    filePath: string,
+    options: { fileName?: string; mimeType?: string } = {},
+  ): Promise<AttachmentSpecV2> {
+    if (typeof filePath !== 'string' || filePath.length === 0) throw new Error('Invalid attachment file path.');
+    if (options.fileName !== undefined && typeof options.fileName !== 'string') {
+      throw new Error('Attachment file name must be 1 to 200 characters.');
+    }
+    if (options.mimeType !== undefined && typeof options.mimeType !== 'string') throw new Error('Invalid attachment.');
+    const fileName = String(options.fileName ?? path.basename(filePath)).trim();
+    if (fileName.length === 0 || fileName.length > MAX_ATTACHMENT_FILE_NAME_LENGTH) {
+      throw new Error('Attachment file name must be 1 to 200 characters.');
+    }
+    const mimeType = String(options.mimeType ?? DEFAULT_ATTACHMENT_MIME_TYPE).trim() || DEFAULT_ATTACHMENT_MIME_TYPE;
+    const limitMb = Math.floor(MAX_ATTACHMENT_BYTES / (1024 * 1024));
+    const hash = createHash('sha256');
+    let size = 0;
+    for await (const piece of createReadStream(filePath, { highWaterMark: 64 * 1024 })) {
+      const chunk = piece as Buffer;
+      size += chunk.length;
+      if (size > MAX_ATTACHMENT_BYTES) {
+        throw new Error(`File is too large. The attachment limit is ${limitMb} MB.`);
+      }
+      hash.update(chunk);
+    }
+    const id = hash.digest('hex');
+    const existing = this.getAttachmentBlobInfo(id);
+    if (existing) {
+      if (!this.attachmentBlobIsUsable(id, size)) throw new Error(`Attachment blob is damaged: ${id}`);
+      return { version: 2, fileName, mimeType, blobId: id, size };
+    }
+    this.tx(() => {
+      // Another connection may have stored the same bytes between the two passes.
+      const raced = this.getAttachmentBlobInfo(id);
+      if (raced) {
+        if (!this.attachmentBlobIsUsable(id, size)) throw new Error(`Attachment blob is damaged: ${id}`);
+        return;
+      }
+      this.db
+        .prepare('INSERT INTO attachment_blobs (id, size, chunk_count, created_at) VALUES (?, ?, ?, ?)')
+        .run(id, size, Math.ceil(size / ATTACHMENT_BLOB_CHUNK_BYTES), new Date().toISOString());
+      const fd = openSync(filePath, 'r');
+      const buffer = Buffer.allocUnsafe(ATTACHMENT_BLOB_CHUNK_BYTES);
+      const insertChunk = this.db.prepare('INSERT INTO attachment_blob_chunks (blob_id, seq, data) VALUES (?, ?, ?)');
+      const verifyHash = createHash('sha256');
+      let seq = 0;
+      let total = 0;
+      try {
+        for (;;) {
+          const read = readSync(fd, buffer, 0, ATTACHMENT_BLOB_CHUNK_BYTES, null);
+          if (read <= 0) break;
+          const chunk = Buffer.from(buffer.subarray(0, read));
+          total += read;
+          verifyHash.update(chunk);
+          insertChunk.run(id, seq, chunk);
+          seq += 1;
+        }
+      } finally {
+        closeSync(fd);
+      }
+      if (total !== size || verifyHash.digest('hex') !== id) {
+        throw new Error('File changed while it was being imported.');
+      }
+    });
+    return { version: 2, fileName, mimeType, blobId: id, size };
+  }
+
+  /**
+   * Stream the stored chunks of one blob in order. Only one SQLite chunk row is
+   * held at a time; callers can hash or write each yielded Buffer.
+   */
+  *iterateAttachmentBlobChunks(blobId: string): Generator<Buffer, void, void> {
+    const meta = this.getAttachmentBlobInfo(blobId);
+    if (!meta) throw new Error(`Attachment blob not found: ${blobId}`);
+    const statement = this.db.prepare('SELECT seq, data FROM attachment_blob_chunks WHERE blob_id = ? ORDER BY seq');
+    let expectedSeq = 0;
+    for (const row of statement.iterate(blobId) as Iterable<{ seq: number; data: Uint8Array }>) {
+      if (Number(row.seq) !== expectedSeq) throw new Error(`Attachment blob is damaged: ${blobId}`);
+      expectedSeq += 1;
+      yield Buffer.from(row.data);
+    }
+    if (expectedSeq !== meta.chunkCount) throw new Error(`Attachment blob is damaged: ${blobId}`);
+  }
+
+  /** Verify chunk count, size and SHA-256 by streaming every stored chunk. */
+  verifyAttachmentBlob(blobId: string): boolean {
+    const meta = this.getAttachmentBlobInfo(blobId);
+    if (!meta) return false;
+    try {
+      const hash = createHash('sha256');
+      let total = 0;
+      for (const chunk of this.iterateAttachmentBlobChunks(blobId)) {
+        total += chunk.length;
+        hash.update(chunk);
+      }
+      return total === meta.size && hash.digest('hex') === blobId;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Write one blob into `targetPath` by streaming chunks. The file is removed
+   * when hashing, metadata or a write fails, so callers never keep a partial.
+   */
+  writeAttachmentBlobToFile(blobId: string, targetPath: string): void {
+    const meta = this.getAttachmentBlobInfo(blobId);
+    if (!meta) throw new Error(`Attachment blob not found: ${blobId}`);
+    const fd = openSync(targetPath, 'w');
+    const hash = createHash('sha256');
+    let total = 0;
+    try {
+      for (const chunk of this.iterateAttachmentBlobChunks(blobId)) {
+        let offset = 0;
+        while (offset < chunk.length) {
+          offset += writeSync(fd, chunk, offset, chunk.length - offset);
+        }
+        hash.update(chunk);
+        total += chunk.length;
+      }
+      if (total !== meta.size || hash.digest('hex') !== blobId) {
+        throw new Error(`Attachment blob is damaged: ${blobId}`);
+      }
+    } catch (error) {
+      try {
+        closeSync(fd);
+      } catch {
+        // already closed
+      }
+      try {
+        unlinkSync(targetPath);
+      } catch {
+        // no partial file to remove
+      }
+      throw error;
+    }
+    closeSync(fd);
+  }
+
+  /** Whole-buffer base64 for an on-demand image preview. Verifies the hash first. */
+  getAttachmentBlobBase64(blobId: string): string {
+    const meta = this.getAttachmentBlobInfo(blobId);
+    if (!meta) throw new Error(`Attachment blob not found: ${blobId}`);
+    const hash = createHash('sha256');
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (const chunk of this.iterateAttachmentBlobChunks(blobId)) {
+      chunks.push(chunk);
+      total += chunk.length;
+      hash.update(chunk);
+    }
+    if (total !== meta.size || hash.digest('hex') !== blobId) throw new Error(`Attachment blob is damaged: ${blobId}`);
+    return Buffer.concat(chunks).toString('base64');
+  }
+
+  /**
+   * Move every legacy inline v1 attachment into the blob store with one
+   * append-only update_block op each. Invalid legacy blocks are left untouched
+   * and counted as skipped. The migration is idempotent and undoable: undo
+   * restores the original inline text, and a later run migrates it again.
+   */
+  migrateLegacyAttachments(actor: Actor = HUMAN): MigrateAttachmentsResult {
+    return this.tx(() => {
+      const rows = this.db
+        .prepare("SELECT id, text FROM blocks WHERE kind = 'attachment' ORDER BY id")
+        .all() as unknown as Array<{ id: string; text: string }>;
+      const opIds: number[] = [];
+      const batchId = randomUUID();
+      let migrated = 0;
+      let skipped = 0;
+      for (const row of rows) {
+        const spec = parseAttachment(row.text);
+        if (!spec) {
+          skipped += 1;
+          continue;
+        }
+        if (spec.version === 2) continue;
+        const bytes = Buffer.from(spec.data, 'base64');
+        const blob = this.storeAttachmentBytes(bytes);
+        const nextText = attachmentText({
+          version: 2,
+          fileName: spec.fileName,
+          mimeType: spec.mimeType,
+          blobId: blob.id,
+          size: blob.size,
+        });
+        const opId = this.insertOp({
+          actor,
+          action: 'update_block',
+          targetTable: 'blocks',
+          targetId: row.id,
+          field: 'text',
+          oldValue: row.text,
+          newValue: nextText,
+          status: 'applied',
+          batchId,
+        });
+        this.applyDirection(
+          {
+            action: 'update_block',
+            targetTable: 'blocks',
+            targetId: row.id,
+            field: 'text',
+            oldValue: row.text,
+            newValue: nextText,
+          },
+          'forward',
+        );
+        opIds.push(opId);
+        migrated += 1;
+      }
+      return { migrated, skipped, opIds };
+    });
+  }
+
+  /** Every stored blob as snapshot/export records, sorted by content id. */
+  private snapshotBlobRecords(): SyncSnapshotBlob[] {
+    const rows = this.db
+      .prepare('SELECT id, size, created_at FROM attachment_blobs ORDER BY id')
+      .all() as unknown as Array<{ id: string; size: number; created_at: string }>;
+    const chunkStatement = this.db.prepare('SELECT data FROM attachment_blob_chunks WHERE blob_id = ? ORDER BY seq');
+    return rows.map((row) => ({
+      id: row.id,
+      size: Number(row.size),
+      createdAt: row.created_at,
+      chunks: (chunkStatement.all(row.id) as unknown as Array<{ data: Uint8Array }>).map((chunk) =>
+        Buffer.from(chunk.data).toString('base64'),
+      ),
+    }));
+  }
+
+  /** Insert validated snapshot blobs. Existing identical ids are left alone. */
+  private insertSnapshotBlobs(records: SyncSnapshotBlob[]): void {
+    const insertBlob = this.db.prepare(
+      'INSERT INTO attachment_blobs (id, size, chunk_count, created_at) VALUES (?, ?, ?, ?)',
+    );
+    const insertChunk = this.db.prepare('INSERT INTO attachment_blob_chunks (blob_id, seq, data) VALUES (?, ?, ?)');
+    for (const record of records) {
+      const existing = this.getAttachmentBlobInfo(record.id);
+      if (existing && existing.size === record.size && existing.chunkCount === record.chunks.length) continue;
+      if (existing) this.db.prepare('DELETE FROM attachment_blobs WHERE id = ?').run(record.id);
+      insertBlob.run(record.id, record.size, record.chunks.length, record.createdAt);
+      record.chunks.forEach((chunk, seq) => insertChunk.run(record.id, seq, Buffer.from(chunk, 'base64')));
+    }
+  }
+
+  /** Reject snapshot attachment blocks whose version 2 blob is missing or mismatched. */
+  private validateSnapshotAttachmentBlocks(blocks: Array<{ id?: string; kind?: string; text?: string }>): void {
+    for (const block of blocks) {
+      if (block?.kind !== 'attachment') continue;
+      const spec = parseAttachment(String(block.text ?? ''));
+      if (!spec) throw new Error(`Invalid attachment in block ${block.id ?? ''}`);
+      if (spec.version === 2) {
+        if (!this.attachmentBlobIsUsable(spec.blobId, spec.size)) {
+          throw new Error(`Attachment blob not found or damaged: ${spec.blobId}`);
+        }
+      }
     }
   }
 
@@ -1693,6 +2052,7 @@ export class Notebook {
         if (tag) throw new Error(`Attachment block ${id} cannot have a tag`);
         const spec = parseAttachment(String(raw.text ?? ''));
         if (!spec) throw new Error(`Invalid attachment in block ${id}`);
+        if (spec.version === 2) this.assertAttachmentBlob(spec);
         return { id, kind, text: attachmentText(spec), tag: null, depth };
       }
       if (kind === 'code' || kind === 'quote') {
@@ -2741,7 +3101,18 @@ export class Notebook {
           return `${actor} updated block ${row.target_id}`;
         }
         if (row.field === 'kind') return `${actor} changed block type from ${String(oldValue)} to ${String(newValue)}`;
-        if (row.field === 'text') return `${actor} edited "${truncate(String(oldValue ?? ''), 32)}" to "${truncate(String(newValue ?? ''), 32)}"`;
+        if (row.field === 'text') {
+          const beforeSpec = parseAttachment(String(oldValue ?? ''));
+          const afterSpec = parseAttachment(String(newValue ?? ''));
+          if (beforeSpec || afterSpec) {
+            const fileName = (afterSpec ?? beforeSpec)?.fileName ?? '';
+            if (beforeSpec?.version === 1 && afterSpec?.version === 2) {
+              return `${actor} moved attachment "${truncate(fileName, 60)}" to blob storage`;
+            }
+            return `${actor} updated attachment "${truncate(fileName, 60)}"`;
+          }
+          return `${actor} edited "${truncate(String(oldValue ?? ''), 32)}" to "${truncate(String(newValue ?? ''), 32)}"`;
+        }
         return `${actor} updated block ${row.target_id}`;
       }
       case 'delete_block': {
@@ -3664,6 +4035,7 @@ export class Notebook {
       comments: full.comments,
       connections: full.connections,
       savedViews: full.savedViews ?? [],
+      blobs: full.blobs ?? [],
     };
   }
 
@@ -3779,6 +4151,7 @@ export class Notebook {
     if (![tags, pages, blocks, entities, comments, connections].every((list) => Array.isArray(list))) {
       throw new Error('Invalid version snapshot');
     }
+    const blobs = parseSnapshotBlobs(snapshot.blobs);
     let savedViewsToRestore: SavedView[];
     const preserveSavedViews = snapshot.savedViews === undefined;
     if (preserveSavedViews) {
@@ -3799,6 +4172,7 @@ export class Notebook {
     this.db.exec(
       'DELETE FROM saved_views; DELETE FROM entities; DELETE FROM comments; DELETE FROM blocks; DELETE FROM tags; DELETE FROM connections;',
     );
+    this.insertSnapshotBlobs(blobs);
     const snapshotTags = new Map<string, TagSchema>();
     const insertTag = this.db.prepare('INSERT INTO tags (name, icon, color, schema_json) VALUES (?, ?, ?, ?)');
     for (const tag of tags as TagSchema[]) {
@@ -3852,6 +4226,7 @@ export class Notebook {
         block.tag ?? null,
       );
     }
+    this.validateSnapshotAttachmentBlocks(sortedBlocks);
     const insertEntity = this.db.prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)');
     for (const entity of entities) {
       if (!entity || typeof entity.id !== 'string' || typeof entity.tag !== 'string') {
@@ -3950,6 +4325,7 @@ export class Notebook {
       connections,
       comments: commentRows.map((row) => this.mapCommentRow(row)),
       savedViews: this.listSavedViews(),
+      blobs: this.snapshotBlobRecords(),
     };
   }
 
@@ -3961,6 +4337,7 @@ export class Notebook {
     const { tags, pages, blocks, entities, opLog, connections } = snapshot;
     const comments = snapshot.comments ?? [];
     const savedViews = snapshot.savedViews ?? [];
+    const blobs = parseSnapshotBlobs(snapshot.blobs);
     if (
       !Array.isArray(tags) ||
       !Array.isArray(pages) ||
@@ -3991,6 +4368,7 @@ export class Notebook {
       const insertPage = this.db.prepare(
         "INSERT INTO blocks (id, parent_id, page_parent_id, position, kind, text, tag) VALUES (?, NULL, ?, ?, 'page', ?, NULL)",
       );
+      this.insertSnapshotBlobs(blobs);
       const pageIds = new Set<string>();
       for (const page of pages as Array<SyncSnapshotPage & { parentId?: unknown }>) {
         if (!page || typeof page.id !== 'string') throw new Error('Invalid page in sync snapshot.');
@@ -4023,6 +4401,7 @@ export class Notebook {
         if (!block || typeof block.id !== 'string' || typeof block.kind !== 'string') throw new Error('Invalid block in sync snapshot.');
         insertBlock.run(block.id, block.parentId ?? null, Math.floor(Number(block.position) || 0), block.kind, String(block.text ?? ''), block.tag ?? null);
       }
+      this.validateSnapshotAttachmentBlocks(sortedBlocks);
       const insertEntity = this.db.prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)');
       for (const entity of entities as Array<{ id: string; tag: string; fields: Record<string, unknown> }>) {
         if (!entity || typeof entity.id !== 'string' || typeof entity.tag !== 'string') throw new Error('Invalid entity in sync snapshot.');
@@ -4495,6 +4874,7 @@ export class Notebook {
       entities: this.listEntities({ limit: 100000 }),
       comments: this.listComments(),
       savedViews: this.listSavedViews(),
+      blobs: this.snapshotBlobRecords(),
     };
   }
 

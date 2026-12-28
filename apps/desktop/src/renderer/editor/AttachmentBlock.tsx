@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { NodeViewContent, NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
 import type { AttachmentSpec } from '@endpaper/core';
 import {
+  MAX_ATTACHMENT_PREVIEW_BYTES,
   MAX_ATTACHMENT_FILE_NAME_LENGTH,
   attachmentByteLength,
   isImageAttachment,
@@ -27,9 +28,57 @@ export function AttachmentBlock({ node, editor, getPos, updateAttributes }: Node
   const [renameError, setRenameError] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
   const [opening, setOpening] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const depth = Number(attrs.depth) || 0;
   const isImage = spec ? isImageAttachment(spec) : false;
   const bytes = spec ? attachmentByteLength(spec) : 0;
+  const previewAllowed = Boolean(
+    spec && isImage && (spec.version === 1 || spec.size <= MAX_ATTACHMENT_PREVIEW_BYTES),
+  );
+  const previewBlobId = spec?.version === 2 && previewAllowed ? spec.blobId : null;
+  const previewMimeType = spec?.mimeType ?? '';
+
+  useEffect(() => {
+    if (!previewBlobId) {
+      setPreviewUrl(null);
+      return;
+    }
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    setPreviewUrl(null);
+    void (async () => {
+      try {
+        // Version 2 previews fetch the blob on demand; the block text never carries bytes.
+        const result = await window.endpaper.getAttachmentBlobPreview(previewBlobId);
+        if (cancelled || !result.ok || typeof result.base64 !== 'string') return;
+        const binary = atob(result.base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+        objectUrl = URL.createObjectURL(new Blob([bytes], { type: previewMimeType }));
+        if (cancelled) {
+          URL.revokeObjectURL(objectUrl);
+          objectUrl = null;
+          return;
+        }
+        setPreviewUrl(objectUrl);
+      } catch {
+        if (!cancelled) setPreviewUrl(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+        objectUrl = null;
+      }
+    };
+  }, [previewBlobId, previewMimeType]);
+
+  const imageSource = !spec || !isImage
+    ? null
+    : spec.version === 1
+      ? `data:${spec.mimeType};base64,${spec.data}`
+      : previewUrl;
 
   function beginRename() {
     if (!spec) return;
@@ -71,11 +120,7 @@ export function AttachmentBlock({ node, editor, getPos, updateAttributes }: Node
     setOpenError(null);
     setOpening(true);
     try {
-      const result = await window.endpaper.openAttachment({
-        fileName: spec.fileName,
-        mimeType: spec.mimeType,
-        data: spec.data,
-      });
+      const result = await window.endpaper.openAttachment(spec);
       if (!result.ok) setOpenError(result.error || t('Unknown error'));
     } catch (error) {
       setOpenError(error instanceof Error ? error.message : String(error));
@@ -140,12 +185,12 @@ export function AttachmentBlock({ node, editor, getPos, updateAttributes }: Node
                   </button>
                 </div>
               </header>
-              {isImage ? (
+              {isImage && imageSource ? (
                 <div className="attachment-preview">
                   <img
                     className="attachment-image"
                     data-testid={`attachment-image-${attrs.id}`}
-                    src={`data:${spec.mimeType};base64,${spec.data}`}
+                    src={imageSource}
                     alt={spec.fileName}
                     draggable={false}
                   />
