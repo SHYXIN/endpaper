@@ -4,7 +4,11 @@
   "private": true,
   "license": "AGPL-3.0-only",
   "description": "Endpaper desktop app",
-  "author": "Endpaper contributors",
+  "author": {
+    "name": "Endpaper contributors",
+    "email": "noreply@endpaper.local"
+  },
+  "homepage": "https://github.com/SHYXIN/endpaper",
   "type": "module",
   "main": "dist/main/index.cjs",
   "scripts": {
@@ -138,6 +142,7 @@
           ]
         }
       ],
+      "maintainer": "Endpaper contributors <noreply@endpaper.local>",
       "executableName": "endpaper",
       "artifactName": "Endpaper-${version}-linux-${arch}.${ext}",
       "synopsis": "Local-first notebook",
