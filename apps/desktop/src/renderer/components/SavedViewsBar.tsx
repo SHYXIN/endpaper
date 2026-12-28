@@ -1,29 +1,32 @@
-import { useState, type FormEvent } from 'react';
-import type { FieldDef, TagSchema } from '@endpaper/core';
+import { useMemo, useState, type FormEvent } from 'react';
+import type { FieldDef, SavedView, SavedViewInput, TagSchema } from '@endpaper/core';
 import { useI18n } from '../i18n';
 import {
   SAVED_VIEW_NAME_MAX_LENGTH,
   resolveSavedView,
   savedViewMatchesSnapshot,
-  useSavedViews,
-  type SavedView,
   type SavedViewKind,
   type SavedViewSnapshot,
 } from '../savedViews';
 
 interface Props {
-  notebookPath: string;
   schema: TagSchema;
   fields: readonly FieldDef[];
+  savedViews: SavedView[];
+  onCreate: (draft: SavedViewInput) => Promise<SavedView>;
+  onDelete: (id: string) => Promise<void>;
   kind: SavedViewKind;
   snapshot: SavedViewSnapshot;
   onApply: (snapshot: SavedViewSnapshot) => void;
   onToggleColumn: (key: string) => void;
 }
 
-export function SavedViewsBar({ notebookPath, schema, fields, kind, snapshot, onApply, onToggleColumn }: Props) {
-  const { t } = useI18n();
-  const { views, createSavedView, removeSavedView } = useSavedViews(notebookPath, schema.name, kind);
+export function SavedViewsBar({ schema, fields, savedViews, onCreate, onDelete, kind, snapshot, onApply, onToggleColumn }: Props) {
+  const { t, tc } = useI18n();
+  const views = useMemo(
+    () => savedViews.filter((view) => view.tag === schema.name && view.kind === kind),
+    [savedViews, schema.name, kind],
+  );
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
   const [saveOpen, setSaveOpen] = useState(false);
   const [name, setName] = useState('');
@@ -43,24 +46,31 @@ export function SavedViewsBar({ notebookPath, schema, fields, kind, snapshot, on
     onApply(resolveSavedView(view, fields));
   }
 
-  function handleSave(event: FormEvent<HTMLFormElement>) {
+  async function handleSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!nameValid) {
       setError(t('Enter a view name of 1 to {max} characters.', { max: SAVED_VIEW_NAME_MAX_LENGTH }));
       return;
     }
-    const created = createSavedView({ name: trimmedName, ...snapshot });
-    if (!created) {
-      setError(t('Could not update saved views on this device.'));
-      return;
+    try {
+      const created = await onCreate({
+        tag: schema.name,
+        kind,
+        name: trimmedName,
+        ...snapshot,
+      });
+      setActiveViewId(created.id);
+      clearSaveForm();
+    } catch (err) {
+      setError(tc(err instanceof Error ? err.message : String(err)));
     }
-    setActiveViewId(created.id);
-    clearSaveForm();
   }
 
-  function deleteView(view: SavedView) {
-    if (!removeSavedView(view.id)) {
-      setError(t('Could not update saved views on this device.'));
+  async function deleteView(view: SavedView) {
+    try {
+      await onDelete(view.id);
+    } catch (err) {
+      setError(tc(err instanceof Error ? err.message : String(err)));
       return;
     }
     if (activeViewId === view.id) setActiveViewId(null);

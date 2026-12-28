@@ -304,6 +304,18 @@ function registerIpc(): void {
     nb().deleteTag(tagName);
     return { state: nb().getState() };
   });
+  ipcMain.handle('endpaper:createSavedView', (_event, draft: unknown) => {
+    const view = nb().createSavedView(draft);
+    return { state: nb().getState(), view };
+  });
+  ipcMain.handle('endpaper:deleteSavedView', (_event, id: unknown) => {
+    const view = nb().deleteSavedView(id);
+    return { state: nb().getState(), view };
+  });
+  ipcMain.handle('endpaper:importSavedViews', (_event, views: unknown) => {
+    const result = nb().importSavedViews(views);
+    return { state: nb().getState(), result };
+  });
   ipcMain.handle('endpaper:getSyncConfig', () => nb().getSyncConfig());
   ipcMain.handle('endpaper:configureSync', (_event, input: SyncConfigInput) => {
     const config = nb().configureSync(input);

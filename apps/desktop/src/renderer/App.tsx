@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Backlink, BlockInput, ConnectionPolicy, EditorBlock, ImportResult, MergeConflictChoice, NotebookState, PageInfo, SearchHit, SyncConfigInput, SyncConfigView, SyncConflict, SyncResult, SyncWatchStatus, TagMeta, TagSchema, TrashEntry, VersionInfo } from '@endpaper/core';
+import type { Backlink, BlockInput, ConnectionPolicy, EditorBlock, ImportResult, MergeConflictChoice, NotebookState, PageInfo, SavedView, SavedViewInput, SearchHit, SyncConfigInput, SyncConfigView, SyncConflict, SyncResult, SyncWatchStatus, TagMeta, TagSchema, TrashEntry, VersionInfo } from '@endpaper/core';
 import type { AppInfo, PagePayload } from '../preload/index';
 import type { UpdateStatus } from '../shared/update';
 import { BoardView } from './components/BoardView';
@@ -20,7 +20,11 @@ import { UpdatesDrawer } from './components/UpdatesDrawer';
 import { BlockEditor } from './editor/BlockEditor';
 import { EditorContext, type EditorContextValue } from './editor/EditorContext';
 import { useI18n, type LanguagePreference } from './i18n';
-import { removeSavedViewsForTag, renameSavedViewsForTag } from './savedViews';
+import {
+  LEGACY_SAVED_VIEWS_STORAGE_KEY,
+  legacySavedViewsForPath,
+  stripLegacySavedViewsEntry,
+} from '../shared/savedViewsMigration';
 import { tagAppearance } from './tagAppearance';
 
 type View = 'doc' | 'table' | 'board' | 'calendar' | 'gallery';
@@ -214,6 +218,7 @@ export function App() {
   const liveSyncPendingRef = useRef(false);
   const revisionSignalRef = useRef(0);
   const runAutoSyncRef = useRef<(() => Promise<void>) | null>(null);
+  const legacyMigrationStartedRef = useRef(false);
 
   // Store the template and raw values so a language switch re-renders the
   // toast, including the localized core error inside it.
@@ -360,6 +365,45 @@ export function App() {
   useEffect(() => {
     activePageIdRef.current = activePageId;
   }, [activePageId]);
+
+  // One-time bridge from the old renderer profile store to notebook content.
+  // Core validates each record, skips missing tags and duplicate ids, and owns
+  // the op-logged write. Only this notebook path's legacy entry is removed,
+  // and only after that call succeeds. Other notebook paths stay untouched.
+  useEffect(() => {
+    if (!ready || !state || legacyMigrationStartedRef.current) return;
+    legacyMigrationStartedRef.current = true;
+    let raw: string | null;
+    try {
+      raw = window.localStorage.getItem(LEGACY_SAVED_VIEWS_STORAGE_KEY);
+    } catch {
+      return;
+    }
+    const legacyViews = legacySavedViewsForPath(raw, state.path);
+    if (legacyViews === null) return;
+    void (async () => {
+      try {
+        const res = await window.endpaper.importSavedViews(legacyViews);
+        applyState(res.state);
+        let latestRaw: string | null;
+        try {
+          latestRaw = window.localStorage.getItem(LEGACY_SAVED_VIEWS_STORAGE_KEY);
+        } catch {
+          return;
+        }
+        const remaining = stripLegacySavedViewsEntry(latestRaw, res.state.path);
+        if (remaining === undefined) return;
+        try {
+          if (remaining === null) window.localStorage.removeItem(LEGACY_SAVED_VIEWS_STORAGE_KEY);
+          else window.localStorage.setItem(LEGACY_SAVED_VIEWS_STORAGE_KEY, remaining);
+        } catch {
+          // Core is idempotent by view id, so a later load can retry cleanup.
+        }
+      } catch {
+        // Keep the legacy entry for a later load when the core import fails.
+      }
+    })();
+  }, [applyState, ready, state]);
 
   useEffect(() => {
     if (historyOpen) void refreshVersions();
@@ -753,15 +797,12 @@ export function App() {
   const handleRenameTag = useCallback(
     async (oldName: string, newName: string): Promise<TagSchema> => {
       const res = await window.endpaper.renameTag(oldName, newName);
-      renameSavedViewsForTag(res.state.path, oldName, res.tag.name);
-      applyState(res.state);
       setDataTag((current) => (current === oldName ? res.tag.name : current));
       setTagSettingsTag((current) => (current === oldName ? res.tag.name : current));
-      const pageId = activePageIdRef.current;
-      if (pageId) await reloadPage(pageId, true);
+      await afterOpChange(res);
       return res.tag;
     },
-    [applyState, reloadPage],
+    [afterOpChange],
   );
 
   const handleUpdateTagMeta = useCallback(
@@ -776,19 +817,25 @@ export function App() {
   const handleDeleteTag = useCallback(
     async (name: string): Promise<void> => {
       const res = await window.endpaper.deleteTag(name);
-      removeSavedViewsForTag(res.state.path, name);
-      applyState(res.state);
-      setTagSettingsTag((current) => (current === name ? null : current));
-      setDataTag((current) => {
-        if (current !== name) return current;
-        return res.state.tags[0]?.name ?? current;
-      });
-      setDialogEntityId((current) => (current && res.state.entities.some((entity) => entity.id === current) ? current : null));
-      if (res.state.tags.length === 0) setView((current) => (current === 'doc' ? current : 'doc'));
-      const pageId = activePageIdRef.current;
-      if (pageId) await reloadPage(pageId, true);
+      await afterOpChange(res);
     },
-    [applyState, reloadPage],
+    [afterOpChange],
+  );
+
+  const handleCreateSavedView = useCallback(
+    async (draft: SavedViewInput): Promise<SavedView> => {
+      const res = await window.endpaper.createSavedView(draft);
+      await afterOpChange(res);
+      return res.view;
+    },
+    [afterOpChange],
+  );
+
+  const handleDeleteSavedView = useCallback(
+    async (id: string): Promise<void> => {
+      await afterOpChange(await window.endpaper.deleteSavedView(id));
+    },
+    [afterOpChange],
   );
 
   const handleApprove = useCallback(
@@ -1706,10 +1753,12 @@ export function App() {
             <div className="data-wrap">
               <TableView
                 key={activeSchema.name}
-                notebookPath={state.path}
                 entities={activeEntities}
                 schema={activeSchema}
                 tags={state.tags}
+                savedViews={state.savedViews}
+                onCreateSavedView={handleCreateSavedView}
+                onDeleteSavedView={handleDeleteSavedView}
                 entityLookup={entityMap}
                 onOpenEntity={(entityId) => setDialogEntityId(entityId)}
                 onOpenTagSettings={() => setTagSettingsTag(activeSchema.name)}
@@ -1728,9 +1777,11 @@ export function App() {
             <div className="data-wrap">
               <BoardView
                 key={activeSchema.name}
-                notebookPath={state.path}
                 entities={activeEntities}
                 schema={activeSchema}
+                savedViews={state.savedViews}
+                onCreateSavedView={handleCreateSavedView}
+                onDeleteSavedView={handleDeleteSavedView}
                 entityLookup={entityMap}
                 onOpenEntity={(entityId) => setDialogEntityId(entityId)}
                 onOpenTagSettings={() => setTagSettingsTag(activeSchema.name)}

@@ -228,6 +228,22 @@ describe('core message localization: History summaries', () => {
     nb.addComment(page.id, 'A comment body {x} $&');
     cover('add_comment', latestOp(), ['A comment body {x} $&', 'Renamed {page} $&']);
 
+    // create_saved_view / delete_saved_view
+    const hadSavedViewsVersion = nb.listSavedViews().length === 0;
+    expect(hadSavedViewsVersion).toBe(true);
+    const savedView = nb.createSavedView({
+      tag: '#book',
+      name: '  View {name} $&  ',
+      kind: 'table',
+      filter: 'the',
+      sortField: 'rating',
+      sortDirection: 'desc',
+      columns: ['rating'],
+    });
+    cover('create_saved_view', latestOp(), ['View {name} $&', '#book']);
+    nb.deleteSavedView(savedView.id);
+    cover('delete_saved_view', latestOp(), ['View {name} $&', '#book']);
+
     // restore_version, Undo of #N: ..., Redo of #N: ...
     const version = nb.saveVersion('Version {v} $&');
     const restored = nb.restoreVersion(version.id);
@@ -280,6 +296,8 @@ describe('core message localization: History summaries', () => {
       'bulk_set_tag remove tag',
       'bulk_delete_entities',
       'add_comment',
+      'create_saved_view',
+      'delete_saved_view',
       'restore_version',
       'undo prefix',
       'redo prefix',
@@ -591,6 +609,27 @@ describe('core message localization: thrown errors and other core messages', () 
     );
     expect(localizeCoreMessage(rawMessage(() => nb.addComment('missing-page', 'hi')), 'zh')).toBe(
       '未找到页面：missing-page',
+    );
+
+    // Saved views.
+    expect(
+      localizeCoreMessage(
+        rawMessage(() =>
+          nb.createSavedView({
+            tag: 'book',
+            name: '   ',
+            kind: 'table',
+            filter: '',
+            sortField: 'name',
+            sortDirection: 'asc',
+            columns: ['name'],
+          }),
+        ),
+        'zh',
+      ),
+    ).toBe('已保存视图名称不能为空');
+    expect(localizeCoreMessage(rawMessage(() => nb.deleteSavedView('missing-view')), 'zh')).toBe(
+      '未找到已保存视图：missing-view',
     );
 
     // Versions.

@@ -31,6 +31,11 @@ export {
   getCalendarMonthGrid,
 } from './calendar.js';
 export { isIsoDate } from './date.js';
+export {
+  SAVED_VIEW_NAME_MAX_LENGTH,
+  validateSavedViewInput,
+  parseSavedView,
+} from './saved-views.js';
 export type { CalendarMonthGrid } from './calendar.js';
 export type { IsoDateParts } from './date.js';
 export { openDatabase, migrate, README_ROWS } from './db.js';

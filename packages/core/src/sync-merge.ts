@@ -3,6 +3,7 @@ import type {
   ConnectionRecord,
   MergeConflictChoice,
   MergeConflictDetail,
+  SavedView,
   SyncSnapshotBlock,
   SyncSnapshotData,
   SyncSnapshotOp,
@@ -344,6 +345,143 @@ function mergeComments(base: Comment[], local: Comment[], remote: Comment[], sta
   return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
 
+/**
+ * Saved views merge by id. Independent fields of one view merge field-by-field.
+ * A same-view clash, a both-added mismatch, or delete-versus-edit is one
+ * guided choice for the whole view, with the stable id savedView:<id>.
+ */
+function mergeSavedViews(
+  base: SavedView[],
+  local: SavedView[],
+  remote: SavedView[],
+  state: MergeState,
+): SavedView[] {
+  const baseMap = new Map(base.map((view) => [view.id, view]));
+  const localMap = new Map(local.map((view) => [view.id, view]));
+  const remoteMap = new Map(remote.map((view) => [view.id, view]));
+  const ids = [...new Set([...baseMap.keys(), ...localMap.keys(), ...remoteMap.keys()])].sort();
+  const out: SavedView[] = [];
+  const labelFor = (view: SavedView | undefined, id: string): string =>
+    `Saved view "${clip(String(view?.name ?? id), 60)}"`;
+  const preview = (view: SavedView): string =>
+    clip(`${view.name} · #${view.tag} · ${view.kind} · filter ${JSON.stringify(view.filter)} · sort ${view.sortField} ${view.sortDirection}`);
+  for (const id of ids) {
+    const b = baseMap.get(id);
+    const l = localMap.get(id);
+    const r = remoteMap.get(id);
+    if (!b) {
+      if (l && !r) {
+        out.push(clone(l));
+        continue;
+      }
+      if (r && !l) {
+        out.push(clone(r));
+        continue;
+      }
+      if (!l || !r) continue;
+      if (eq(l, r)) {
+        out.push(clone(l));
+        continue;
+      }
+      const label = labelFor(l, id);
+      const choice = resolveConflict(state, `${label} was added on both sides with different data.`, {
+        id: `savedView:${id}`,
+        kind: 'other',
+        summary: `${label} was added on both sides with different data. Choose which side to keep for this view.`,
+        label,
+        localValue: preview(l),
+        remoteValue: preview(r),
+        localExists: true,
+        remoteExists: true,
+        choices: ['local', 'remote'],
+      });
+      if (choice === 'local') out.push(clone(l));
+      else if (choice === 'remote') out.push(clone(r));
+      continue;
+    }
+    if (!l && !r) continue;
+    if (!l || !r) {
+      const remaining = (l ?? r)!;
+      if (eq(remaining, b)) continue;
+      const lDeleted = !l;
+      const label = labelFor(b, id);
+      const choice = resolveConflict(
+        state,
+        lDeleted
+          ? `${label} was deleted locally and changed remotely.`
+          : `${label} was changed locally and deleted remotely.`,
+        {
+          id: `savedView:${id}`,
+          kind: 'delete-vs-edit',
+          summary: lDeleted
+            ? `${label} was deleted locally and changed remotely.`
+            : `${label} was changed locally and deleted remotely.`,
+          label,
+          localExists: Boolean(l),
+          remoteExists: Boolean(r),
+          localValue: l ? preview(l) : undefined,
+          remoteValue: r ? preview(r) : undefined,
+          choices: ['local', 'remote'],
+        },
+      );
+      if (choice === 'local' && l) out.push(clone(l));
+      else if (choice === 'remote' && r) out.push(clone(r));
+      continue;
+    }
+    if (eq(l, r)) {
+      out.push(clone(l));
+      continue;
+    }
+    if (eq(l, b)) {
+      out.push(clone(r));
+      continue;
+    }
+    if (eq(r, b)) {
+      out.push(clone(l));
+      continue;
+    }
+
+    const merged = clone(l) as unknown as Plain;
+    const bFields = b as unknown as Plain;
+    const lFields = l as unknown as Plain;
+    const rFields = r as unknown as Plain;
+    const conflictFields: string[] = [];
+    const keys = new Set([...Object.keys(bFields), ...Object.keys(lFields), ...Object.keys(rFields)]);
+    for (const key of keys) {
+      const bv = bFields[key];
+      const lv = lFields[key];
+      const rv = rFields[key];
+      const lChanged = !eq(lv, bv);
+      const rChanged = !eq(rv, bv);
+      if (!lChanged) merged[key] = clone(rv);
+      else if (!rChanged) merged[key] = clone(lv);
+      else if (eq(lv, rv)) merged[key] = clone(lv);
+      else conflictFields.push(key);
+    }
+    if (conflictFields.length === 0) {
+      out.push(merged as unknown as SavedView);
+      continue;
+    }
+    conflictFields.sort();
+    const label = labelFor(l, id);
+    const choice = resolveConflict(state, `${label} has conflicting changes across snapshots.`, {
+      id: `savedView:${id}`,
+      kind: 'same-field',
+      summary: `${label} differs across snapshots (local ${formatValue(l.name)}, remote ${formatValue(r.name)}). Choose which side to keep for this view.`,
+      label,
+      field: conflictFields[0],
+      localValue: preview(l),
+      remoteValue: preview(r),
+      localExists: true,
+      remoteExists: true,
+      choices: ['local', 'remote'],
+    });
+    if (choice === 'local') out.push(clone(l));
+    else if (choice === 'remote') out.push(clone(r));
+  }
+  return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+}
+
 export function mergeSnapshots(
   base: SyncSnapshotData,
   local: SyncSnapshotData,
@@ -501,6 +639,10 @@ export function mergeSnapshots(
   const localComments = local.comments ?? [];
   const remoteComments = remote.comments ?? [];
   const comments = mergeComments(baseComments, localComments, remoteComments, state);
+  const baseSavedViews = base.savedViews ?? [];
+  const localSavedViews = local.savedViews ?? [];
+  const remoteSavedViews = remote.savedViews ?? [];
+  const savedViews = mergeSavedViews(baseSavedViews, localSavedViews, remoteSavedViews, state);
 
   let mergedOpLog: SyncSnapshotOp[] | null = null;
   const opLogResult = mergeOpLog(base.opLog, local.opLog, remote.opLog);
@@ -530,12 +672,14 @@ export function mergeSnapshots(
     opLog: mergedOpLog,
     connections,
     comments,
+    savedViews,
   };
   const mergedDetails = [
     ...(eq(local.blocks, remote.blocks) ? [] : ['blocks']),
     ...(eq(local.entities, remote.entities) ? [] : ['entities']),
     ...(eq(local.opLog, remote.opLog) ? [] : ['op_log']),
     ...(eq(localComments, remoteComments) ? [] : ['comments']),
+    ...(eq(localSavedViews, remoteSavedViews) ? [] : ['savedViews']),
   ];
   return { ok: true, snapshot, mergedDetails };
 }

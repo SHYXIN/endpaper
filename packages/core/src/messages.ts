@@ -248,6 +248,16 @@ function baseSummaryZh(op: OpRecord, context: OpSummaryContext): string | null {
       const restored = op.newValue as { versionName?: string } | null;
       return `${actor}恢复了版本 “${clip(String(restored?.versionName ?? op.targetId), 60)}”`;
     }
+    case 'create_saved_view': {
+      const view = (op.newValue ?? op.oldValue) as { name?: string; tag?: string } | null;
+      const tag = view?.tag ? ` #${view.tag} 的` : '';
+      return `${actor}创建了${tag}已保存视图 “${clip(String(view?.name ?? op.targetId), 60)}”`;
+    }
+    case 'delete_saved_view': {
+      const view = (op.oldValue ?? op.newValue) as { name?: string; tag?: string } | null;
+      const tag = view?.tag ? ` #${view.tag} 的` : '';
+      return `${actor}删除了${tag}已保存视图 “${clip(String(view?.name ?? op.targetId), 60)}”`;
+    }
     default:
       return `${actor}更改了 ${op.targetId}`;
   }
@@ -526,6 +536,20 @@ const errorRules: readonly CoreRule[] = [
   [/^Invalid block in sync snapshot\.$/, '同步快照中的块无效。'],
   [/^Invalid entity in sync snapshot\.$/, '同步快照中的实体无效。'],
   [/^Invalid comment in sync snapshot\.$/, '同步快照中的评论无效。'],
+  [/^Invalid saved view\.$/, '无效的已保存视图。'],
+  [/^Saved view tag is required$/, '已保存视图需要标签'],
+  [/^Saved view name is required$/, '已保存视图名称不能为空'],
+  [/^Saved view name is too long \(max (\d+) characters\)$/, '已保存视图名称过长（最多 {1} 个字符）'],
+  [/^Saved view kind must be table or board$/, '已保存视图类型必须是 table 或 board'],
+  [/^Saved view filter must be a string$/, '已保存视图筛选条件必须是字符串'],
+  [/^Saved view sort field is required$/, '已保存视图需要排序字段'],
+  [/^Saved view sort direction must be asc or desc$/, '已保存视图排序方向必须是 asc 或 desc'],
+  [/^Saved view columns must be an array of non-empty strings$/, '已保存视图的列必须是包含非空字符串的数组'],
+  [/^Saved views must be an array\.$/, '已保存视图必须是一个数组。'],
+  [/^Saved view id is required$/, '已保存视图 ID 不能为空'],
+  [/^Saved view not found: ([\s\S]+)$/, '未找到已保存视图：{1}'],
+  [/^Invalid saved view in version snapshot\.$/, '版本快照中的已保存视图无效。'],
+  [/^Invalid saved view in sync snapshot\.$/, '同步快照中的已保存视图无效。'],
 
   // Sync errors and result messages.
   [/^Sync server returned an invalid encrypted snapshot\.$/, '同步服务器返回了无效的加密快照。'],

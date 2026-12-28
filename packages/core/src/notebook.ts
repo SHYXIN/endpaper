@@ -18,6 +18,7 @@ import {
 import { parseInlineQuery } from './inline-query.js';
 import { deriveComputedFields, isComputedField, type ComputedEntityInput } from './computed.js';
 import { parseMentions, renderMentions, type Backlink, type MentionRef, type OutgoingLink, type PageLinks } from './mentions.js';
+import { parseSavedView, validateSavedViewInput } from './saved-views.js';
 import {
   configureSync,
   disableSync,
@@ -75,6 +76,9 @@ import type {
   PruneRevisionsResult,
   RestoreVersionResult,
   RestoreVersionValue,
+  SavedView,
+  SavedViewImportResult,
+  SavedViewInput,
   SearchHit,
   StoredTrashEntry,
   SyncConfigInput,
@@ -159,6 +163,20 @@ interface DeletedTagValue {
   tag: TagSchema;
   blocks: Array<Record<string, unknown> & { id: string }>;
   entities: Array<{ id: string; tag: string; fields: Record<string, unknown> }>;
+  /** Views for this tag at delete time. Older payloads omit this field. */
+  savedViews?: SavedView[];
+}
+
+interface SavedViewRow {
+  id: string;
+  tag: string;
+  name: string;
+  kind: string;
+  filter: string;
+  sort_field: string;
+  sort_direction: string;
+  columns_json: string;
+  created_at: string;
 }
 
 interface TagMetaValue {
@@ -705,6 +723,7 @@ export class Notebook {
       .run(destination, sourceRow.icon, sourceRow.color, sourceRow.schema_json);
     this.db.prepare('UPDATE blocks SET tag = ? WHERE tag = ?').run(destination, source);
     this.db.prepare('UPDATE entities SET tag = ? WHERE tag = ?').run(destination, source);
+    this.db.prepare('UPDATE saved_views SET tag = ? WHERE tag = ?').run(destination, source);
     const queryRows = this.db
       .prepare("SELECT id, text FROM blocks WHERE kind = 'query' ORDER BY id")
       .all() as unknown as Array<{ id: string; text: string }>;
@@ -836,6 +855,7 @@ export class Notebook {
           tag: row.tag,
           fields: parseJson<Record<string, unknown>>(row.fields_json) ?? {},
         })),
+        savedViews: this.listSavedViews().filter((view) => view.tag === normalized),
       };
       this.insertOp({
         actor,
@@ -852,6 +872,177 @@ export class Notebook {
         { action: 'delete_tag', targetTable: 'tags', targetId: normalized, field: null, oldValue, newValue: null },
         'forward',
       );
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* saved views                                                         */
+  /* ------------------------------------------------------------------ */
+
+  private savedViewFromRow(row: SavedViewRow): SavedView | null {
+    return parseSavedView({
+      id: row.id,
+      tag: row.tag,
+      name: row.name,
+      kind: row.kind,
+      filter: row.filter,
+      sortField: row.sort_field,
+      sortDirection: row.sort_direction,
+      columns: parseJson<unknown>(row.columns_json),
+      createdAt: row.created_at,
+    });
+  }
+
+  private savedViewRow(id: string): SavedViewRow | undefined {
+    return this.db
+      .prepare(
+        'SELECT id, tag, name, kind, filter, sort_field, sort_direction, columns_json, created_at FROM saved_views WHERE id = ?',
+      )
+      .get(id) as unknown as SavedViewRow | undefined;
+  }
+
+  /** Validate one complete saved-view record and require its tag to exist. */
+  private insertSavedViewRecord(raw: unknown, replace = false, requireTag = true): SavedView {
+    const view = parseSavedView(raw);
+    if (!view) throw new Error('Invalid saved view.');
+    if (requireTag && !this.getTag(view.tag)) throw new Error(`Tag not found: #${view.tag}`);
+    const statement = replace
+      ? 'INSERT OR REPLACE INTO saved_views (id, tag, name, kind, filter, sort_field, sort_direction, columns_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      : 'INSERT INTO saved_views (id, tag, name, kind, filter, sort_field, sort_direction, columns_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)';
+    this.db
+      .prepare(statement)
+      .run(
+        view.id,
+        view.tag,
+        view.name,
+        view.kind,
+        view.filter,
+        view.sortField,
+        view.sortDirection,
+        JSON.stringify(view.columns),
+        view.createdAt,
+      );
+    return view;
+  }
+
+  private appendSavedViewCreate(view: SavedView, actor: Actor): void {
+    this.insertOp({
+      actor,
+      action: 'create_saved_view',
+      targetTable: 'saved_views',
+      targetId: view.id,
+      field: null,
+      oldValue: null,
+      newValue: view,
+      status: 'applied',
+      batchId: randomUUID(),
+    });
+    this.applyDirection(
+      {
+        action: 'create_saved_view',
+        targetTable: 'saved_views',
+        targetId: view.id,
+        field: null,
+        oldValue: null,
+        newValue: view,
+      },
+      'forward',
+    );
+  }
+
+  /** List saved views in deterministic creation order, with id as the tie-break. */
+  listSavedViews(): SavedView[] {
+    const rows = this.db
+      .prepare(
+        'SELECT id, tag, name, kind, filter, sort_field, sort_direction, columns_json, created_at FROM saved_views ORDER BY created_at, id',
+      )
+      .all() as unknown as SavedViewRow[];
+    const views: SavedView[] = [];
+    for (const row of rows) {
+      const view = this.savedViewFromRow(row);
+      if (view) views.push(view);
+    }
+    return views;
+  }
+
+  /**
+   * Create one saved view from a validated draft. Tag input is normalized and
+   * must already exist; the name is trimmed to 1..60 characters and duplicate
+   * names are allowed. Id and createdAt always come from core. One applied
+   * create_saved_view op carries the full record for undo, redo, and sync.
+   */
+  createSavedView(input: unknown, actor: Actor = HUMAN): SavedView {
+    return this.tx(() => {
+      const draft = validateSavedViewInput(input);
+      this.getTagOrThrow(draft.tag);
+      const view: SavedView = {
+        ...draft,
+        id: randomUUID(),
+        createdAt: new Date().toISOString(),
+      };
+      this.appendSavedViewCreate(view, actor);
+      return view;
+    });
+  }
+
+  /** Delete one saved view and log its full snapshot so undo and redo can restore it. */
+  deleteSavedView(id: unknown, actor: Actor = HUMAN): SavedView {
+    return this.tx(() => {
+      if (typeof id !== 'string' || !id.trim()) throw new Error('Saved view id is required');
+      const row = this.savedViewRow(id);
+      const view = row ? this.savedViewFromRow(row) : null;
+      if (!view) {
+        if (row) throw new Error('Invalid saved view.');
+        throw new Error(`Saved view not found: ${id}`);
+      }
+      this.insertOp({
+        actor,
+        action: 'delete_saved_view',
+        targetTable: 'saved_views',
+        targetId: view.id,
+        field: null,
+        oldValue: view,
+        newValue: null,
+        status: 'applied',
+        batchId: randomUUID(),
+      });
+      this.applyDirection(
+        {
+          action: 'delete_saved_view',
+          targetTable: 'saved_views',
+          targetId: view.id,
+          field: null,
+          oldValue: view,
+          newValue: null,
+        },
+        'forward',
+      );
+      return view;
+    });
+  }
+
+  /**
+   * Import legacy or profile-backed records. Valid records whose tag exists
+   * keep their original id and createdAt. Invalid records, unknown tags, and
+   * ids already in the notebook are skipped. Re-running is idempotent.
+   */
+  importSavedViews(raw: unknown, actor: Actor = HUMAN): SavedViewImportResult {
+    if (!Array.isArray(raw)) throw new Error('Saved views must be an array.');
+    return this.tx(() => {
+      const existingIds = new Set(this.listSavedViews().map((view) => view.id));
+      const imported: SavedView[] = [];
+      let skipped = 0;
+      for (const candidate of raw) {
+        const view = parseSavedView(candidate);
+        if (!view || !this.getTag(view.tag) || existingIds.has(view.id)) {
+          skipped += 1;
+          continue;
+        }
+        this.appendSavedViewCreate(view, actor);
+        existingIds.add(view.id);
+        imported.push(view);
+      }
+      return { imported, skipped };
     });
   }
 
@@ -2651,6 +2842,16 @@ export class Notebook {
         const restored = newValue as RestoreVersionValue | null;
         return `${actor} restored version "${truncate(String(restored?.versionName ?? row.target_id), 60)}"`;
       }
+      case 'create_saved_view': {
+        const view = (newValue ?? oldValue) as SavedView | null;
+        const tag = view?.tag ? ` for #${view.tag}` : '';
+        return `${actor} created saved view "${truncate(String(view?.name ?? row.target_id), 60)}"${tag}`;
+      }
+      case 'delete_saved_view': {
+        const view = (oldValue ?? newValue) as SavedView | null;
+        const tag = view?.tag ? ` for #${view.tag}` : '';
+        return `${actor} deleted saved view "${truncate(String(view?.name ?? row.target_id), 60)}"${tag}`;
+      }
       default:
         return `${actor} changed ${row.target_id}`;
     }
@@ -2955,6 +3156,7 @@ export class Notebook {
           const name = snapshot.tag.name;
           this.db.prepare('UPDATE blocks SET tag = NULL WHERE tag = ?').run(name);
           this.db.prepare('DELETE FROM entities WHERE tag = ?').run(name);
+          this.db.prepare('DELETE FROM saved_views WHERE tag = ?').run(name);
           this.db.prepare('DELETE FROM tags WHERE name = ?').run(name);
         } else {
           if (this.getTag(snapshot.tag.name)) throw new Error(`A tag named #${snapshot.tag.name} already exists`);
@@ -2973,6 +3175,11 @@ export class Notebook {
             this.db
               .prepare('INSERT OR REPLACE INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
               .run(entity.id, snapshot.tag.name, JSON.stringify(fields));
+          }
+          if (Array.isArray(snapshot.savedViews)) {
+            for (const savedView of snapshot.savedViews) {
+              this.insertSavedViewRecord(savedView, true);
+            }
           }
         }
         break;
@@ -3076,6 +3283,26 @@ export class Notebook {
             .run(comment.id, comment.pageId, comment.author, comment.body, comment.createdAt);
         } else {
           this.db.prepare('DELETE FROM comments WHERE id = ?').run(comment.id);
+        }
+        break;
+      }
+      case 'create_saved_view': {
+        if (direction === 'forward') {
+          const view = parseSavedView(op.newValue);
+          if (!view || view.id !== op.targetId) throw new Error('Invalid saved view.');
+          this.insertSavedViewRecord(view);
+        } else {
+          this.db.prepare('DELETE FROM saved_views WHERE id = ?').run(op.targetId);
+        }
+        break;
+      }
+      case 'delete_saved_view': {
+        if (direction === 'forward') {
+          this.db.prepare('DELETE FROM saved_views WHERE id = ?').run(op.targetId);
+        } else {
+          const view = parseSavedView(op.oldValue);
+          if (!view || view.id !== op.targetId) throw new Error('Invalid saved view.');
+          this.insertSavedViewRecord(view);
         }
         break;
       }
@@ -3392,7 +3619,8 @@ export class Notebook {
         Array.isArray(snapshot.blocks) &&
         Array.isArray(snapshot.entities) &&
         Array.isArray(snapshot.comments) &&
-        Array.isArray(snapshot.connections),
+        Array.isArray(snapshot.connections) &&
+        (snapshot.savedViews === undefined || Array.isArray(snapshot.savedViews)),
     );
   }
 
@@ -3435,6 +3663,7 @@ export class Notebook {
       entities: full.entities,
       comments: full.comments,
       connections: full.connections,
+      savedViews: full.savedViews ?? [],
     };
   }
 
@@ -3550,9 +3779,26 @@ export class Notebook {
     if (![tags, pages, blocks, entities, comments, connections].every((list) => Array.isArray(list))) {
       throw new Error('Invalid version snapshot');
     }
+    let savedViewsToRestore: SavedView[];
+    const preserveSavedViews = snapshot.savedViews === undefined;
+    if (preserveSavedViews) {
+      // Version records written before P3-07 do not carry saved views. Do not
+      // let restoring one erase views that now belong to the notebook.
+      savedViewsToRestore = this.listSavedViews();
+    } else {
+      if (!Array.isArray(snapshot.savedViews)) throw new Error('Invalid version snapshot');
+      const tagsInSnapshot = new Set(tags.map((tag) => tag?.name));
+      savedViewsToRestore = snapshot.savedViews.map((candidate) => {
+        const view = parseSavedView(candidate);
+        if (!view || !tagsInSnapshot.has(view.tag)) throw new Error('Invalid saved view in version snapshot.');
+        return view;
+      });
+    }
     // Tokens are device-local. Keep them for connection names that survive this replacement.
     const localTokens = this.localConnectionTokenHashes();
-    this.db.exec('DELETE FROM entities; DELETE FROM comments; DELETE FROM blocks; DELETE FROM tags; DELETE FROM connections;');
+    this.db.exec(
+      'DELETE FROM saved_views; DELETE FROM entities; DELETE FROM comments; DELETE FROM blocks; DELETE FROM tags; DELETE FROM connections;',
+    );
     const snapshotTags = new Map<string, TagSchema>();
     const insertTag = this.db.prepare('INSERT INTO tags (name, icon, color, schema_json) VALUES (?, ?, ?, ?)');
     for (const tag of tags as TagSchema[]) {
@@ -3637,6 +3883,9 @@ export class Notebook {
       const name = String(connection.name);
       insertConnection.run(name, String(connection.policy), String(connection.createdAt), localTokens.get(name) ?? null);
     }
+    for (const savedView of savedViewsToRestore) {
+      this.insertSavedViewRecord(savedView, false, !preserveSavedViews);
+    }
   }
 
   exportSyncSnapshot(notebookId: string): SyncSnapshotData {
@@ -3700,6 +3949,7 @@ export class Notebook {
       opLog,
       connections,
       comments: commentRows.map((row) => this.mapCommentRow(row)),
+      savedViews: this.listSavedViews(),
     };
   }
 
@@ -3710,6 +3960,7 @@ export class Notebook {
     if (snapshot.notebookId !== expectedNotebookId) throw new Error('Sync snapshot belongs to a different notebook id.');
     const { tags, pages, blocks, entities, opLog, connections } = snapshot;
     const comments = snapshot.comments ?? [];
+    const savedViews = snapshot.savedViews ?? [];
     if (
       !Array.isArray(tags) ||
       !Array.isArray(pages) ||
@@ -3717,7 +3968,8 @@ export class Notebook {
       !Array.isArray(entities) ||
       !Array.isArray(opLog) ||
       !Array.isArray(connections) ||
-      !Array.isArray(comments)
+      !Array.isArray(comments) ||
+      !Array.isArray(savedViews)
     ) {
       throw new Error('Sync snapshot is incomplete.');
     }
@@ -3726,7 +3978,7 @@ export class Notebook {
       // existing hash when a connection with the same name survives the import.
       const localTokens = this.localConnectionTokenHashes();
       this.db.exec(
-        'DELETE FROM entities; DELETE FROM blocks; DELETE FROM op_log; DELETE FROM connections; DELETE FROM tags; DELETE FROM comments;',
+        'DELETE FROM saved_views; DELETE FROM entities; DELETE FROM blocks; DELETE FROM op_log; DELETE FROM connections; DELETE FROM tags; DELETE FROM comments;',
       );
       const snapshotTags = new Map<string, TagSchema>();
       const insertTag = this.db.prepare('INSERT INTO tags (name, icon, color, schema_json) VALUES (?, ?, ?, ?)');
@@ -3822,6 +4074,11 @@ export class Notebook {
         }
         insertComment.run(comment.id, comment.pageId, comment.author, comment.body, comment.createdAt);
       }
+      for (const candidate of savedViews) {
+        const view = parseSavedView(candidate);
+        if (!view || !snapshotTags.has(view.tag)) throw new Error('Invalid saved view in sync snapshot.');
+        this.insertSavedViewRecord(view);
+      }
       return { revision: this.getRevision() };
     });
     // Replacing rows on this connection moves no revision when the imported
@@ -3870,6 +4127,7 @@ export class Notebook {
       connections: this.listConnections(),
       ops: this.listOps(100),
       comments: this.listComments(),
+      savedViews: this.listSavedViews(),
     };
   }
 
@@ -4236,6 +4494,7 @@ export class Notebook {
       blocksByPage,
       entities: this.listEntities({ limit: 100000 }),
       comments: this.listComments(),
+      savedViews: this.listSavedViews(),
     };
   }
 

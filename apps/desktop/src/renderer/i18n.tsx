@@ -177,7 +177,6 @@ const zh: Record<string, string> = {
   'Visible columns': '可见列',
   'Always shown': '始终显示',
   'Delete view {name}': '删除视图 {name}',
-  'Could not update saved views on this device.': '无法在此设备上更新已保存的视图。',
   'Enter a view name of 1 to {max} characters.': '请输入 1 到 {max} 个字符的视图名称。',
   'Bulk actions': '批量操作',
   Field: '字段',

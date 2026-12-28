@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { EntityRecord, TagSchema } from '@endpaper/core';
+import type { EntityRecord, SavedView, SavedViewInput, TagSchema } from '@endpaper/core';
 import { languageLocale, useI18n } from '../i18n';
 import type { SavedViewSnapshot } from '../savedViews';
 import { tagAppearance } from '../tagAppearance';
@@ -7,9 +7,11 @@ import { formatComputedValue, isComputedType, isNumericFieldType } from '../comp
 import { SavedViewsBar } from './SavedViewsBar';
 
 interface Props {
-  notebookPath: string;
   entities: EntityRecord[];
   schema: TagSchema;
+  savedViews: SavedView[];
+  onCreateSavedView: (draft: SavedViewInput) => Promise<SavedView>;
+  onDeleteSavedView: (id: string) => Promise<void>;
   entityLookup: Map<string, EntityRecord>;
   onOpenEntity: (entityId: string) => void;
   onOpenTagSettings: () => void;
@@ -23,7 +25,16 @@ function stars(value: unknown): string {
   return '★'.repeat(n) + '☆'.repeat(5 - n);
 }
 
-export function BoardView({ notebookPath, entities, schema, entityLookup, onOpenEntity, onOpenTagSettings }: Props) {
+export function BoardView({
+  entities,
+  schema,
+  savedViews,
+  onCreateSavedView,
+  onDeleteSavedView,
+  entityLookup,
+  onOpenEntity,
+  onOpenTagSettings,
+}: Props) {
   const { t, language } = useI18n();
   const [filter, setFilter] = useState('');
   const [sortField, setSortField] = useState('name');
@@ -199,9 +210,11 @@ export function BoardView({ notebookPath, entities, schema, entityLookup, onOpen
         </div>
       </div>
       <SavedViewsBar
-        notebookPath={notebookPath}
         schema={schema}
         fields={columnFields}
+        savedViews={savedViews}
+        onCreate={onCreateSavedView}
+        onDelete={onDeleteSavedView}
         kind="board"
         snapshot={snapshot}
         onApply={applySnapshot}

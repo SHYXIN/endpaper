@@ -13,6 +13,9 @@ import type {
   PageInfo,
   PageLinks,
   PruneRevisionsResult,
+  SavedView,
+  SavedViewImportResult,
+  SavedViewInput,
   SearchHit,
   SyncConfigInput,
   SyncConfigView,
@@ -134,6 +137,12 @@ const api = {
     ipcRenderer.invoke('endpaper:updateTagMeta', tagName, meta),
   deleteTag: (tagName: string): Promise<{ state: NotebookState }> =>
     ipcRenderer.invoke('endpaper:deleteTag', tagName),
+  createSavedView: (draft: SavedViewInput): Promise<{ state: NotebookState; view: SavedView }> =>
+    ipcRenderer.invoke('endpaper:createSavedView', draft),
+  deleteSavedView: (id: string): Promise<{ state: NotebookState; view: SavedView }> =>
+    ipcRenderer.invoke('endpaper:deleteSavedView', id),
+  importSavedViews: (views: unknown): Promise<{ state: NotebookState; result: SavedViewImportResult }> =>
+    ipcRenderer.invoke('endpaper:importSavedViews', views),
   getSyncConfig: (): Promise<SyncConfigView> => ipcRenderer.invoke('endpaper:getSyncConfig'),
   configureSync: (input: SyncConfigInput): Promise<{ config: SyncConfigView; state: NotebookState }> =>
     ipcRenderer.invoke('endpaper:configureSync', input),

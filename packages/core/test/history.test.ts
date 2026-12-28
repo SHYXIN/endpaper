@@ -29,8 +29,8 @@ function today() {
 }
 
 function contentOf(snapshot: SyncSnapshotData): string {
-  const { tags, pages, blocks, entities, comments, connections } = snapshot;
-  return JSON.stringify({ tags, pages, blocks, entities, comments, connections });
+  const { tags, pages, blocks, entities, comments, connections, savedViews } = snapshot;
+  return JSON.stringify({ tags, pages, blocks, entities, comments, connections, savedViews: savedViews ?? [] });
 }
 
 function content(): string {
@@ -442,6 +442,7 @@ describe('named versions and restore points', () => {
       'connections',
       'entities',
       'pages',
+      'savedViews',
       'tags',
     ]);
     const storedText = JSON.stringify(stored);

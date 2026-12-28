@@ -12,7 +12,7 @@ Endpaper releases are built by `.github/workflows/release.yml` on native GitHub 
 6. Push a new `v*` tag whose value matches the desktop version. The tag pipeline builds all three platforms, publishes a GitHub prerelease, and uploads workflow artifacts. A manual `workflow_dispatch` builds and uploads artifacts but does not publish unless `publish` is checked and the run is dispatched from the matching tag.
 7. Check the GitHub release contains the installers, blockmaps, and update metadata files: `latest.yml`, `latest-mac.yml`, and `latest-linux.yml`. Auto-update reads these assets from the latest GitHub release.
 
-No signing or notarization secret is embedded in the repository. With no secrets, the workflow is configured to build and upload unsigned artifacts. The Windows no-secret path was verified locally; the workflow and macOS path have not been run in CI.
+No signing or notarization secret is embedded in the repository. With no secrets, the workflow is configured to build and upload unsigned artifacts. The no-secret workflow ran on all three native runners in run 52305404091 and produced unsigned artifacts.
 
 ## Platform commands
 
@@ -51,7 +51,7 @@ Run `pnpm verify:signing -- --platform all --require-signing --require-notarizat
 
 Windows signing uses electron-builder's native signtool path with SHA-256 when a certificate is configured. No `publisherName` is hardcoded because the certificate subject is not known until signing credentials exist. With signing configured, electron-builder can write the certificate's publisher name into `app-update.yml`; electron-updater's Windows verification remains enabled (`verifyUpdateCodeSignature: true`). Without a certificate, the unsigned package has no publisher name and no meaningful signature check. Treat unsigned local builds as test builds only.
 
-macOS signing and notarization were not run. The configuration enables hardened runtime, uses the Electron entitlement set in `apps/desktop/build/entitlements.mac.plist`, and omits `notarize: false`, so electron-builder notarizes when the Apple credentials are present. With no Apple credentials it warns and skips notarization.
+macOS signing and notarization were not run. Unsigned macOS builds were produced in CI run 52305404091. The configuration enables hardened runtime, uses the Electron entitlement set in `apps/desktop/build/entitlements.mac.plist`, and omits `notarize: false`, so electron-builder notarizes when the Apple credentials are present. With no Apple credentials it warns and skips notarization.
 
 ## GitHub Actions
 
@@ -95,4 +95,13 @@ On this Windows host, the following were checked:
 - The real Electron updater test used a local generic `latest.yml` feed and reached `available`; the Download button was offered and the Install button stayed disabled.
 - macOS and Linux packages were not built on this host. Signed Windows artifacts and notarized macOS artifacts were not produced.
 
-The full installer automation was not run on this host because an existing Endpaper installation was detected. It is wired into the clean Windows CI runner.
+The full installer automation was not run on this host because an existing Endpaper installation was detected. It ran successfully on the clean Windows CI runner in run 52305404091.
+
+## CI run 52305404091 (2026-12-28)
+
+All three jobs succeeded via manual workflow_dispatch with publish=false. Artifacts were uploaded for Windows, macOS, and Linux.
+
+- Windows: Endpaper-Setup-0.2.0-alpha.1.exe, blockmap, and latest.yml built unsigned. The Verify Windows installer step passed: silent install to a unique temp path, installed-app and bundled-MCP smoke, silent uninstall, and removal check.
+- macOS: unsigned x64 and arm64 dmg and zip artifacts with blockmaps built on macos-latest.
+- Linux: unsigned x64 AppImage and deb artifacts built on ubuntu-latest.
+- No GitHub release was published. Windows signing credentials and Apple notarization credentials were absent, so artifacts are unsigned and a real update download/install is still unverified.

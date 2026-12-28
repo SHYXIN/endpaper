@@ -105,6 +105,30 @@ export interface Comment {
   createdAt: string;
 }
 
+export type SavedViewKind = 'table' | 'board';
+export type SavedViewDirection = 'asc' | 'desc';
+
+/** A named table or board view. Tags, fields, and connection identity never live in this record. */
+export interface SavedViewInput {
+  tag: string;
+  name: string;
+  kind: SavedViewKind;
+  filter: string;
+  sortField: string;
+  sortDirection: SavedViewDirection;
+  columns: string[];
+}
+
+export interface SavedView extends SavedViewInput {
+  id: string;
+  createdAt: string;
+}
+
+export interface SavedViewImportResult {
+  imported: SavedView[];
+  skipped: number;
+}
+
 export interface InlineQuerySpec {
   version: 1;
   tag: string;
@@ -212,7 +236,9 @@ export type OpAction =
   | 'bulk_set_tag'
   | 'bulk_delete_entities'
   | 'add_comment'
-  | 'restore_version';
+  | 'restore_version'
+  | 'create_saved_view'
+  | 'delete_saved_view';
 
 /** Old and new values of one bulk field op, keyed by entity id. */
 export interface BulkUpdateFieldValue {
@@ -293,6 +319,7 @@ export interface NotebookState {
   connections: ConnectionRecord[];
   ops: OpRecord[];
   comments: Comment[];
+  savedViews: SavedView[];
 }
 
 /**
@@ -395,6 +422,8 @@ export interface SyncSnapshotData {
   connections: ConnectionRecord[];
   /** Page-level comments. Older snapshots without this field import as []. */
   comments: Comment[];
+  /** Saved Table and Board views. Older snapshots without this field import as []. */
+  savedViews?: SavedView[];
 }
 
 export interface SyncConfigInput {
@@ -444,6 +473,11 @@ export interface VersionContentSnapshot {
   entities: Array<{ id: string; tag: string; fields: Record<string, unknown> }>;
   comments: Comment[];
   connections: ConnectionRecord[];
+  /**
+   * Saved views at the time of the version. Older version records omit this
+   * field; restoring one preserves the views that are currently stored.
+   */
+  savedViews?: SavedView[];
 }
 
 /** Stored locally in sync_state key `versions`. */

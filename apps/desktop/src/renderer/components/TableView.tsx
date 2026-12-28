@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { EntityRecord, FieldDef, TagSchema } from '@endpaper/core';
+import type { EntityRecord, FieldDef, SavedView, SavedViewInput, TagSchema } from '@endpaper/core';
 import { languageLocale, useI18n } from '../i18n';
 import type { SavedViewSnapshot } from '../savedViews';
 import { tagAppearance } from '../tagAppearance';
@@ -8,10 +8,12 @@ import { filterSortTableRows } from '../viewRows';
 import { SavedViewsBar } from './SavedViewsBar';
 
 interface Props {
-  notebookPath: string;
   entities: EntityRecord[];
   schema: TagSchema;
   tags: TagSchema[];
+  savedViews: SavedView[];
+  onCreateSavedView: (draft: SavedViewInput) => Promise<SavedView>;
+  onDeleteSavedView: (id: string) => Promise<void>;
   entityLookup: Map<string, EntityRecord>;
   onOpenEntity: (entityId: string) => void;
   onOpenTagSettings: () => void;
@@ -49,10 +51,12 @@ function defaultBulkValue(def: FieldDef | null): unknown {
 }
 
 export function TableView({
-  notebookPath,
   entities,
   schema,
   tags,
+  savedViews,
+  onCreateSavedView,
+  onDeleteSavedView,
   entityLookup,
   onOpenEntity,
   onOpenTagSettings,
@@ -307,9 +311,11 @@ export function TableView({
         </div>
       </div>
       <SavedViewsBar
-        notebookPath={notebookPath}
         schema={schema}
         fields={schema.fields}
+        savedViews={savedViews}
+        onCreate={onCreateSavedView}
+        onDelete={onDeleteSavedView}
         kind="table"
         snapshot={snapshot}
         onApply={applySnapshot}

@@ -9,6 +9,7 @@ export const README_ROWS: Array<[string, string]> = [
   ['connections', 'Agent connections allowed to use the MCP server. policy = approval (writes wait for review) or direct (writes apply immediately). token_hash is a local-only SHA-256 hash of the connection token and is never synced or exported.'],
   ['sync_state', 'Local-only sync settings (server URL, notebook id, token, derived key, base remote revision, last snapshot hash), the local-only page trash under trash.pages, and local-only named versions and restore points under versions. Never included in sync snapshots.'],
   ['comments', 'Page-level comments. id is a random UUID; page_id names the owning page; body is plain text; created_at is ISO time. Comments sync inside the encrypted snapshot.'],
+  ['saved_views', 'Saved Table and Board views. id is a UUID; tag names an existing tag; name is 1-60 characters; kind is table or board; filter, sort_field, sort_direction and columns_json describe the view; created_at is ISO time. Views sync inside encrypted snapshots and travel in JSON export.'],
 ];
 
 export function openDatabase(filePath: string): DatabaseSync {
@@ -94,6 +95,20 @@ export function migrate(db: DatabaseSync): void {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_comments_page ON comments(page_id, created_at, id);
+
+    CREATE TABLE IF NOT EXISTS saved_views (
+      id TEXT PRIMARY KEY,
+      tag TEXT NOT NULL CHECK (length(trim(tag)) > 0),
+      name TEXT NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 60),
+      kind TEXT NOT NULL CHECK (kind IN ('table', 'board')),
+      filter TEXT NOT NULL DEFAULT '',
+      sort_field TEXT NOT NULL CHECK (length(trim(sort_field)) > 0),
+      sort_direction TEXT NOT NULL CHECK (sort_direction IN ('asc', 'desc')),
+      columns_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_saved_views_tag ON saved_views(tag, kind, created_at, id);
+    CREATE INDEX IF NOT EXISTS idx_saved_views_created ON saved_views(created_at, id);
   `);
 
   const blockColumns = db.prepare('PRAGMA table_info(blocks)').all() as unknown as Array<{ name: string }>;

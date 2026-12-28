@@ -40,9 +40,9 @@ describe('scaffold: schema, readme table and seeded demo', () => {
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
       .all()
       .map((row) => (row as { name: string }).name);
-    expect(tables).toEqual(['blocks', 'comments', 'connections', 'entities', 'op_log', 'readme', 'sync_state', 'tags']);
+    expect(tables).toEqual(['blocks', 'comments', 'connections', 'entities', 'op_log', 'readme', 'saved_views', 'sync_state', 'tags']);
     const readme = raw.prepare('SELECT table_name FROM readme ORDER BY table_name').all().map((r) => (r as { table_name: string }).table_name);
-    expect(readme).toEqual(['blocks', 'comments', 'connections', 'entities', 'op_log', 'readme', 'sync_state', 'tags']);
+    expect(readme).toEqual(['blocks', 'comments', 'connections', 'entities', 'op_log', 'readme', 'saved_views', 'sync_state', 'tags']);
     const mode = raw.prepare('PRAGMA journal_mode').get() as { journal_mode: string };
     expect(String(mode.journal_mode).toLowerCase()).toBe('wal');
     raw.close();

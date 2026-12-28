@@ -346,10 +346,10 @@ try {
     const remote = await page.evaluate(() => performance.getEntriesByType('resource').map((r) => r.name).filter((name) => /^https?:/i.test(name)));
     expect(remote.length === 0, `expected no network resources, found ${remote.join(', ')}`);
     const tables = raw.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((row) => row.name);
-    expect(JSON.stringify(tables) === JSON.stringify(['blocks', 'comments', 'connections', 'entities', 'op_log', 'readme', 'sync_state', 'tags']), `unexpected tables ${tables.join(',')}`);
+    expect(JSON.stringify(tables) === JSON.stringify(['blocks', 'comments', 'connections', 'entities', 'op_log', 'readme', 'saved_views', 'sync_state', 'tags']), `unexpected tables ${tables.join(',')}`);
     const readmeCount = raw.prepare('SELECT COUNT(*) AS n FROM readme').get().n;
     const blocksNote = raw.prepare("SELECT description FROM readme WHERE table_name='blocks'").get().description;
-    expect(Number(readmeCount) === 8, `readme rows=${readmeCount}`);
+    expect(Number(readmeCount) === 9, `readme rows=${readmeCount}`);
     expect(blocksNote.includes('Every editable block'), 'blocks readme row missing');
     await shot('01-document.png');
     return { notebookPath, tables, readmeRows: Number(readmeCount) };
@@ -759,11 +759,16 @@ try {
     const storageKey = 'endpaper.savedViews';
     const viewBar = page.locator('[data-testid="view-bar"]');
     const savedViewButtons = viewBar.locator('[data-testid^="saved-view-"]');
-    const readStore = async () => {
+    const viewsForPath = async () => nb.listSavedViews();
+    const storedPaths = async () => {
       const stored = await page.evaluate((key) => window.localStorage.getItem(key), storageKey);
-      return stored ? JSON.parse(stored) : {};
+      if (!stored) return {};
+      try {
+        return JSON.parse(stored);
+      } catch {
+        return null;
+      }
     };
-    const viewsForPath = async () => (await readStore())[notebookPath] ?? [];
     const headerKeys = () =>
       page
         .locator('#bookTable thead th button')
@@ -880,8 +885,11 @@ try {
         !Number.isNaN(Date.parse(viewA.createdAt)),
       `unexpected first SavedView shape: ${JSON.stringify(viewA)}`,
     );
-    const beforeSecond = await readStore();
-    expect(Object.prototype.hasOwnProperty.call(beforeSecond, notebookPath), 'saved views should be stored under the notebook path');
+    const beforeSecond = await storedPaths();
+    expect(
+      beforeSecond === null || !Object.prototype.hasOwnProperty.call(beforeSecond, notebookPath),
+      'saved views should not be written to localStorage as notebook persistence',
+    );
     await waitFor(
       async () => (await page.locator(`[data-testid="saved-view-${viewA.id}"]`).getAttribute('aria-pressed')) === 'true',
       'the newly saved table view should be highlighted',
@@ -1060,12 +1068,17 @@ try {
     await page.setViewportSize(originalViewport);
     await waitFor(async () => (await page.evaluate(() => window.innerWidth)) === originalViewport.width, 'window did not return to its original width after board layout checks');
 
-    // Bad records in the same notebook path are ignored without losing valid views.
-    const storeWithBadRecords = await readStore();
-    const validRecords = storeWithBadRecords[notebookPath];
-    expect(Array.isArray(validRecords) && validRecords.length === 3, 'expected 2 table views and 1 board view before invalid-record test');
-    storeWithBadRecords[notebookPath] = [
-      ...validRecords,
+    // The old profile store is no longer a persistence source. Invalid legacy
+    // records and malformed JSON must leave the SQLite-backed views intact.
+    const storeWithBadRecords = await storedPaths();
+    const validRecords = await viewsForPath();
+    expect(validRecords.length === 3, 'expected 2 table views and 1 board view before invalid-record test');
+    const legacyStore =
+      storeWithBadRecords && typeof storeWithBadRecords === 'object' && !Array.isArray(storeWithBadRecords)
+        ? { ...storeWithBadRecords }
+        : {};
+    legacyStore[notebookPath] = [
+      ...JSON.parse(JSON.stringify(validRecords)),
       null,
       { ...validRecords[0], id: 'bad-kind', kind: 'calendar' },
       { ...validRecords[0], id: 'bad-name', name: 42 },
@@ -1074,7 +1087,7 @@ try {
     ];
     await page.evaluate(
       ({ key, payload }) => window.localStorage.setItem(key, payload),
-      { key: storageKey, payload: JSON.stringify(storeWithBadRecords) },
+      { key: storageKey, payload: JSON.stringify(legacyStore) },
     );
     await page.reload();
     await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
@@ -1082,7 +1095,7 @@ try {
 
     await page.locator('[data-testid="side-tag-book"]').click();
     await page.waitForSelector('[data-testid="table-view"]');
-    await waitFor(async () => (await savedViewButtons.count()) === 2, 'valid table views did not survive reload with bad stored records');
+    await waitFor(async () => (await savedViewButtons.count()) === 2, 'valid table views did not survive reload with bad legacy profile records');
     expect((await page.locator('[data-testid="table-filter"]').inputValue()) === '', 'a saved view auto-applied on reload');
     await waitFor(async () => (await rowIds()).length === 4, 'table did not start unfiltered after reload');
     expect(
@@ -1121,6 +1134,10 @@ try {
       'reloaded board view did not highlight as active',
     );
 
+    // Remove the injected legacy entry so the deleted core rows cannot be
+    // re-imported by the one-time migration on a later reload.
+    await page.evaluate((key) => window.localStorage.removeItem(key), storageKey);
+
     // Delete one table view, then prove the deletion survives another reload while the other views remain.
     await page.locator('[data-testid="view-table"]').click();
     await page.waitForSelector('[data-testid="table-view"]');
@@ -1134,7 +1151,7 @@ try {
       storedViews.filter((view) => view.kind === 'table').length === 1 &&
         storedViews.filter((view) => view.kind === 'table')[0]?.id === viewA.id &&
         storedViews.some((view) => view.kind === 'board' && view.id === boardView.id),
-      'deleted table view was not removed from localStorage while preserving the other views',
+      'deleted table view was not removed from SQLite while preserving the other views',
     );
 
     await page.reload();
@@ -1156,15 +1173,27 @@ try {
     await waitFor(async () => (await savedViewButtons.count()) === 1, 'board view did not survive deletion of a table view');
     expect((await page.locator(`[data-testid="saved-view-${boardView.id}"]`).count()) === 1, 'deleting a table view removed the board view');
 
-    // Invalid JSON is ignored too: the table still renders with an empty saved-view list.
+    // Delete the remaining core views through the UI so later checks start
+    // without profile-scoped rows, then prove the empty list survives reload.
+    await page.locator('[data-testid="view-table"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await page.locator(`[data-testid="view-delete-${viewA.id}"]`).click();
+    await waitFor(async () => (await savedViewButtons.count()) === 0, 'deleting the surviving table view failed');
+    await page.locator('[data-testid="view-board"]').click();
+    await page.waitForSelector('[data-testid="board-view"]');
+    await page.locator(`[data-testid="view-delete-${boardView.id}"]`).click();
+    await waitFor(async () => (await savedViewButtons.count()) === 0, 'deleting the surviving board view failed');
+    await waitFor(async () => (await viewsForPath()).length === 0, 'saved views remained in SQLite after UI deletion');
+
+    // Invalid legacy JSON is harmless. The notebook views still render from SQLite.
     await page.evaluate((key) => window.localStorage.setItem(key, '{not valid json'), storageKey);
     await page.reload();
     await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
     await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'invalid JSON reload did not return to page-today in document view');
     await page.locator('[data-testid="side-tag-book"]').click();
     await page.waitForSelector('[data-testid="table-view"]');
-    await waitFor(async () => (await rowIds()).length === 4, 'table did not render after bad localStorage JSON');
-    expect((await savedViewButtons.count()) === 0, 'bad localStorage JSON should produce an empty view list');
+    await waitFor(async () => (await rowIds()).length === 4, 'table did not render after bad legacy localStorage JSON');
+    expect((await savedViewButtons.count()) === 0, 'bad legacy localStorage JSON should not change the empty SQLite view list');
     expect((await page.locator('[data-testid="table-filter"]').inputValue()) === '', 'bad localStorage JSON should leave the table at its default filter');
 
     await page.evaluate((key) => window.localStorage.removeItem(key), storageKey);
@@ -1182,7 +1211,8 @@ try {
       boardSort: 'rating desc',
       reloads: 3,
       deleted: viewB.name,
-      invalidRecordsIgnored: true,
+      sqliteBacked: true,
+      legacyRecordsIgnored: true,
       invalidJsonIgnored: true,
       layoutWidths: [1024, 1440],
     };
@@ -2846,12 +2876,7 @@ try {
     await page.locator('[data-testid="side-tag-idea"]').click();
     await page.waitForSelector('[data-testid="table-view"]');
     await waitFor(async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === '#idea', 'sidebar #idea did not open its table');
-    const storageKey = 'endpaper.savedViews';
-    const readViews = async () => {
-      const stored = await page.evaluate((key) => window.localStorage.getItem(key), storageKey);
-      const all = stored ? JSON.parse(stored) : {};
-      return all[notebookPath] ?? [];
-    };
+    const readViews = async () => nb.listSavedViews();
     await page.locator('[data-testid="save-view-open"]').click();
     await page.locator('[data-testid="view-name-input"]').fill('Ideas default');
     await page.locator('[data-testid="view-save-submit"]').click();
@@ -2969,7 +2994,7 @@ try {
       `rename lost entity fields: ${JSON.stringify(entityAfterRename.fields)}`,
     );
     expect(raw.prepare('SELECT tag, text FROM blocks WHERE id = ?').get(ideaId)?.tag === 'spark', 'blocks.tag was not renamed');
-    for (const table of ['tags', 'blocks', 'entities']) {
+    for (const table of ['tags', 'blocks', 'entities', 'saved_views']) {
       const column = table === 'tags' ? 'name' : 'tag';
       const count = raw.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${column} = 'idea'`).get();
       expect(Number(count.n) === 0, `${table} still contains the old tag name`);
@@ -3125,6 +3150,14 @@ try {
     await waitFor(async () => (await page.locator(`[data-testid="table-${ideaId}-status"]`).count()) === 1, 'restored table row is missing');
     expect((await page.locator(`[data-testid="table-${ideaId}-status"]`).inputValue()) === 'Done', 'restored table field value mismatch');
     expect((await page.locator('[data-testid="tag-header-icon"]').getAttribute('data-icon')) === 'star', 'restored tag header icon mismatch');
+    expect(
+      (await readViews()).some((view) => view.id === ideaView.id && view.tag === 'spark' && view.name === 'Ideas default'),
+      'undo of delete_tag did not restore the saved view for the tag',
+    );
+    await waitFor(
+      async () => (await page.locator(`[data-testid="saved-view-${ideaView.id}"]`).count()) === 1,
+      'undo of delete_tag did not restore the saved view button',
+    );
     await shot('05g-tag-restored.png');
     await page.locator('[data-testid="page-page-today"]').click();
     await waitFor(async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'tag management check did not return to page-today');
@@ -5516,9 +5549,14 @@ try {
     const today = json.pages.find((p) => p.id === 'page-today');
     expect(today && today.blocks.some((b) => b.text === 'Dune Messiah'), 'json missing agent-created entity block');
     expect(Array.isArray(json.opLog) && json.opLog.length > 0, 'json missing opLog');
+    expect(
+      Array.isArray(json.savedViews) &&
+        json.savedViews.some((view) => view.name === 'Ideas default' && view.tag === 'spark'),
+      'json export missing savedViews',
+    );
     expect(existsSync(jsonPath), 'json export missing');
     const readmeRows = raw.prepare('SELECT table_name, description FROM readme ORDER BY table_name').all();
-    expect(readmeRows.length === 8, 'readme table incomplete');
+    expect(readmeRows.length === 9, 'readme table incomplete');
     const exportedDir = path.dirname(mdPath);
     expect(exportedDir.includes('Exports'), `exports not under Exports directory: ${exportedDir}`);
     return { mdPath, jsonPath, mdLines: md.split('\n').length, jsonEntities: json.entities.length };
@@ -8641,8 +8679,9 @@ try {
       today: JSON.stringify(nb.getPage('page-today')),
       revision: nb.getRevision(),
     };
-    const savedViewsBefore = await page.evaluate(() => window.localStorage.getItem('endpaper.savedViews'));
+    const savedViewsBefore = JSON.stringify(nb.listSavedViews());
     const timings = {};
+    let revisionAfterViewCleanup = 0;
     expect(
       (await page.locator(`[data-testid="side-tag-${SCALE_TAG}"]`).count()) === 0,
       'the temporary scale tag should not exist before criterion 38',
@@ -8795,15 +8834,8 @@ try {
         async () => (await page.locator('[data-testid^="saved-view-"]').count()) === 1,
         'the scale saved view was not created',
       );
-      const storedViews = await page.evaluate(
-        ({ key, notebook }) => {
-          const stored = window.localStorage.getItem(key);
-          return stored ? JSON.parse(stored)[notebook] ?? [] : [];
-        },
-        { key: 'endpaper.savedViews', notebook: notebookPath },
-      );
-      const scaleView = storedViews.find((view) => view.tag === SCALE_TAG && view.kind === 'table');
-      expect(Boolean(scaleView), 'the scale saved view should be stored under the notebook path');
+      const scaleView = nb.listSavedViews().find((view) => view.tag === SCALE_TAG && view.kind === 'table');
+      expect(Boolean(scaleView), 'the scale saved view should be stored in the saved_views table');
       expect(
         scaleView.filter === 'Doing' && scaleView.sortField === 'score' && scaleView.sortDirection === 'desc',
         `unexpected scale saved view: ${JSON.stringify(scaleView)}`,
@@ -8971,13 +9003,8 @@ try {
         async () => (await page.locator('[data-testid^="saved-view-"]').count()) === 0,
         'deleting the scale saved view failed',
       );
-      await page.evaluate(
-        ({ key, value }) => {
-          if (value === null) window.localStorage.removeItem(key);
-          else window.localStorage.setItem(key, value);
-        },
-        { key: 'endpaper.savedViews', value: savedViewsBefore },
-      );
+      revisionAfterViewCleanup = nb.getRevision();
+      expect(revisionAfterViewCleanup > baseline.revision, 'saving and deleting the scale view should append two notebook ops');
       raw.exec('BEGIN IMMEDIATE');
       try {
         raw.prepare("DELETE FROM entities WHERE id LIKE 'scale-e2e-%' OR id LIKE 'archive-e2e-%'").run();
@@ -9002,7 +9029,11 @@ try {
         'cleanup did not restore the baseline entities',
       );
       expect(JSON.stringify(nb.getPage('page-today')) === baseline.today, 'cleanup did not restore page-today');
-      expect(nb.getRevision() === baseline.revision, 'raw dataset cleanup should not append op_log rows');
+      expect(
+        nb.getRevision() === revisionAfterViewCleanup,
+        'raw dataset cleanup should not append op_log rows after the view delete',
+      );
+      expect(JSON.stringify(nb.listSavedViews()) === savedViewsBefore, 'cleanup did not restore the baseline saved views');
       await page.locator('[data-testid="view-doc"]').click();
       await page.waitForSelector('[data-testid="document-view"]');
       await waitFor(
@@ -9038,7 +9069,7 @@ try {
         budgetMs: BUDGET_MS,
         search: { hit: 'needle-marker-e2e-1500 -> 1 hit', miss: 'no matches' },
         savedView: { name: 'Scale Doing Desc', filter: 'Doing', sort: 'score desc', fullSetCount: 667, firstRow: 'scale-e2e-0199' },
-        cleanup: 'saved view deleted, localStorage restored, raw rows removed, baseline tags/pages/entities/page-today compared equal, no op_log rows added',
+        cleanup: 'saved view deleted from SQLite, raw rows removed, baseline tags/pages/entities/page-today/saved views compared equal, raw cleanup added no op_log rows',
         noReload: true,
       };
     } finally {
@@ -9049,13 +9080,9 @@ try {
         raw.prepare('DELETE FROM tags WHERE name IN (?, ?)').run(SCALE_TAG, ARCHIVE_TAG);
       } catch {}
       try {
-        await page.evaluate(
-          ({ key, value }) => {
-            if (value === null) window.localStorage.removeItem(key);
-            else window.localStorage.setItem(key, value);
-          },
-          { key: 'endpaper.savedViews', value: savedViewsBefore },
-        );
+        for (const view of nb.listSavedViews().filter((candidate) => candidate.tag === SCALE_TAG)) {
+          nb.deleteSavedView(view.id);
+        }
       } catch {}
     }
   });
@@ -9208,6 +9235,611 @@ try {
         }
       } catch {}
     }
+  });
+
+  await step('criterion 40: saved views persist in SQLite, export as JSON, migrate once, follow tag changes, and sync encrypted with deletion', async () => {
+    const suffix = Date.now().toString(36);
+    const tempTag = `p307tag${suffix}`;
+    const renamedTag = `${tempTag}renamed`;
+    const viewName = `P307View${suffix}`;
+    const legacyId = `legacy-p307-${suffix}`;
+    const legacyName = `LegacyP307View${suffix}`;
+    const otherNotebookPath = path.join(tmp, 'OtherProfileNotebook.sqlite');
+    const otherLegacyViews = [{ id: `other-profile-${suffix}`, name: 'Other profile view' }];
+    const legacyStorageKey = 'endpaper.savedViews';
+    const syncKeys = [
+      'serverUrl',
+      'notebookId',
+      'token',
+      'key',
+      'deviceId',
+      'autoSync',
+      'baseRemoteRevision',
+      'baseLocalHash',
+      'baseSnapshot',
+      'lastSyncedAt',
+    ];
+    const baseline = {
+      views: nb.listSavedViews(),
+      tags: JSON.stringify(nb.listTags()),
+      pages: JSON.stringify(nb.listPages()),
+      entities: JSON.stringify(nb.listEntities({ limit: 100000 })),
+      today: JSON.stringify(nb.getPage('page-today')),
+      trash: JSON.stringify(nb.listTrash()),
+      syncState: nb.getSyncStateValues(),
+      legacyStore: await page.evaluate((key) => window.localStorage.getItem(key), legacyStorageKey),
+    };
+    const restoreSyncState = () => {
+      const restore = {};
+      for (const key of syncKeys) restore[key] = baseline.syncState[key] ?? null;
+      nb.setSyncStateValues(restore);
+    };
+    const tempBlockIds = [`p307-${suffix}-alpha`, `p307-${suffix}-beta`, `p307-${suffix}-gamma`];
+    let tempPageId = null;
+    let primaryViewId = null;
+    let server = null;
+    let deviceB = null;
+    let syncEvidence = null;
+    let renameOpId = null;
+    let deleteOpId = null;
+    try {
+      nb.ensureTag(tempTag);
+      nb.updateTagSchema(tempTag, [
+        { key: 'status', label: 'Status', type: 'choice', options: ['Open', 'Done'] },
+        { key: 'score', label: 'Score', type: 'number', default: 0 },
+      ]);
+      const tempPage = nb.createPage(`Portable P307 page ${suffix}`);
+      tempPageId = tempPage.id;
+      nb.savePage(tempPage.id, [
+        { id: tempBlockIds[0], kind: 'bullet', text: `Alpha ${suffix}`, tag: tempTag, depth: 0 },
+        { id: tempBlockIds[1], kind: 'bullet', text: `Beta ${suffix}`, tag: tempTag, depth: 0 },
+        { id: tempBlockIds[2], kind: 'bullet', text: `Gamma ${suffix}`, tag: tempTag, depth: 0 },
+      ]);
+      nb.updateEntityFields(tempBlockIds[0], { status: 'Open', score: 1 });
+      nb.updateEntityFields(tempBlockIds[1], { status: 'Done', score: 3 });
+      nb.updateEntityFields(tempBlockIds[2], { status: 'Open', score: 2 });
+
+      await waitFor(
+        async () => (await page.locator(`[data-testid="side-tag-${tempTag}"]`).count()) === 1,
+        'the open app did not pick up the temporary saved-view tag',
+        12000,
+      );
+      await page.locator(`[data-testid="side-tag-${tempTag}"]`).click();
+      await page.waitForSelector('[data-testid="table-view"]');
+      await waitFor(
+        async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === `#${tempTag}`,
+        'the temporary saved-view table did not open',
+      );
+      await waitFor(
+        async () => (await page.locator('#bookTable tbody tr').count()) === 3,
+        'the temporary table should show its three entities',
+      );
+
+      const tableFilter = page.locator('[data-testid="table-filter"]');
+      await tableFilter.fill(`Alpha ${suffix}`);
+      await waitFor(
+        async () => (await page.locator('#bookTable tbody tr').count()) === 1,
+        'the temporary table filter did not narrow to one row',
+      );
+      const scoreHeader = page.locator('th:has([data-testid="sort-score"])');
+      await page.locator('[data-testid="sort-score"]').click();
+      await waitFor(
+        async () => (await scoreHeader.getAttribute('aria-sort')) === 'ascending',
+        'the temporary table Score sort did not start ascending',
+      );
+      await page.locator('[data-testid="sort-score"]').click();
+      await waitFor(
+        async () => (await scoreHeader.getAttribute('aria-sort')) === 'descending',
+        'the temporary table Score sort did not become descending',
+      );
+      const columnsMenu = page.locator('details.columns-menu');
+      if (!(await columnsMenu.evaluate((element) => element.open))) {
+        await page.locator('[data-testid="columns-toggle"]').click();
+      }
+      await page.locator('[data-testid="column-checkbox-status"]').uncheck();
+      if (await columnsMenu.evaluate((element) => element.open)) {
+        await page.locator('[data-testid="columns-toggle"]').click();
+      }
+      await waitFor(
+        async () => (await page.locator('[data-testid="sort-status"]').count()) === 0,
+        'hiding Status did not hide its temporary table column',
+      );
+
+      await page.locator('[data-testid="save-view-open"]').click();
+      await page.locator('[data-testid="view-name-input"]').fill(viewName);
+      await page.locator('[data-testid="view-save-submit"]').click();
+      await waitFor(
+        async () => (await page.locator('[data-testid="view-name-input"]').count()) === 0,
+        'saving the temporary view did not close the form',
+      );
+      const primaryView = await waitFor(
+        () => nb.listSavedViews().find((view) => view.tag === tempTag && view.name === viewName),
+        'the saved view did not reach the saved_views table',
+      );
+      primaryViewId = primaryView.id;
+      expect(
+        primaryView.kind === 'table' &&
+          primaryView.filter === `Alpha ${suffix}` &&
+          primaryView.sortField === 'score' &&
+          primaryView.sortDirection === 'desc' &&
+          JSON.stringify(primaryView.columns) === JSON.stringify(['name', 'score']) &&
+          !Number.isNaN(Date.parse(primaryView.createdAt)),
+        `unexpected SQLite saved view: ${JSON.stringify(primaryView)}`,
+      );
+      const appStateAfterSave = await page.evaluate(() => window.endpaper.getState());
+      expect(
+        appStateAfterSave.savedViews.some((view) => view.id === primaryView.id),
+        'the real renderer NotebookState did not include the saved view',
+      );
+      const createOpRow = raw
+        .prepare("SELECT id FROM op_log WHERE action = 'create_saved_view' AND target_id = ?")
+        .get(primaryView.id);
+      expect(Boolean(createOpRow), 'create_saved_view op missing');
+      const createOp = nb.getOp(createOpRow.id);
+      expect(
+        createOp?.targetTable === 'saved_views' && createOp.newValue?.id === primaryView.id,
+        `unexpected create_saved_view op: ${JSON.stringify(createOp)}`,
+      );
+      const profileAfterCreate = await page.evaluate(
+        (key) => window.localStorage.getItem(key),
+        legacyStorageKey,
+      );
+      expect(
+        profileAfterCreate === null || !profileAfterCreate.includes(viewName),
+        'the saved view was still written to localStorage as its persistence',
+      );
+      expect(
+        (await page.locator(`[data-testid="saved-view-${primaryView.id}"]`).getAttribute('aria-pressed')) === 'true',
+        'the new SQLite-backed view did not highlight in the real app',
+      );
+
+      // Reload: list and view content come back from the notebook file, not a profile store.
+      await page.reload();
+      await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+      await waitFor(
+        async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+        'the saved-view reload did not return to page-today',
+      );
+      await page.locator(`[data-testid="side-tag-${tempTag}"]`).click();
+      await page.waitForSelector('[data-testid="table-view"]');
+      await waitFor(
+        async () => (await page.locator(`[data-testid="saved-view-${primaryView.id}"]`).count()) === 1,
+        'the SQLite-backed saved view did not survive reload',
+      );
+      expect(
+        (await page.locator(`[data-testid="saved-view-${primaryView.id}"]`).getAttribute('aria-pressed')) === 'false',
+        'a saved view should not auto-apply after reload',
+      );
+      await page.locator(`[data-testid="saved-view-${primaryView.id}"]`).click();
+      await waitFor(
+        async () => (await tableFilter.inputValue()) === `Alpha ${suffix}`,
+        'the reloaded saved view did not restore its filter',
+      );
+      await waitFor(
+        async () => (await scoreHeader.getAttribute('aria-sort')) === 'descending',
+        'the reloaded saved view did not restore its Score sort',
+      );
+      expect(
+        (await page.locator('#bookTable tbody tr').count()) === 1 &&
+          (await page.locator('#bookTable tbody tr').first().getAttribute('data-entity-id')) === tempBlockIds[0] &&
+          (await page.locator('[data-testid="sort-status"]').count()) === 0,
+        'the reloaded saved view did not restore its rows and visible columns',
+      );
+
+      // Real Export MD + JSON includes camelCase savedViews and omits names from Markdown.
+      await page.locator('[data-testid="export-button"]').click();
+      const exportToast = await waitFor(async () => {
+        const text = (await page.locator('[data-testid="toast"]').textContent()) ?? '';
+        return text.includes('Exported Markdown and JSON') ? text : null;
+      }, 'the real Export button did not report success');
+      const exportLines = exportToast.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      const exportJsonPath = exportLines.find((line) => line.endsWith('.json'));
+      const exportMarkdownPath = exportLines.find((line) => line.endsWith('.md'));
+      expect(Boolean(exportJsonPath && exportMarkdownPath), `export toast did not name both files: ${exportToast}`);
+      const exportedNotebook = JSON.parse(readFileSync(exportJsonPath, 'utf8'));
+      expect(
+        Array.isArray(exportedNotebook.savedViews) &&
+          exportedNotebook.savedViews.some(
+            (view) => view.id === primaryView.id && view.name === viewName && view.tag === tempTag,
+          ),
+        'JSON export did not include the saved view in its camelCase shape',
+      );
+      expect(
+        !readFileSync(exportMarkdownPath, 'utf8').includes(viewName),
+        'Markdown export should omit saved views',
+      );
+
+      // Legacy profile data for this path migrates once. Invalid and orphan
+      // records are skipped. Only this path's entry is removed; another
+      // notebook's legacy entry stays untouched.
+      const legacyRecord = {
+        id: legacyId,
+        tag: tempTag,
+        name: legacyName,
+        kind: 'table',
+        filter: `Gamma ${suffix}`,
+        sortField: ' name ',
+        sortDirection: 'asc',
+        columns: ['status', 'score'],
+        createdAt: '2024-02-03T04:05:06.000Z',
+      };
+      const legacyBadKindId = `legacy-bad-kind-${suffix}`;
+      const legacyBadTagId = `legacy-bad-tag-${suffix}`;
+      const legacyStore = {
+        [notebookPath]: [
+          legacyRecord,
+          null,
+          { ...legacyRecord, id: legacyBadKindId, kind: 'calendar' },
+          { ...legacyRecord, id: legacyBadTagId, name: 'No such tag', tag: `missing${suffix}` },
+        ],
+        [otherNotebookPath]: otherLegacyViews,
+      };
+      await page.evaluate(
+        ({ key, payload }) => window.localStorage.setItem(key, payload),
+        { key: legacyStorageKey, payload: JSON.stringify(legacyStore) },
+      );
+      await page.reload();
+      await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+      const migratedView = await waitFor(
+        () => nb.listSavedViews().find((view) => view.id === legacyId),
+        'the legacy profile view was not migrated into the notebook',
+        12000,
+      );
+      expect(
+        migratedView.tag === tempTag &&
+          migratedView.name === legacyName &&
+          migratedView.filter === `Gamma ${suffix}` &&
+          migratedView.sortField === 'name' &&
+          JSON.stringify(migratedView.columns) === JSON.stringify(['name', 'status', 'score']) &&
+          migratedView.createdAt === legacyRecord.createdAt,
+        `legacy migration did not preserve and normalize the view: ${JSON.stringify(migratedView)}`,
+      );
+      expect(
+        !nb.listSavedViews().some((view) => view.id === legacyBadKindId || view.id === legacyBadTagId),
+        'invalid or orphan legacy views were imported',
+      );
+      expect(
+        Number(
+          raw.prepare("SELECT COUNT(*) AS n FROM op_log WHERE action = 'create_saved_view' AND target_id = ?").get(legacyId).n,
+        ) === 1,
+        'legacy migration did not append exactly one create_saved_view op',
+      );
+      await waitFor(async () => {
+        const rawStore = await page.evaluate((key) => window.localStorage.getItem(key), legacyStorageKey);
+        if (rawStore === null) return false;
+        const parsed = JSON.parse(rawStore);
+        return (
+          !Object.prototype.hasOwnProperty.call(parsed, notebookPath) &&
+          JSON.stringify(parsed[otherNotebookPath]) === JSON.stringify(otherLegacyViews)
+        );
+      }, 'legacy cleanup should remove only the migrated notebook path and keep other profile entries');
+      await waitFor(
+        async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+        'the migration reload did not return to page-today',
+      );
+      await page.locator(`[data-testid="side-tag-${tempTag}"]`).click();
+      await page.waitForSelector('[data-testid="table-view"]');
+      await waitFor(
+        async () => (await page.locator(`[data-testid="saved-view-${legacyId}"]`).count()) === 1,
+        'the migrated view did not appear in the real table view bar',
+      );
+      await page.locator(`[data-testid="saved-view-${legacyId}"]`).click();
+      await waitFor(
+        async () => (await tableFilter.inputValue()) === `Gamma ${suffix}`,
+        'the migrated view did not apply its filter',
+      );
+      await waitFor(
+        async () => (await page.locator('#bookTable tbody tr').count()) === 1,
+        'the migrated view did not apply its rows',
+      );
+
+      // A second reload must not create the migrated view again.
+      await page.reload();
+      await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+      await waitFor(
+        async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+        'the migration idempotence reload did not return to page-today',
+      );
+      expect(
+        nb.listSavedViews().filter((view) => view.id === legacyId).length === 1 &&
+          Number(
+            raw.prepare("SELECT COUNT(*) AS n FROM op_log WHERE action = 'create_saved_view' AND target_id = ?").get(legacyId).n,
+          ) === 1,
+        'legacy migration ran twice or duplicated the migrated view',
+      );
+      const afterSecondMigrationReload = await page.evaluate(
+        (key) => window.localStorage.getItem(key),
+        legacyStorageKey,
+      );
+      expect(
+        afterSecondMigrationReload !== null &&
+          !afterSecondMigrationReload.includes(notebookPath) &&
+          afterSecondMigrationReload.includes('Other profile view'),
+        'legacy cleanup did not stay limited to the migrated path after reload',
+      );
+
+      // Tag rename and delete update or remove SQLite views; History undo of
+      // delete_tag restores the tag and the exact saved views.
+      await page.locator(`[data-testid="side-tag-${tempTag}"]`).click();
+      await page.waitForSelector('[data-testid="table-view"]');
+      await page.locator('[data-testid="tag-settings-button"]').click();
+      await page.waitForSelector('[data-testid="tag-settings-dialog"]');
+      const tagDialog = page.locator('[data-testid="tag-settings-dialog"]');
+      await page.locator('[data-testid="tag-name-input"]').fill(renamedTag);
+      await page.locator('[data-testid="tag-rename-button"]').click();
+      await waitFor(
+        () => nb.getTag(renamedTag) !== null && nb.getTag(tempTag) === null,
+        'renaming the temporary tag did not persist',
+      );
+      expect(
+        nb.listSavedViews()
+          .filter((view) => view.id === primaryViewId || view.id === legacyId)
+          .every((view) => view.tag === renamedTag),
+        'renaming the tag did not move both SQLite saved views to the new name',
+      );
+      const renameRow = raw
+        .prepare("SELECT id FROM op_log WHERE action = 'rename_tag' AND target_id = ? ORDER BY id DESC LIMIT 1")
+        .get(tempTag);
+      expect(Boolean(renameRow), 'rename_tag op missing for the saved-view tag');
+      renameOpId = renameRow.id;
+      await waitFor(
+        async () => ((await tagDialog.locator('h2').textContent()) ?? '').includes(`#${renamedTag}`),
+        'tag settings did not show the renamed tag',
+      );
+      await tagDialog.locator('[data-testid="tag-delete-button"]').click();
+      await page.locator('[data-testid="tag-delete-confirm"]').waitFor();
+      await page.locator('[data-testid="tag-delete-confirm"]').click();
+      await waitFor(() => nb.getTag(renamedTag) === null, 'deleting the renamed tag did not persist');
+      await waitFor(
+        async () => (await page.locator('[data-testid="tag-settings-dialog"]').count()) === 0,
+        'tag settings stayed open after deleting the temporary tag',
+      );
+      expect(
+        nb.listSavedViews().filter((view) => view.tag === renamedTag).length === 0,
+        'deleting the tag left its saved views behind',
+      );
+      expect(
+        JSON.stringify(nb.listSavedViews()) === JSON.stringify(baseline.views),
+        'deleting the temporary tag changed unrelated saved views',
+      );
+      const deleteRow = raw
+        .prepare("SELECT id, old_value FROM op_log WHERE action = 'delete_tag' AND target_id = ? ORDER BY id DESC LIMIT 1")
+        .get(renamedTag);
+      expect(Boolean(deleteRow), 'delete_tag op missing for the saved-view tag');
+      deleteOpId = deleteRow.id;
+      const deleteSnapshots = JSON.parse(deleteRow.old_value ?? 'null');
+      expect(
+        Array.isArray(deleteSnapshots?.savedViews) && deleteSnapshots.savedViews.length === 2,
+        'delete_tag payload did not snapshot both saved views for undo',
+      );
+      await page.locator('[data-testid="history-button"]').click();
+      await page.waitForSelector('[data-testid="history-drawer"]');
+      await page.locator(`[data-testid="undo-op-${deleteOpId}"]`).click();
+      await waitFor(() => nb.getTag(renamedTag) !== null, 'History undo did not restore the deleted tag');
+      await waitFor(
+        () => {
+          const restored = nb.listSavedViews().filter(
+            (view) => view.id === primaryViewId || view.id === legacyId,
+          );
+          return restored.length === 2 && restored.every((view) => view.tag === renamedTag);
+        },
+        'History undo of delete_tag did not restore both saved views',
+      );
+      await waitFor(
+        async () => (await page.locator(`[data-testid="op-row-${deleteOpId}"]`).getAttribute('data-status')) === 'reverted',
+        'delete_tag op was not marked reverted after undo',
+      );
+      await page.locator('[data-testid="history-close"]').click();
+      await waitFor(
+        async () => (await page.locator(`[data-testid="side-tag-${renamedTag}"]`).count()) === 1,
+        'History undo did not restore the tag in the sidebar',
+      );
+      await page.locator(`[data-testid="side-tag-${renamedTag}"]`).click();
+      await page.waitForSelector('[data-testid="table-view"]');
+      await waitFor(
+        async () =>
+          (await page.locator(`[data-testid="saved-view-${primaryViewId}"]`).count()) === 1 &&
+          (await page.locator(`[data-testid="saved-view-${legacyId}"]`).count()) === 1,
+        'History undo did not restore the saved views in the real UI',
+      );
+
+      // Encrypted transport through a real sync server to a second Notebook.
+      // The push carries both views inside the ciphertext; a deletion from
+      // device B then comes back through the same server.
+      const syncToken = 'p307-sync-token';
+      const syncNotebookId = 'e2e-p307-sync';
+      const syncPassphrase = 'p307 portable views passphrase';
+      server = await startSyncServer(path.join(tmp, 'p307-sync-server.sqlite'), syncToken);
+      nb.configureSync({
+        serverUrl: server.url,
+        notebookId: syncNotebookId,
+        passphrase: syncPassphrase,
+        token: syncToken,
+      });
+      const pushed = await nb.syncNow({ force: 'push' });
+      expect(pushed.action === 'pushed' && pushed.remoteRevision === 1, `saved-view push=${JSON.stringify(pushed)}`);
+      const latest = await syncApiCall(server.url, `/v1/notebooks/${syncNotebookId}/latest`, { token: syncToken });
+      expect(latest.status === 200 && latest.body?.revision === 1, 'sync server did not store revision 1');
+      expect(latest.body.envelope.alg === 'aes-256-gcm', 'saved-view envelope algorithm mismatch');
+      const envelopeText = JSON.stringify(latest.body.envelope);
+      for (const secret of [viewName, legacyName]) {
+        expect(!envelopeText.includes(secret), `the encrypted envelope leaked a saved-view name: ${secret}`);
+        expect(!latest.text.includes(secret), `the sync API response leaked a saved-view name: ${secret}`);
+      }
+      const serverBytes = Buffer.concat(
+        [path.join(tmp, 'p307-sync-server.sqlite'), path.join(tmp, 'p307-sync-server.sqlite-wal'), path.join(tmp, 'p307-sync-server.sqlite-shm')]
+          .filter((candidate) => existsSync(candidate))
+          .map((candidate) => readFileSync(candidate)),
+      ).toString('latin1');
+      for (const secret of [viewName, legacyName, syncPassphrase]) {
+        expect(!serverBytes.includes(secret), `the sync server file leaked saved-view plaintext or passphrase: ${secret}`);
+      }
+      deviceB = Notebook.open(path.join(tmp, 'p307-deviceB.sqlite'));
+      deviceB.configureSync({
+        serverUrl: server.url,
+        notebookId: syncNotebookId,
+        passphrase: syncPassphrase,
+        token: syncToken,
+      });
+      const bPull = await deviceB.syncNow({ force: 'pull' });
+      expect(bPull.action === 'pulled' && bPull.remoteRevision === 1, `device B saved-view pull=${JSON.stringify(bPull)}`);
+      const bViews = deviceB.listSavedViews();
+      expect(
+        bViews.some((view) => view.id === primaryViewId && view.tag === renamedTag && view.name === viewName) &&
+          bViews.some((view) => view.id === legacyId && view.tag === renamedTag && view.name === legacyName),
+        `device B did not receive both saved views: ${JSON.stringify(bViews)}`,
+      );
+      expect(
+        deviceB.getState().savedViews.some((view) => view.id === primaryViewId && view.name === viewName),
+        'device B NotebookState did not include the synced saved view',
+      );
+      const removedOnB = deviceB.deleteSavedView(legacyId);
+      expect(removedOnB.id === legacyId, 'device B did not delete the legacy synced view');
+      const bPush = await deviceB.syncNow();
+      expect(bPush.action === 'pushed' && bPush.remoteRevision === 2, `device B saved-view deletion push=${JSON.stringify(bPush)}`);
+      const pulledBack = await nb.syncNow();
+      expect(pulledBack.action === 'pulled' && pulledBack.remoteRevision === 2, `main device saved-view pull-back=${JSON.stringify(pulledBack)}`);
+      expect(
+        !nb.listSavedViews().some((view) => view.id === legacyId),
+        'the synced deletion did not remove the saved view on the first device',
+      );
+      expect(
+        nb.listSavedViews().some((view) => view.id === primaryViewId && view.tag === renamedTag),
+        'the synced deletion removed the wrong saved view',
+      );
+      await waitFor(
+        async () =>
+          (await page.locator(`[data-testid="saved-view-${legacyId}"]`).count()) === 0 &&
+          (await page.locator(`[data-testid="saved-view-${primaryViewId}"]`).count()) === 1,
+        'the real app did not show the synced deletion of the legacy saved view',
+        12000,
+      );
+      syncEvidence = {
+        notebookId: syncNotebookId,
+        revisionAfterPush: 1,
+        revisionAfterDeletionPush: 2,
+        deviceBPulledBothViews: true,
+        deletionSyncedBack: true,
+        envelopeContainsViewNames: false,
+        serverBytesContainPlaintext: false,
+      };
+    } finally {
+      try {
+        restoreSyncState();
+      } catch {}
+      try {
+        deviceB?.close();
+      } catch {}
+      try {
+        server?.child.kill();
+      } catch {}
+      try {
+        for (const view of nb.listSavedViews()) {
+          if (
+            view.id === primaryViewId ||
+            view.id === legacyId ||
+            view.tag === tempTag ||
+            view.tag === renamedTag
+          ) {
+            nb.deleteSavedView(view.id);
+          }
+        }
+      } catch {}
+      try {
+        if (nb.getTag(renamedTag)) nb.deleteTag(renamedTag);
+      } catch {}
+      try {
+        if (nb.getTag(tempTag)) nb.deleteTag(tempTag);
+      } catch {}
+      try {
+        if (tempPageId && nb.listPages().some((candidate) => candidate.id === tempPageId)) {
+          nb.deletePage(tempPageId);
+        }
+      } catch {}
+      try {
+        if (tempPageId && nb.listTrash().some((entry) => entry.pageId === tempPageId)) {
+          nb.purgeTrashPage(tempPageId);
+        }
+      } catch {}
+      try {
+        await page.evaluate(
+          ({ key, value }) => {
+            if (value === null) window.localStorage.removeItem(key);
+            else window.localStorage.setItem(key, value);
+          },
+          { key: legacyStorageKey, value: baseline.legacyStore },
+        );
+      } catch {}
+    }
+
+    expect(
+      JSON.stringify(nb.listSavedViews()) === JSON.stringify(baseline.views),
+      'saved-view criterion cleanup did not restore the baseline views',
+    );
+    expect(JSON.stringify(nb.listTags()) === baseline.tags, 'saved-view cleanup did not restore tags');
+    expect(JSON.stringify(nb.listPages()) === baseline.pages, 'saved-view cleanup did not restore pages');
+    expect(
+      JSON.stringify(nb.listEntities({ limit: 100000 })) === baseline.entities,
+      'saved-view cleanup did not restore entities',
+    );
+    expect(JSON.stringify(nb.getPage('page-today')) === baseline.today, 'saved-view cleanup changed page-today');
+    expect(JSON.stringify(nb.listTrash()) === baseline.trash, 'saved-view cleanup did not restore trash');
+    expect(
+      JSON.stringify(nb.getSyncStateValues()) === JSON.stringify(baseline.syncState),
+      'saved-view cleanup did not restore the local sync state',
+    );
+    await waitFor(
+      async () =>
+        (await page.locator(`[data-testid="side-tag-${tempTag}"]`).count()) === 0 &&
+        (await page.locator(`[data-testid="side-tag-${renamedTag}"]`).count()) === 0,
+      'the open app still shows a temporary saved-view tag after cleanup',
+      12000,
+    );
+    await page.locator('[data-testid="view-doc"]').click();
+    await page.waitForSelector('[data-testid="document-view"]');
+    await page.locator('[data-testid="page-page-today"]').click();
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'saved-view criterion did not return to page-today',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved',
+      'save status did not settle after saved-view checks',
+    );
+    return {
+      savedView: {
+        id: primaryViewId,
+        name: viewName,
+        tag: tempTag,
+        renamedTag,
+        kind: 'table',
+        columns: ['name', 'score'],
+        reloads: 4,
+        sqliteTable: 'saved_views',
+        notebookStateIncludes: true,
+        jsonExportIncludes: true,
+        markdownExportOmits: true,
+      },
+      legacyMigration: {
+        id: legacyId,
+        preservedCreatedAt: true,
+        invalidSkipped: 2,
+        migratedOnce: true,
+        currentPathCleared: true,
+        otherPathPreserved: true,
+      },
+      tagMaintenance: { renameOpId, deleteOpId, renameUpdatedViews: true, undoRestoredViews: true },
+      sync: syncEvidence,
+      cleanup: {
+        views: 'baseline restored',
+        tags: 'baseline restored',
+        pages: 'baseline restored',
+        entities: 'baseline restored',
+        trash: 'baseline restored',
+        syncState: 'baseline restored',
+        localStorage: 'baseline restored',
+      },
+    };
   });
 
   const failed = results.filter((r) => !r.ok);
