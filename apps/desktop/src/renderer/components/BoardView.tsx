@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { EntityRecord, TagSchema } from '@endpaper/core';
 import { languageLocale, useI18n } from '../i18n';
 import type { SavedViewSnapshot } from '../savedViews';
@@ -15,6 +15,9 @@ interface Props {
   onOpenTagSettings: () => void;
 }
 
+/** Cards rendered per column before Show more adds another chunk (P3-06). */
+const BOARD_CHUNK = 25;
+
 function stars(value: unknown): string {
   const n = Math.max(0, Math.min(5, Number(value) || 0));
   return '★'.repeat(n) + '☆'.repeat(5 - n);
@@ -26,8 +29,10 @@ export function BoardView({ notebookPath, entities, schema, entityLookup, onOpen
   const [sortField, setSortField] = useState('name');
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
   const [hiddenColumns, setHiddenColumns] = useState<string[]>([]);
+  const [visibleLimit, setVisibleLimit] = useState(BOARD_CHUNK);
   const groupDef = schema.fields.find((f) => f.type === 'choice');
   const ratingDef = schema.fields.find((f) => f.type === 'rating');
+  const fieldByKey = useMemo(() => new Map(schema.fields.map((field) => [field.key, field])), [schema.fields]);
   const columnFields = useMemo(() => {
     const keys = new Set(
       schema.fields
@@ -65,10 +70,10 @@ export function BoardView({ notebookPath, entities, schema, entityLookup, onOpen
     let rows = entities;
     if (needle) {
       rows = entities.filter((entity) => {
-        if (entity.name.toLowerCase().includes(needle)) return true;
-        return Object.entries(entity.fields).some(([key, value]) => {
-          if (value === null || value === undefined) return false;
-          const def = schema.fields.find((field) => field.key === key);
+          if (entity.name.toLowerCase().includes(needle)) return true;
+          return Object.entries(entity.fields).some(([key, value]) => {
+            if (value === null || value === undefined) return false;
+            const def = fieldByKey.get(key);
           const text =
             def?.type === 'relation' && typeof value === 'string' && value
               ? (entityLookup.get(value)?.name ?? value)
@@ -77,7 +82,7 @@ export function BoardView({ notebookPath, entities, schema, entityLookup, onOpen
         });
       });
     }
-    const sortDef = effectiveSortField === 'name' ? null : columnFields.find((field) => field.key === effectiveSortField);
+    const sortDef = effectiveSortField === 'name' ? null : fieldByKey.get(effectiveSortField);
     const numeric = isNumericFieldType(sortDef?.type);
     const factor = effectiveSortDirection === 'asc' ? 1 : -1;
     const valueOf = (entity: EntityRecord) => {
@@ -98,7 +103,11 @@ export function BoardView({ notebookPath, entities, schema, entityLookup, onOpen
       if (a.id === b.id) return 0;
       return factor * (a.id < b.id ? -1 : 1);
     });
-  }, [entities, filter, effectiveSortField, effectiveSortDirection, columnFields, collator, schema, entityLookup]);
+  }, [entities, filter, effectiveSortField, effectiveSortDirection, fieldByKey, collator, entityLookup]);
+
+  useEffect(() => {
+    setVisibleLimit(BOARD_CHUNK);
+  }, [filter, effectiveSortField, effectiveSortDirection, hiddenColumns]);
 
   function toggleColumn(key: string) {
     if (key === 'name') return;
@@ -134,6 +143,27 @@ export function BoardView({ notebookPath, entities, schema, entityLookup, onOpen
     }
     return options.map((option) => ({ key: option, label: option }));
   }, [entities, groupDef, t]);
+
+  const grouped = useMemo(() => {
+    if (!groupDef) return null;
+    const map = new Map<string, EntityRecord[]>();
+    for (const entity of filtered) {
+      const key = String(entity.fields[groupDef.key] ?? '');
+      const list = map.get(key);
+      if (list) list.push(entity);
+      else map.set(key, [entity]);
+    }
+    return map;
+  }, [filtered, groupDef]);
+
+  const boardRemaining = useMemo(() => {
+    if (!grouped) return Math.max(0, filtered.length - visibleLimit);
+    let remaining = 0;
+    for (const column of columns) {
+      remaining += Math.max(0, (grouped.get(column.key)?.length ?? 0) - visibleLimit);
+    }
+    return remaining;
+  }, [columns, filtered.length, grouped, visibleLimit]);
 
   const noun = entities.length === 1 ? t('entity') : t('entities');
   const appearance = tagAppearance(schema);
@@ -228,7 +258,8 @@ export function BoardView({ notebookPath, entities, schema, entityLookup, onOpen
       </div>
       <div className="board">
         {columns.map((column) => {
-          const items = groupDef ? filtered.filter((entity) => String(entity.fields[groupDef.key] ?? '') === column.key) : filtered;
+          const items = grouped ? grouped.get(column.key) ?? [] : filtered;
+          const visibleItems = items.slice(0, visibleLimit);
           return (
             <section className="board-col" key={column.key} aria-label={column.label} data-testid={`board-col-${column.key}`}>
               <header className="board-col-head">
@@ -239,7 +270,7 @@ export function BoardView({ notebookPath, entities, schema, entityLookup, onOpen
                   {items.length}
                 </span>
               </header>
-              {items.map((entity) => (
+              {visibleItems.map((entity) => (
                 <article className="board-card" key={entity.id} tabIndex={0} data-testid={`board-card-${entity.id}`}>
                   <div className="card-title">
                     <span className="entity-glyph" data-color={appearance.color} aria-hidden="true">
@@ -313,6 +344,18 @@ export function BoardView({ notebookPath, entities, schema, entityLookup, onOpen
           );
         })}
       </div>
+      {boardRemaining > 0 ? (
+        <div className="show-more-row">
+          <button
+            type="button"
+            className="btn-secondary"
+            data-testid="board-show-more"
+            onClick={() => setVisibleLimit((count) => count + BOARD_CHUNK)}
+          >
+            {t('Show more cards ({remaining} remaining)', { remaining: boardRemaining })}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { EntityRecord, TagSchema } from '@endpaper/core';
 import { fieldDisplayValue } from '../fieldDisplay';
 import { useI18n } from '../i18n';
@@ -12,6 +12,9 @@ interface Props {
   onOpenTagSettings: () => void;
 }
 
+/** Cards rendered before Show more adds another chunk (P3-06). */
+const GALLERY_CHUNK = 50;
+
 export function GalleryView({
   entities,
   schema,
@@ -21,6 +24,7 @@ export function GalleryView({
 }: Props) {
   const { t } = useI18n();
   const [filter, setFilter] = useState('');
+  const [visibleCount, setVisibleCount] = useState(GALLERY_CHUNK);
   const appearance = tagAppearance(schema);
   const labels = useMemo(
     () => ({ missing: t('Missing entity'), yes: t('Yes'), no: t('No') }),
@@ -37,6 +41,10 @@ export function GalleryView({
       });
     });
   }, [entities, entityLookup, filter, labels, schema.fields]);
+  useEffect(() => {
+    setVisibleCount(GALLERY_CHUNK);
+  }, [filter]);
+  const visible = filtered.slice(0, visibleCount);
   const noun = entities.length === 1 ? t('entity') : t('entities');
 
   return (
@@ -84,7 +92,7 @@ export function GalleryView({
       </div>
 
       <div className="gallery-grid">
-        {filtered.map((entity) => (
+        {visible.map((entity) => (
           <button
             key={entity.id}
             type="button"
@@ -133,6 +141,19 @@ export function GalleryView({
           </button>
         ))}
       </div>
+
+      {filtered.length > visible.length ? (
+        <div className="show-more-row">
+          <button
+            type="button"
+            className="btn-secondary"
+            data-testid="gallery-show-more"
+            onClick={() => setVisibleCount((count) => count + GALLERY_CHUNK)}
+          >
+            {t('Show more cards ({remaining} remaining)', { remaining: filtered.length - visible.length })}
+          </button>
+        </div>
+      ) : null}
 
       {filtered.length === 0 ? (
         <p className="empty-note gallery-empty" data-testid="gallery-empty">

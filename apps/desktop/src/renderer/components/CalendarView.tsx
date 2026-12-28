@@ -23,6 +23,9 @@ interface CalendarMonth {
   month: number;
 }
 
+/** Undated entities rendered before Show more adds another chunk (P3-06). */
+const CALENDAR_UNDATED_CHUNK = 50;
+
 function currentCalendarMonth(): CalendarMonth {
   const now = new Date();
   return { year: now.getFullYear(), month: now.getMonth() + 1 };
@@ -41,6 +44,7 @@ export function CalendarView({ entities, schema, onOpenEntity, onOpenTagSettings
   const dateFields = useMemo(() => schema.fields.filter((field) => field.type === 'date'), [schema.fields]);
   const [selectedDateKey, setSelectedDateKey] = useState(dateFields[0]?.key ?? '');
   const dateField = dateFields.find((field) => field.key === selectedDateKey) ?? dateFields[0] ?? null;
+  const [visibleUndatedCount, setVisibleUndatedCount] = useState(CALENDAR_UNDATED_CHUNK);
   const [month, setMonth] = useState<CalendarMonth>(() => {
     const firstField = dateFields[0];
     const earliest = firstField
@@ -80,6 +84,10 @@ export function CalendarView({ entities, schema, onOpenEntity, onOpenTagSettings
     if (!dateField) return [];
     return entities.filter((entity) => !isIsoDate(entity.fields[dateField.key]));
   }, [dateField, entities]);
+  useEffect(() => {
+    setVisibleUndatedCount(CALENDAR_UNDATED_CHUNK);
+  }, [dateField]);
+  const visibleUndated = undated.slice(0, visibleUndatedCount);
 
   const grid = useMemo(() => getCalendarMonthGrid(month.year, month.month), [month]);
   const weeks = useMemo(() => {
@@ -251,7 +259,23 @@ export function CalendarView({ entities, schema, onOpenEntity, onOpenTagSettings
             {undated.length === 0 ? (
               <p className="calendar-undated-empty">{t('No undated entities.')}</p>
             ) : (
-              <div className="calendar-undated-list">{undated.map(entityButton)}</div>
+              <>
+                <div className="calendar-undated-list">{visibleUndated.map(entityButton)}</div>
+                {undated.length > visibleUndated.length ? (
+                  <div className="show-more-row">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      data-testid="calendar-undated-show-more"
+                      onClick={() => setVisibleUndatedCount((count) => count + CALENDAR_UNDATED_CHUNK)}
+                    >
+                      {t('Show more ({remaining} remaining)', {
+                        remaining: undated.length - visibleUndated.length,
+                      })}
+                    </button>
+                  </div>
+                ) : null}
+              </>
             )}
           </section>
         </>

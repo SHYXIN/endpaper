@@ -4,6 +4,7 @@ import { languageLocale, useI18n } from '../i18n';
 import type { SavedViewSnapshot } from '../savedViews';
 import { tagAppearance } from '../tagAppearance';
 import { formatComputedValue, isComputedType, isNumericFieldType } from '../computedDisplay';
+import { filterSortTableRows } from '../viewRows';
 import { SavedViewsBar } from './SavedViewsBar';
 
 interface Props {
@@ -25,6 +26,9 @@ interface SortState {
   key: string;
   dir: 'ascending' | 'descending';
 }
+
+/** Rows rendered on first paint and added by each Show more click (P3-06). */
+const TABLE_CHUNK = 50;
 
 function stars(value: unknown): string {
   const n = Math.max(0, Math.min(5, Number(value) || 0));
@@ -74,6 +78,7 @@ export function TableView({
   const [bulkTag, setBulkTag] = useState('');
   const selectAllRef = useRef<HTMLInputElement>(null);
   const collator = useMemo(() => new Intl.Collator(languageLocale(language), { numeric: true, sensitivity: 'base' }), [language]);
+  const [visibleCount, setVisibleCount] = useState(TABLE_CHUNK);
 
   const columns = useMemo(
     () => [
@@ -126,43 +131,23 @@ export function TableView({
   const appearance = tagAppearance(schema);
 
   const filtered = useMemo(() => {
-    const needle = filter.trim().toLowerCase();
-    let rows = entities;
-    if (needle) {
-      rows = rows.filter((entity) => {
-        if (entity.name.toLowerCase().includes(needle)) return true;
-        return Object.entries(entity.fields).some(([key, value]) => {
-          if (value === null || value === undefined) return false;
-          const def = schema.fields.find((field) => field.key === key);
-          const text =
-            def?.type === 'relation' && typeof value === 'string' && value
-              ? (entityLookup.get(value)?.name ?? value)
-              : String(value);
-          return text.toLowerCase().includes(needle);
-        });
-      });
-    }
-    const factor = effectiveSort.dir === 'ascending' ? 1 : -1;
-    const valueOf = (entity: EntityRecord) => {
-      if (effectiveSort.key === 'name') return entity.name;
-      const def = schema.fields.find((f) => f.key === effectiveSort.key);
-      const raw = entity.fields[effectiveSort.key];
-      if (isNumericFieldType(def?.type)) return Number(raw) || 0;
-      if (def?.type === 'relation') {
-        return typeof raw === 'string' && raw ? (entityLookup.get(raw)?.name ?? '') : '';
-      }
-      return String(raw ?? '');
-    };
-    const numeric =
-      effectiveSort.key !== 'name' &&
-      isNumericFieldType(schema.fields.find((f) => f.key === effectiveSort.key)?.type);
-    return [...rows].sort((a, b) => {
-      const av = valueOf(a);
-      const bv = valueOf(b);
-      if (numeric) return factor * (Number(av) - Number(bv));
-      return factor * collator.compare(String(av), String(bv));
-    });
+    return filterSortTableRows(entities, schema, entityLookup, filter, effectiveSort, collator);
   }, [entities, filter, effectiveSort, schema, collator, entityLookup]);
+
+  useEffect(() => {
+    setVisibleCount(TABLE_CHUNK);
+  }, [filter, effectiveSort, hiddenColumns]);
+  const visibleRows = useMemo(() => filtered.slice(0, visibleCount), [filtered, visibleCount]);
+
+  const relationCandidatesByTag = useMemo(() => {
+    const byTag = new Map<string, EntityRecord[]>();
+    for (const candidate of entityLookup.values()) {
+      const list = byTag.get(candidate.tag);
+      if (list) list.push(candidate);
+      else byTag.set(candidate.tag, [candidate]);
+    }
+    return byTag;
+  }, [entityLookup]);
 
   const selectedEntities = useMemo(
     () => entities.filter((entity) => selected.has(entity.id)),
@@ -174,7 +159,7 @@ export function TableView({
   const someFilteredSelected = filteredSelected > 0 && !allFilteredSelected;
   const bulkRelationCandidates =
     activeBulkField?.type === 'relation'
-      ? [...entityLookup.values()].filter((candidate) => candidate.tag === activeBulkField.targetTag)
+      ? relationCandidatesByTag.get(activeBulkField.targetTag ?? '') ?? []
       : [];
 
   useEffect(() => {
@@ -546,7 +531,7 @@ export function TableView({
             </tr>
           </thead>
           <tbody>
-            {filtered.map((entity) => (
+            {visibleRows.map((entity) => (
               <tr key={entity.id} data-entity-id={entity.id} data-testid={`table-row-${entity.id}`}>
                 <td className="select-cell">
                   <input
@@ -578,7 +563,7 @@ export function TableView({
                   if (def.type === 'relation') {
                     const raw = typeof value === 'string' ? value : '';
                     const target = raw ? entityLookup.get(raw) : undefined;
-                    const candidates = [...entityLookup.values()].filter((candidate) => candidate.tag === def.targetTag);
+                    const candidates = relationCandidatesByTag.get(def.targetTag ?? '') ?? [];
                     const currentIsCandidate = raw !== '' && candidates.some((candidate) => candidate.id === raw);
                     return (
                       <td key={def.key} data-field={def.key} className="cell-relation">
@@ -725,6 +710,19 @@ export function TableView({
           </tbody>
         </table>
       </div>
+      {filtered.length > visibleRows.length ? (
+        <div className="show-more-row">
+          <button
+            type="button"
+            className="btn-secondary"
+            data-testid="table-show-more"
+            aria-controls="bookTable"
+            onClick={() => setVisibleCount((count) => count + TABLE_CHUNK)}
+          >
+            {t('Show more ({remaining} remaining)', { remaining: filtered.length - visibleRows.length })}
+          </button>
+        </div>
+      ) : null}
       {filtered.length === 0 ? (
         <p className="empty-note table-empty">{t('No #{tag} entities match this filter.', { tag: schema.name })}</p>
       ) : null}

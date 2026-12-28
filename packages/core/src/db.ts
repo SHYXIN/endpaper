@@ -101,6 +101,9 @@ export function migrate(db: DatabaseSync): void {
     db.exec('ALTER TABLE blocks ADD COLUMN page_parent_id TEXT');
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_blocks_page_parent ON blocks(page_parent_id, position)');
+  // P3-06: tag rename/delete and tag-scoped maintenance scan blocks by tag.
+  // Hot read paths scan the in-memory corpus; this index is for those writes.
+  db.exec('CREATE INDEX IF NOT EXISTS idx_blocks_tag ON blocks(tag)');
 
   const opColumns = db.prepare('PRAGMA table_info(op_log)').all() as unknown as Array<{ name: string }>;
   if (!opColumns.some((column) => column.name === 'redo_of')) {

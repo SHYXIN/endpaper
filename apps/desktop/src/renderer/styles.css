@@ -1320,3 +1320,7 @@ dialog.settings-dialog { width: min(92vw, 520px); max-height: 88vh; overflow-y: 
 .sync-live.state-retrying::before { background: #f59e0b; }
 .sync-live.state-error { color: #b91c1c; }
 .sync-live.state-error::before { background: #dc2626; }
+
+/* P3-06: bounded first paint for big tables, boards, galleries and undated lists. */
+.show-more-row { display: flex; justify-content: center; padding: 12px 0 18px; }
+.show-more-row .btn-secondary { min-height: 36px; }

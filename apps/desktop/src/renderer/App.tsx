@@ -198,7 +198,11 @@ export function App() {
 
   const activePageIdRef = useRef<string | null>(null);
   const lastRevisionRef = useRef(0);
+  const lastDataVersionRef = useRef(0);
   const pendingSaveRef = useRef(false);
+  const pendingExternalRefreshRef = useRef(false);
+  const saveBaselineDataVersionRef = useRef(0);
+  const pollInFlightRef = useRef(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const editSeqRef = useRef(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -243,7 +247,64 @@ export function App() {
   const applyState = useCallback((next: NotebookState) => {
     setState(next);
     lastRevisionRef.current = next.revision;
+    // lastDataVersionRef is deliberately not updated here. It records the
+    // data_version whose content is loaded in state and the active page. A
+    // local response may already include an external commit; leaving the old
+    // token makes the next poll reload the active page for that commit.
   }, []);
+
+  const refreshFromDiskRef = useRef<(() => Promise<void>) | null>(null);
+  const refreshFromDisk = useCallback(async () => {
+    if (pendingSaveRef.current || saveTimerRef.current) {
+      pendingExternalRefreshRef.current = true;
+      return;
+    }
+    let st: NotebookState;
+    try {
+      st = await window.endpaper.getState();
+    } catch {
+      return;
+    }
+    if (pendingSaveRef.current || saveTimerRef.current) {
+      pendingExternalRefreshRef.current = true;
+      return;
+    }
+    applyState(st);
+    lastDataVersionRef.current = st.dataVersion;
+    const current = activePageIdRef.current;
+    const pageId =
+      current && st.pages.some((page) => page.id === current)
+        ? current
+        : firstPageToOpen(st.pages)?.id ?? null;
+    if (!pageId) {
+      activePageIdRef.current = null;
+      setActivePageId(null);
+      setPageData(null);
+      pendingExternalRefreshRef.current = false;
+      return;
+    }
+    try {
+      const payload = await window.endpaper.getPage(pageId);
+      if (pendingSaveRef.current || saveTimerRef.current) {
+        pendingExternalRefreshRef.current = true;
+        return;
+      }
+      if (pageId !== activePageIdRef.current) {
+        activePageIdRef.current = pageId;
+        setActivePageId(pageId);
+      }
+      setPageData(payload);
+      setEditorReload((n) => n + 1);
+      pendingExternalRefreshRef.current = false;
+    } catch {
+      // The page can be removed by a later external commit. The next poll
+      // retries with the state that is already loaded.
+    }
+  }, [applyState]);
+
+  useEffect(() => {
+    refreshFromDiskRef.current = refreshFromDisk;
+  }, [refreshFromDisk]);
 
   useEffect(() => window.endpaper.onUpdateStatus((status) => setUpdateStatus(status)), []);
 
@@ -259,6 +320,7 @@ export function App() {
         ]);
         if (cancelled) return;
         applyState(st);
+        lastDataVersionRef.current = st.dataVersion;
         setInfo(appInfo);
         setSyncConfig(syncCfg);
         setUpdateStatus(update);
@@ -316,6 +378,12 @@ export function App() {
     (blocks: BlockInput[]) => {
       const pageId = activePageIdRef.current;
       if (!pageId) return;
+      if (!pendingSaveRef.current) {
+        // data_version only changes when another connection commits. Keep the
+        // value this edit session started from to spot an external commit
+        // that lands while the debounce or save is pending.
+        saveBaselineDataVersionRef.current = lastDataVersionRef.current;
+      }
       pendingSaveRef.current = true;
       setSaveStatus('saving');
       const seq = ++editSeqRef.current;
@@ -327,9 +395,18 @@ export function App() {
           applyState(res.state);
           if (pageId === activePageIdRef.current && seq === editSeqRef.current) {
             setPageData(res.page);
+            lastDataVersionRef.current = res.state.dataVersion;
             pendingSaveRef.current = false;
             setSaveStatus('saved');
             if (liveSyncPendingRef.current) void runAutoSyncRef.current?.();
+            if (
+              pendingExternalRefreshRef.current ||
+              res.state.dataVersion !== saveBaselineDataVersionRef.current
+            ) {
+              // The typed text is stored now, so reloading cannot lose it.
+              pendingExternalRefreshRef.current = false;
+              void refreshFromDiskRef.current?.();
+            }
           }
         } catch (error) {
           pendingSaveRef.current = false;
@@ -369,30 +446,32 @@ export function App() {
     [applyState, reloadPage],
   );
 
-  // Poll for writes made by the MCP server (or another process) and refresh the UI.
+  // Poll for writes made by the MCP server, another Notebook connection, or
+  // raw SQL in another process and refresh the UI. PRAGMA data_version catches
+  // commits that add no op_log row; the revision catches this connection's
+  // own op_log writes and any missed stamp edge.
   useEffect(() => {
     const timer = setInterval(async () => {
-      if (pendingSaveRef.current || saveTimerRef.current) return;
+      if (pollInFlightRef.current) return;
+      pollInFlightRef.current = true;
       try {
-        const revision = await window.endpaper.getRevision();
-        if (revision > lastRevisionRef.current) {
-          const st = await window.endpaper.getState();
-          applyState(st);
-          const pageId = activePageIdRef.current ?? firstPageToOpen(st.pages)?.id ?? null;
-          if (pageId) {
-            const payload = await window.endpaper.getPage(pageId);
-            if (pageId === activePageIdRef.current) {
-              setPageData(payload);
-              setEditorReload((n) => n + 1);
-            }
-          }
+        const stamp = await window.endpaper.getChangeStamp();
+        const changed =
+          stamp.revision !== lastRevisionRef.current || stamp.dataVersion !== lastDataVersionRef.current;
+        if (!changed) return;
+        if (pendingSaveRef.current || saveTimerRef.current) {
+          pendingExternalRefreshRef.current = true;
+          return;
         }
+        await refreshFromDiskRef.current?.();
       } catch {
         // transient polling errors are ignored; the next tick retries
+      } finally {
+        pollInFlightRef.current = false;
       }
     }, 700);
     return () => clearInterval(timer);
-  }, [applyState]);
+  }, []);
 
   const openPage = useCallback(async (pageId: string) => {
     const payload = await window.endpaper.getPage(pageId);
@@ -625,6 +704,9 @@ export function App() {
   const afterOpChange = useCallback(
     async (res: { state: NotebookState }) => {
       applyState(res.state);
+      // afterOpChange reloads the active page below, so this token matches the
+      // content the state and page now hold in full.
+      lastDataVersionRef.current = res.state.dataVersion;
       reconcileTagSelection(res.state);
       const currentPageId = activePageIdRef.current;
       const pageId =
@@ -890,6 +972,7 @@ export function App() {
   const reloadAfterSync = useCallback(
     async (nextState: NotebookState) => {
       applyState(nextState);
+      lastDataVersionRef.current = nextState.dataVersion;
       const current = activePageIdRef.current;
       const pageId =
         current && nextState.pages.some((page) => page.id === current)

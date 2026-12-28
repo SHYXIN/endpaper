@@ -16,7 +16,7 @@ import {
   type MarkdownImportBlock,
 } from './import.js';
 import { parseInlineQuery } from './inline-query.js';
-import { deriveComputedFields, isComputedField } from './computed.js';
+import { deriveComputedFields, isComputedField, type ComputedEntityInput } from './computed.js';
 import { parseMentions, renderMentions, type Backlink, type MentionRef, type OutgoingLink, type PageLinks } from './mentions.js';
 import {
   configureSync,
@@ -63,6 +63,7 @@ import type {
   FieldDef,
   ImportResult,
   ImportSkip,
+  NotebookChangeStamp,
   NotebookState,
   OpAction,
   OpRecord,
@@ -222,6 +223,42 @@ interface EntityFilter {
   limit?: number;
 }
 
+interface SearchCorpusPage {
+  id: string;
+  pageId: string;
+  pageTitle: string;
+  text: string;
+  lower: string;
+}
+
+interface SearchCorpusEntity {
+  id: string;
+  pageId: string;
+  pageTitle: string;
+  tag: string;
+  text: string;
+  nameLower: string;
+  entries: Array<{ label: string; value: string; lower: string }>;
+}
+
+interface SearchCorpusBlock {
+  id: string;
+  pageId: string;
+  pageTitle: string;
+  text: string;
+  lower: string;
+  code: boolean;
+}
+
+interface SearchCorpus {
+  stamp: string;
+  pages: SearchCorpusPage[];
+  entities: SearchCorpusEntity[];
+  blocks: SearchCorpusBlock[];
+  pageTitles: Map<string, string>;
+  entityNames: Map<string, string>;
+}
+
 interface AgentEntityInput {
   tag: string;
   text: string;
@@ -327,6 +364,16 @@ export class Notebook {
     private readonly db: DatabaseSync,
     readonly filePath: string,
   ) {}
+
+  /**
+   * P3-06 caches. The stamp combines PRAGMA data_version, the newest op_log id
+   * and a local epoch bumped when this connection replaces content without
+   * appending an op (sync import). Any outside commit changes data_version
+   * even when it writes raw SQL and adds no op_log row.
+   */
+  private searchCache: SearchCorpus | null = null;
+  private searchResultCache = new Map<string, SearchHit[]>();
+  private contentEpoch = 0;
 
   static open(filePath: string): Notebook {
     const absolute = filePath === ':memory:' ? filePath : path.resolve(filePath);
@@ -846,14 +893,16 @@ export class Notebook {
     return result;
   }
 
-  private pageIdForBlock(blockId: string, all: Map<string, BlockRow>): string | null {
-    let current = all.get(blockId);
+  private pageIdForBlock(blockId: string, all: Map<string, { parent_id: string | null; kind: string }>): string | null {
+    let currentId: string | null = blockId;
     const seen = new Set<string>();
-    while (current) {
-      if (current.kind === 'page') return current.id;
+    while (currentId) {
+      const current = all.get(currentId);
+      if (!current) return null;
+      if (current.kind === 'page') return currentId;
       if (!current.parent_id || seen.has(current.parent_id)) return null;
       seen.add(current.parent_id);
-      current = all.get(current.parent_id);
+      currentId = current.parent_id;
     }
     return null;
   }
@@ -1040,6 +1089,95 @@ export class Notebook {
       ? Math.min(SEARCH_MAX_LIMIT, Math.max(1, Math.floor(numericLimit)))
       : SEARCH_DEFAULT_LIMIT;
     const lower = needle.toLowerCase();
+    const stamp = this.changeStamp();
+    const resultKey = `${maxResults}\u0000${lower}`;
+    if (this.searchCache?.stamp === stamp) {
+      const cached = this.searchResultCache.get(resultKey);
+      if (cached) return cached.map((hit) => ({ ...hit }));
+    }
+    const corpus = this.searchCorpus(stamp);
+    const labelFor = (ref: MentionRef) =>
+      ref.kind === 'page' ? corpus.pageTitles.get(ref.id) : corpus.entityNames.get(ref.id);
+
+    const pageHits: SearchHit[] = [];
+    for (const page of corpus.pages) {
+      if (!page.lower.includes(lower)) continue;
+      pageHits.push({
+        kind: 'page',
+        id: page.id,
+        pageId: page.pageId,
+        pageTitle: page.pageTitle,
+        text: page.text,
+        snippet: page.text,
+      });
+      if (pageHits.length >= maxResults) break;
+    }
+
+    const entityHits: SearchHit[] = [];
+    if (pageHits.length < maxResults) {
+      for (const entity of corpus.entities) {
+        let snippet: string | null = null;
+        if (entity.nameLower.includes(lower)) {
+          snippet = snippetAround(renderMentions(entity.text, labelFor), needle);
+        } else {
+          for (const entry of entity.entries) {
+            if (!entry.lower.includes(lower)) continue;
+            snippet = snippetAround(`${entry.label}: ${entry.value}`, needle);
+            break;
+          }
+        }
+        if (snippet === null) continue;
+        entityHits.push({
+          kind: 'entity',
+          id: entity.id,
+          pageId: entity.pageId,
+          pageTitle: entity.pageTitle,
+          tag: entity.tag,
+          text: entity.text,
+          snippet,
+        });
+        if (pageHits.length + entityHits.length >= maxResults) break;
+      }
+    }
+
+    const blockHits: SearchHit[] = [];
+    if (pageHits.length + entityHits.length < maxResults) {
+      for (const block of corpus.blocks) {
+        if (!block.lower.includes(lower)) continue;
+        blockHits.push({
+          kind: 'block',
+          id: block.id,
+          pageId: block.pageId,
+          pageTitle: block.pageTitle,
+          text: block.text,
+          snippet: snippetAround(block.code ? block.text : renderMentions(block.text, labelFor), needle),
+        });
+        if (pageHits.length + entityHits.length + blockHits.length >= maxResults) break;
+      }
+    }
+
+    const hits = [...pageHits, ...entityHits, ...blockHits].slice(0, maxResults);
+    this.searchResultCache.set(resultKey, hits);
+    if (this.searchResultCache.size > 24) {
+      const oldest = this.searchResultCache.keys().next().value;
+      if (oldest !== undefined) this.searchResultCache.delete(oldest);
+    }
+    return hits.map((hit) => ({ ...hit }));
+  }
+
+  /** Cheap stamp that changes for this connection when content may have changed. */
+  private changeStamp(): string {
+    return `${this.getDataVersion()}:${this.getRevision()}:${this.contentEpoch}`;
+  }
+
+  /**
+   * Build the searchable corpus for one change stamp. Field values, derived
+   * values and lowercased strings are computed once per stamp instead of once
+   * per query. Every read goes through the stamp, so a write from this
+   * connection, another connection, or raw SQL starts a fresh corpus.
+   */
+  private searchCorpus(stamp: string): SearchCorpus {
+    if (this.searchCache && this.searchCache.stamp === stamp) return this.searchCache;
     const pages = this.listPages();
     const all = this.loadAllBlocks();
     const children = this.childrenMap(all);
@@ -1053,38 +1191,35 @@ export class Notebook {
     for (const [id, row] of entityRows) {
       storedFieldsByEntity.set(id, parseJson<Record<string, unknown>>(row.fields_json) ?? {});
     }
-    const derivedFieldsByEntity = deriveComputedFields(
-      [...entityRows.values()].map((row) => ({
-        id: row.id,
-        tag: row.tag,
-        fields: storedFieldsByEntity.get(row.id) ?? {},
-      })),
-      [...tagMap.values()],
-    );
-    const entityNames = new Map(
-      [...entityRows.keys()].flatMap((id) => {
-        const block = all.get(id);
-        return block ? [[id, block.text] as [string, string]] : [];
-      }),
-    );
-    const readableMentions = (text: string) =>
-      renderMentions(text, (ref) => (ref.kind === 'page' ? pageTitles.get(ref.id) : entityNames.get(ref.id)));
-
-    const pageHits: SearchHit[] = [];
-    for (const page of pages) {
-      if (!page.title.toLowerCase().includes(lower)) continue;
-      pageHits.push({
-        kind: 'page',
-        id: page.id,
-        pageId: page.id,
-        pageTitle: page.title,
-        text: page.title,
-        snippet: page.title,
-      });
+    // Search matches computed fields and resolved relation labels, so derive
+    // them once here when any tag defines a computed field.
+    const hasComputed = [...tagMap.values()].some((tag) => tag.fields.some((def) => isComputedField(def)));
+    const derivedFieldsByEntity = hasComputed
+      ? deriveComputedFields(
+          [...entityRows.values()].map((row) => ({
+            id: row.id,
+            tag: row.tag,
+            fields: storedFieldsByEntity.get(row.id) ?? {},
+          })),
+          [...tagMap.values()],
+        )
+      : new Map<string, Record<string, number | null>>();
+    const entityNames = new Map<string, string>();
+    for (const id of entityRows.keys()) {
+      const block = all.get(id);
+      if (block) entityNames.set(id, block.text);
     }
+    const resolveRelation = (id: string) => entityNames.get(id);
 
-    const entityHits: SearchHit[] = [];
-    const blockHits: SearchHit[] = [];
+    const corpusPages: SearchCorpusPage[] = pages.map((page) => ({
+      id: page.id,
+      pageId: page.id,
+      pageTitle: page.title,
+      text: page.title,
+      lower: page.title.toLowerCase(),
+    }));
+    const corpusEntities: SearchCorpusEntity[] = [];
+    const corpusBlocks: SearchCorpusBlock[] = [];
     const walk = (page: PageInfo, parentId: string) => {
       for (const row of children.get(parentId) ?? []) {
         const entity = row.kind === 'attachment' || row.kind === 'divider' ? undefined : entityRows.get(row.id);
@@ -1092,50 +1227,47 @@ export class Notebook {
           const stored = storedFieldsByEntity.get(row.id) ?? {};
           const derived = derivedFieldsByEntity.get(row.id);
           const fields = derived ? { ...stored, ...derived } : stored;
-          const nameMatch = row.text.toLowerCase().includes(lower);
-          let fieldMatch: { label: string; value: string } | null = null;
-          for (const entry of searchFieldEntries(fields, tagMap.get(entity.tag), (id) => entityNames.get(id))) {
-            if (entry.value.toLowerCase().includes(lower)) {
-              fieldMatch = entry;
-              break;
-            }
-          }
-          if (nameMatch || fieldMatch) {
-            const snippet = nameMatch
-              ? snippetAround(readableMentions(row.text), needle)
-              : snippetAround(`${fieldMatch!.label}: ${fieldMatch!.value}`, needle);
-            entityHits.push({
-              kind: 'entity',
-              id: row.id,
-              pageId: page.id,
-              pageTitle: page.title,
-              tag: entity.tag,
-              text: row.text,
-              snippet,
-            });
-          }
+          corpusEntities.push({
+            id: row.id,
+            pageId: page.id,
+            pageTitle: page.title,
+            tag: entity.tag,
+            text: row.text,
+            nameLower: row.text.toLowerCase(),
+            entries: searchFieldEntries(fields, tagMap.get(entity.tag), resolveRelation).map((entry) => ({
+              ...entry,
+              lower: entry.value.toLowerCase(),
+            })),
+          });
         } else if (
           row.kind !== 'page' &&
           row.kind !== 'query' &&
           row.kind !== 'attachment' &&
-          row.kind !== 'divider' &&
-          row.text.toLowerCase().includes(lower)
+          row.kind !== 'divider'
         ) {
-          blockHits.push({
-            kind: 'block',
+          corpusBlocks.push({
             id: row.id,
             pageId: page.id,
             pageTitle: page.title,
             text: row.text,
-            snippet: snippetAround(row.kind === 'code' ? row.text : readableMentions(row.text), needle),
+            lower: row.text.toLowerCase(),
+            code: row.kind === 'code',
           });
         }
         walk(page, row.id);
       }
     };
     for (const page of pages) walk(page, page.id);
-
-    return [...pageHits, ...entityHits, ...blockHits].slice(0, maxResults);
+    this.searchResultCache.clear();
+    this.searchCache = {
+      stamp,
+      pages: corpusPages,
+      entities: corpusEntities,
+      blocks: corpusBlocks,
+      pageTitles,
+      entityNames,
+    };
+    return this.searchCache;
   }
 
   private siblingPages(parentId: string | null): PageRow[] {
@@ -1548,42 +1680,57 @@ export class Notebook {
   /* entities                                                            */
   /* ------------------------------------------------------------------ */
 
-  private entityRowToRecord(row: { id: string; tag: string; fields_json: string; name: string; position: number }, all?: Map<string, BlockRow>): EntityRecord {
-    const blocks = all ?? this.loadAllBlocks();
+  private entityRowToRecord(
+    row: { id: string; tag: string; fields_json: string; name: string; position: number },
+    all?: Map<string, { parent_id: string | null; kind: string }>,
+    fields?: Record<string, unknown>,
+  ): EntityRecord {
+    const blocks = all ?? this.loadBlockLinks();
     return {
       id: row.id,
       tag: row.tag,
       name: row.name,
-      fields: parseJson<Record<string, unknown>>(row.fields_json) ?? {},
+      fields: fields ?? parseJson<Record<string, unknown>>(row.fields_json) ?? {},
       blockId: row.id,
       pageId: this.pageIdForBlock(row.id, blocks),
       position: row.position,
     };
   }
 
-  private attachDerivedFields(records: EntityRecord[], tags: TagSchema[]): EntityRecord[] {
-    if (records.length === 0) return records;
-    const derived = deriveComputedFields(
-      records.map((entity) => ({ id: entity.id, tag: entity.tag, fields: entity.fields })),
-      tags,
-    );
+  /** Parent/kind columns only. Enough to resolve the owning page of an entity. */
+  private loadBlockLinks(): Map<string, { parent_id: string | null; kind: string }> {
+    const rows = this.db.prepare('SELECT id, parent_id, kind FROM blocks').all() as unknown as Array<{
+      id: string;
+      parent_id: string | null;
+      kind: string;
+    }>;
+    return new Map(rows.map((row) => [row.id, row]));
+  }
+
+  /**
+   * Derive computed fields for the requested ids. Every entity row still feeds
+   * the derivation context, so rollups and formulas on referenced entities keep
+   * resolving when only a page or an id-limited list is read.
+   */
+  private deriveForInputs(
+    inputs: ComputedEntityInput[],
+    tags: TagSchema[],
+    onlyIds?: ReadonlySet<string>,
+  ): Map<string, Record<string, number | null>> {
+    if (inputs.length === 0) return new Map();
+    if (!tags.some((tag) => tag.fields.some((def) => isComputedField(def)))) return new Map();
+    return deriveComputedFields(inputs, tags, onlyIds);
+  }
+
+  private mergeDerivedFields(
+    records: EntityRecord[],
+    derived: Map<string, Record<string, number | null>>,
+  ): EntityRecord[] {
     if (derived.size === 0) return records;
     return records.map((entity) => {
       const values = derived.get(entity.id);
       return values ? { ...entity, fields: { ...entity.fields, ...values } } : entity;
     });
-  }
-
-  private allDerivedValues(): Map<string, Record<string, number | null>> {
-    const rows = this.db.prepare('SELECT id, tag, fields_json FROM entities').all() as unknown as EntityRow[];
-    return deriveComputedFields(
-      rows.map((row) => ({
-        id: row.id,
-        tag: row.tag,
-        fields: parseJson<Record<string, unknown>>(row.fields_json) ?? {},
-      })),
-      this.listTags(),
-    );
   }
 
   private storedFields(entityId: string): Record<string, unknown> | null {
@@ -1599,15 +1746,37 @@ export class Notebook {
         'SELECT e.id, e.tag, e.fields_json, b.text AS name, b.position FROM entities e JOIN blocks b ON b.id = e.id ORDER BY b.text COLLATE NOCASE, e.id',
       )
       .all() as unknown as Array<{ id: string; tag: string; fields_json: string; name: string; position: number }>;
-    const all = this.loadAllBlocks();
-    let entities = this.attachDerivedFields(
-      rows.map((row) => this.entityRowToRecord(row, all)),
-      this.listTags(),
-    );
+    const all = this.loadBlockLinks();
+    let candidateRows = rows;
     if (filter.tag) {
       const tag = normalizeTagName(filter.tag);
-      entities = entities.filter((e) => e.tag === tag);
+      candidateRows = candidateRows.filter((row) => row.tag === tag);
     }
+    const tags = this.listTags();
+    // Without a field-query filter, the limit can drop rows before derivation.
+    // A query filter checks computed values too, so every candidate needs them.
+    let derivedRows = candidateRows;
+    if (!filter.query && filter.limit !== undefined) {
+      derivedRows = candidateRows.slice(0, Math.max(0, filter.limit));
+    }
+    // Parse every row once. The parsed fields feed both the derivation context
+    // and the returned records.
+    const fieldsById = new Map<string, Record<string, unknown>>();
+    for (const row of rows) {
+      fieldsById.set(row.id, parseJson<Record<string, unknown>>(row.fields_json) ?? {});
+    }
+    const allInputs: ComputedEntityInput[] = rows.map((row) => ({
+      id: row.id,
+      tag: row.tag,
+      fields: fieldsById.get(row.id) ?? {},
+    }));
+    const onlyIds =
+      derivedRows.length === rows.length ? undefined : new Set(derivedRows.map((row) => row.id));
+    const derived = this.deriveForInputs(allInputs, tags, onlyIds);
+    let entities = this.mergeDerivedFields(
+      derivedRows.map((row) => this.entityRowToRecord(row, all, fieldsById.get(row.id))),
+      derived,
+    );
     if (filter.query) {
       const needle = filter.query.toLowerCase();
       entities = entities.filter((e) => {
@@ -1627,7 +1796,20 @@ export class Notebook {
       .get(id) as unknown as { id: string; tag: string; fields_json: string; name: string; position: number } | undefined;
     if (!row) return null;
     const record = this.entityRowToRecord(row);
-    const values = this.allDerivedValues().get(id);
+    const tags = this.listTags();
+    const schema = tags.find((tag) => tag.name === row.tag);
+    if (!schema || !schema.fields.some((def) => isComputedField(def))) return record;
+    // All rows are context for rollups; only this row's values are evaluated.
+    const rows = this.db.prepare('SELECT id, tag, fields_json FROM entities').all() as unknown as EntityRow[];
+    const values = this.deriveForInputs(
+      rows.map((candidate) => ({
+        id: candidate.id,
+        tag: candidate.tag,
+        fields: parseJson<Record<string, unknown>>(candidate.fields_json) ?? {},
+      })),
+      tags,
+      new Set([id]),
+    ).get(id);
     return values ? { ...record, fields: { ...record.fields, ...values } } : record;
   }
 
@@ -2939,8 +3121,24 @@ export class Notebook {
     return Number(row.rev);
   }
 
+  /**
+   * SQLite's per-connection data_version. It changes when another connection
+   * commits to this file (including raw SQL with no op_log row) and does not
+   * change for this connection's own writes.
+   */
+  getDataVersion(): number {
+    const row = this.db.prepare('PRAGMA data_version').get() as { data_version: number };
+    return Number(row.data_version);
+  }
+
+  /** Cheap poll token for edits from other connections and this connection. */
+  getChangeStamp(): NotebookChangeStamp {
+    const dataVersion = this.getDataVersion();
+    return { revision: this.getRevision(), dataVersion };
+  }
+
   approveOp(opId: number): OpRecord {
-    return this.tx(() => {
+    const approved = this.tx(() => {
       const row = this.getOpRow(opId);
       if (!row) throw new Error(`Change not found: #${opId}`);
       if (row.status !== 'pending') throw new Error(`Change #${opId} is ${row.status}, not pending`);
@@ -2948,6 +3146,10 @@ export class Notebook {
       this.db.prepare("UPDATE op_log SET status = 'applied' WHERE id = ?").run(opId);
       return this.getOp(opId)!;
     });
+    // Approval applies a pending change without adding a new op_log id, so
+    // neither revision nor data_version moves. Cached reads must miss anyway.
+    this.contentEpoch += 1;
+    return approved;
   }
 
   rejectOp(opId: number): OpRecord {
@@ -3519,7 +3721,7 @@ export class Notebook {
     ) {
       throw new Error('Sync snapshot is incomplete.');
     }
-    return this.tx(() => {
+    const result = this.tx(() => {
       // Tokens are local and never read from the incoming snapshot. Keep the
       // existing hash when a connection with the same name survives the import.
       const localTokens = this.localConnectionTokenHashes();
@@ -3622,6 +3824,10 @@ export class Notebook {
       }
       return { revision: this.getRevision() };
     });
+    // Replacing rows on this connection moves no revision when the imported
+    // op_log has the same newest id, so make cached reads miss explicitly.
+    this.contentEpoch += 1;
+    return result;
   }
 
   getSyncConfig(): SyncConfigView {
@@ -3649,9 +3855,15 @@ export class Notebook {
   }
 
   getState(): NotebookState {
+    // Capture both stamp parts before reading data. If another connection
+    // commits while rows are being read, the stored stamp is older than the
+    // new data and the next poll loads the state again instead of missing it.
+    const dataVersion = this.getDataVersion();
+    const revision = this.getRevision();
     return {
       path: this.filePath,
-      revision: this.getRevision(),
+      revision,
+      dataVersion,
       pages: this.listPages(),
       tags: this.listTags(),
       entities: this.listEntities({ limit: 2000 }),

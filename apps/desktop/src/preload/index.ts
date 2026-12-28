@@ -7,6 +7,7 @@ import type {
   CsvImportInput,
   ExportResult,
   ImportResult,
+  NotebookChangeStamp,
   NotebookState,
   OpRecord,
   PageInfo,
@@ -185,6 +186,7 @@ const api = {
     ipcRenderer.invoke('endpaper:openAttachment', payload),
   openLink: (url: string): Promise<OpenLinkResult> => ipcRenderer.invoke('endpaper:openLink', url),
   getRevision: (): Promise<number> => ipcRenderer.invoke('endpaper:getRevision'),
+  getChangeStamp: (): Promise<NotebookChangeStamp> => ipcRenderer.invoke('endpaper:getChangeStamp'),
   getInfo: (): Promise<AppInfo> => ipcRenderer.invoke('endpaper:getInfo'),
 };
 

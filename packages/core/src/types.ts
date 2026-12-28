@@ -285,12 +285,24 @@ export interface OpRecord {
 export interface NotebookState {
   path: string;
   revision: number;
+  /** SQLite PRAGMA data_version for this connection. Changes when another connection commits. */
+  dataVersion: number;
   pages: PageInfo[];
   tags: TagSchema[];
   entities: EntityRecord[];
   connections: ConnectionRecord[];
   ops: OpRecord[];
   comments: Comment[];
+}
+
+/**
+ * Cheap change stamp for polling. `dataVersion` catches writes by other
+ * connections, including raw SQL that appends no op_log row; `revision` is
+ * the newest op_log id. A connection's own writes move `revision` only.
+ */
+export interface NotebookChangeStamp {
+  revision: number;
+  dataVersion: number;
 }
 
 export interface WriteResult {

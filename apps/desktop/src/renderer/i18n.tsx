@@ -553,6 +553,10 @@ const zh: Record<string, string> = {
   'Live updates reconnecting…': '正在重新连接实时更新…',
   'Live updates stopped: {error}': '实时更新已停止：{error}',
   'Live updates off': '实时更新已关闭',
+
+  // Scale views
+  'Show more ({remaining} remaining)': '显示更多（还剩 {remaining} 项）',
+  'Show more cards ({remaining} remaining)': '显示更多卡片（还剩 {remaining} 张）',
 };
 
 export function languageLocale(language: Language): string {

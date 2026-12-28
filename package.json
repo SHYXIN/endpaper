@@ -15,6 +15,7 @@
     "test:mcp": "pnpm --filter @endpaper/core build && pnpm --filter @endpaper/mcp build && vitest run packages/mcp/test",
     "test": "pnpm --filter @endpaper/core build && pnpm --filter @endpaper/mcp build && pnpm --filter @endpaper/sync-server build && vitest run packages/core/test packages/mcp/test packages/sync-server/test apps/desktop/test",
     "test:desktop": "vitest run apps/desktop/test",
+    "benchmark": "vitest run packages/core/test/performance.test.ts apps/desktop/test/scale-performance.test.ts",
     "test:sync": "pnpm --filter @endpaper/core build && pnpm --filter @endpaper/sync-server build && vitest run packages/sync-server/test",
     "test:e2e": "pnpm --filter @endpaper/core build && pnpm --filter @endpaper/mcp build && pnpm --filter @endpaper/sync-server build && pnpm --filter @endpaper/desktop test:e2e",
     "verify": "pnpm test && pnpm test:e2e",

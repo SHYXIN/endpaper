@@ -383,6 +383,7 @@ function registerIpc(): void {
     return { state: nb().getState(), result };
   });
   ipcMain.handle('endpaper:getRevision', () => nb().getRevision());
+  ipcMain.handle('endpaper:getChangeStamp', () => nb().getChangeStamp());
   ipcMain.handle('endpaper:openAttachment', (_event, payload: AttachmentOpenPayload) => openAttachment(payload));
   ipcMain.handle('endpaper:openLink', (_event, url: unknown) => openLink(url));
   ipcMain.handle('endpaper:getInfo', () => {

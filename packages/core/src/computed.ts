@@ -141,7 +141,23 @@ class FormulaParser {
   }
 }
 
-function parseFormula(expression: string): { ast: FormulaNode | null; error: string | null } {
+type ParsedFormula = { ast: FormulaNode | null; error: string | null };
+
+// Formulas are pure strings. Parsing a formula field is repeated for every
+// entity that uses the schema, so remember a bounded set of parsed ASTs.
+const formulaParseCache = new Map<string, ParsedFormula>();
+const FORMULA_PARSE_CACHE_LIMIT = 256;
+
+function parseFormula(expression: string): ParsedFormula {
+  const cached = formulaParseCache.get(expression);
+  if (cached) return cached;
+  const parsed = parseFormulaUncached(expression);
+  if (formulaParseCache.size >= FORMULA_PARSE_CACHE_LIMIT) formulaParseCache.clear();
+  formulaParseCache.set(expression, parsed);
+  return parsed;
+}
+
+function parseFormulaUncached(expression: string): ParsedFormula {
   if (expression.trim() === '') return { ast: null, error: 'Formula is required' };
   const tokens = tokenize(expression);
   if (typeof tokens === 'string') return { ast: null, error: tokens };
@@ -328,6 +344,7 @@ function evaluateComputedField(entity: ComputedEntityInput, def: FieldDef, ctx: 
 export function deriveComputedFields(
   entities: ReadonlyArray<ComputedEntityInput>,
   tags: ReadonlyArray<TagSchema>,
+  onlyIds?: ReadonlySet<string>,
 ): Map<string, Record<string, number | null>> {
   const entitiesById = new Map<string, ComputedEntityInput>();
   for (const entity of entities) entitiesById.set(entity.id, entity);
@@ -338,11 +355,16 @@ export function deriveComputedFields(
     visiting: new Set(),
   };
   const result = new Map<string, Record<string, number | null>>();
+  // Filter the schema once per tag instead of once per entity.
+  const computedDefsByTag = new Map<string, FieldDef[]>();
+  for (const tag of tags) {
+    const computedDefs = tag.fields.filter((def) => isComputedField(def));
+    if (computedDefs.length > 0) computedDefsByTag.set(tag.name, computedDefs);
+  }
   for (const entity of entities) {
-    const schema = ctx.tags.get(entity.tag);
-    if (!schema) continue;
-    const computedDefs = schema.fields.filter((def) => isComputedField(def));
-    if (computedDefs.length === 0) continue;
+    if (onlyIds && !onlyIds.has(entity.id)) continue;
+    const computedDefs = computedDefsByTag.get(entity.tag);
+    if (!computedDefs) continue;
     const values: Record<string, number | null> = {};
     for (const def of computedDefs) values[def.key] = evaluateComputedField(entity, def, ctx);
     result.set(entity.id, values);

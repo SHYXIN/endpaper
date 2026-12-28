@@ -1,17 +1,17 @@
 // End-to-end acceptance for Endpaper v0.1. Drives the real Electron app and a real stdio MCP client.
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { deflateSync } from 'node:zlib';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { Notebook, deriveSyncKey, encryptSnapshot, fieldsForTagChange } from '@endpaper/core';
+import { Notebook, deriveSyncKey, encryptSnapshot, fieldsForTagChange, normalizeTagFields } from '@endpaper/core';
 import { _electron as electron } from 'playwright';
 
 const require = createRequire(import.meta.url);
@@ -63,6 +63,15 @@ async function waitFor(fn, message, timeout = 12000) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error(`${message}${lastError ? ` (last error: ${lastError.message})` : ''}`);
+}
+
+function execFileAsync(file, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, { encoding: 'utf8', ...options }, (error, stdout, stderr) => {
+      if (error) reject(new Error(`external process failed: ${error.message}${stderr ? `\n${stderr}` : ''}`));
+      else resolve({ stdout, stderr });
+    });
+  });
 }
 
 async function step(name, fn) {
@@ -8609,6 +8618,596 @@ try {
       dataUnchanged: true,
       finalPreference: 'en',
     };
+  });
+
+  await step('criterion 38: P3-06 large notebook search and chunked views stay responsive', async () => {
+    const SCALE_TAG = 'scalee2e';
+    const ARCHIVE_TAG = 'archivee2e';
+    const SCALE_ENTITIES = 3000;
+    const ARCHIVE_ENTITIES = 1500;
+    const STATE_LIMIT = 2000;
+    const TABLE_CHUNK = 50;
+    const BOARD_CHUNK = 25;
+    const GALLERY_CHUNK = 50;
+    const CALENDAR_CHUNK = 50;
+    const BUDGET_MS = 3000;
+    const pad = (value, width) => String(value).padStart(width, '0');
+    const scaleId = (index) => `scale-e2e-${pad(index, 4)}`;
+    const archiveId = (index) => `archive-e2e-${pad(index, 4)}`;
+    const baseline = {
+      tags: JSON.stringify(nb.listTags()),
+      pages: JSON.stringify(nb.listPages()),
+      entities: JSON.stringify(nb.listEntities({ limit: 100000 })),
+      today: JSON.stringify(nb.getPage('page-today')),
+      revision: nb.getRevision(),
+    };
+    const savedViewsBefore = await page.evaluate(() => window.localStorage.getItem('endpaper.savedViews'));
+    const timings = {};
+    expect(
+      (await page.locator(`[data-testid="side-tag-${SCALE_TAG}"]`).count()) === 0,
+      'the temporary scale tag should not exist before criterion 38',
+    );
+
+    // Synthetic data lives in the shared notebook file. Inserting it on the
+    // test's raw connection adds no op_log row and moves only data_version on
+    // the app's connection, so the poll must pick it up without a reload.
+    const scaleFields = normalizeTagFields([
+      { key: 'status', label: 'Status', type: 'choice', options: ['Backlog', 'Doing', 'Done'] },
+      { key: 'score', label: 'Score', type: 'number', default: 0 },
+      { key: 'owner', label: 'Owner', type: 'text', default: '' },
+      { key: 'note', label: 'Note', type: 'text', default: '' },
+      { key: 'due', label: 'Due', type: 'date', default: '' },
+      { key: 'doubled', label: 'Doubled', type: 'formula', formula: 'score * 2' },
+    ]);
+    const archiveFields = normalizeTagFields([
+      { key: 'note', label: 'Note', type: 'text', default: '' },
+    ]);
+    raw.exec('PRAGMA busy_timeout = 5000;');
+    let datasetBlocks = 0;
+    raw.exec('BEGIN IMMEDIATE');
+    try {
+      const insertTag = raw.prepare('INSERT INTO tags (name, icon, color, schema_json) VALUES (?, ?, ?, ?)');
+      insertTag.run(SCALE_TAG, 'star', 'blue', JSON.stringify(scaleFields));
+      insertTag.run(ARCHIVE_TAG, 'tag', 'gray', JSON.stringify(archiveFields));
+      const insertPage = raw.prepare(
+        "INSERT INTO blocks (id, parent_id, page_parent_id, position, kind, text, tag) VALUES (?, NULL, NULL, ?, 'page', ?, NULL)",
+      );
+      const insertBlock = raw.prepare(
+        'INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)',
+      );
+      const insertEntity = raw.prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)');
+      for (let page = 1; page <= 3; page += 1) {
+        insertPage.run(`scale-e2e-page-${page}`, 100 + page, `Scale E2E Page ${page}`);
+        datasetBlocks += 1;
+      }
+      for (let index = 0; index < SCALE_ENTITIES; index += 1) {
+        const id = scaleId(index);
+        const parent = `scale-e2e-page-${(index % 3) + 1}`;
+        const status = ['Backlog', 'Doing', 'Done'][index % 3];
+        const fields = {
+          status,
+          score: index % 100,
+          owner: `Owner ${pad(index % 50, 2)}`,
+          note: index === 1500 ? 'needle-marker-e2e-1500' : '',
+          due: index % 20 === 0 ? `2026-10-${pad(1 + (Math.floor(index / 20) % 28), 2)}` : '',
+        };
+        insertBlock.run(id, parent, index + 1, 'bullet', `0 Scale E2E Item ${pad(index, 4)}`, SCALE_TAG);
+        insertEntity.run(id, SCALE_TAG, JSON.stringify(fields));
+        datasetBlocks += 1;
+      }
+      for (let index = 0; index < ARCHIVE_ENTITIES; index += 1) {
+        const id = archiveId(index);
+        const parent = `scale-e2e-page-${(index % 3) + 1}`;
+        insertBlock.run(
+          id,
+          parent,
+          SCALE_ENTITIES + index + 1,
+          'bullet',
+          `Z-Archive E2E Item ${pad(index, 4)}`,
+          ARCHIVE_TAG,
+        );
+        insertEntity.run(id, ARCHIVE_TAG, JSON.stringify({ note: index === 1499 ? 'needle-archive-e2e' : '' }));
+        datasetBlocks += 1;
+      }
+      raw.exec('COMMIT');
+    } catch (error) {
+      try {
+        raw.exec('ROLLBACK');
+      } catch {}
+      throw error;
+    }
+
+    try {
+      const expectedEntities = JSON.parse(baseline.entities).length + SCALE_ENTITIES + ARCHIVE_ENTITIES;
+      expect(nb.listEntities({ limit: 100000 }).length === expectedEntities, 'the synthetic entities were not inserted');
+      expect(nb.getState().entities.length === STATE_LIMIT, 'the app state should hold the first 2000 sorted entities');
+
+      // The app notices the raw insert through data_version and reloads state.
+      await waitFor(
+        async () => (await page.locator(`[data-testid="side-tag-${SCALE_TAG}"]`).count()) === 1,
+        'the open app did not pick up the raw synthetic dataset',
+        12000,
+      );
+      const timeOriginBefore = await page.evaluate(() => performance.timeOrigin);
+
+      // Open the large tag in Table: first paint must render one chunk only.
+      let started = Date.now();
+      await page.locator(`[data-testid="side-tag-${SCALE_TAG}"]`).click();
+      await waitFor(
+        async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === `#${SCALE_TAG}`,
+        'the scale table did not open',
+        8000,
+      );
+      await waitFor(
+        async () => (await page.locator('#bookTable tbody tr').count()) === TABLE_CHUNK,
+        `the scale table first paint should render ${TABLE_CHUNK} rows`,
+        8000,
+      );
+      timings.tableOpenMs = Date.now() - started;
+      expect(timings.tableOpenMs < BUDGET_MS, `opening the large table took ${timings.tableOpenMs}ms`);
+      expect(
+        ((await page.locator('[data-testid="table-count"]').textContent()) ?? '').trim() === `${STATE_LIMIT} of ${STATE_LIMIT}`,
+        'the table count should describe the full 2000-row filtered set',
+      );
+      expect((await page.locator('#bookTable tbody tr').count()) === TABLE_CHUNK, 'only one table chunk should be in the DOM');
+
+      started = Date.now();
+      await page.locator('[data-testid="table-show-more"]').click();
+      await waitFor(
+        async () => (await page.locator('#bookTable tbody tr').count()) === TABLE_CHUNK * 2,
+        'table-show-more should add the next 50 rows',
+        5000,
+      );
+      timings.tableShowMoreMs = Date.now() - started;
+      expect(timings.tableShowMoreMs < BUDGET_MS, `table-show-more took ${timings.tableShowMoreMs}ms`);
+
+      // Filter and sort across the full 2000-row set, not just the rendered chunk.
+      const tableFilter = page.locator('[data-testid="table-filter"]');
+      await tableFilter.fill('Doing');
+      await waitFor(
+        async () => ((await page.locator('[data-testid="table-count"]').textContent()) ?? '').trim() === '667 of 2000',
+        'the Doing filter should count all 667 matching rows of the full set',
+        5000,
+      );
+      await waitFor(
+        async () => (await page.locator('#bookTable tbody tr').count()) === TABLE_CHUNK,
+        'changing the filter should reset the table to one chunk',
+        5000,
+      );
+      const scoreHeader = page.locator('th:has([data-testid="sort-score"])');
+      await page.locator('[data-testid="sort-score"]').click();
+      await waitFor(async () => (await scoreHeader.getAttribute('aria-sort')) === 'ascending', 'Score should sort ascending');
+      await page.locator('[data-testid="sort-score"]').click();
+      await waitFor(async () => (await scoreHeader.getAttribute('aria-sort')) === 'descending', 'Score should sort descending');
+      await waitFor(
+        async () =>
+          (await page.locator('#bookTable tbody tr').first().getAttribute('data-entity-id')) === 'scale-e2e-0199',
+        'Score descending over the full filtered set should lead with item 0199',
+        5000,
+      );
+
+      // Save this filter and sort as a saved view, change the live state, then
+      // reapply the saved view and prove the full-set behavior comes back.
+      await page.locator('[data-testid="save-view-open"]').click();
+      await page.locator('[data-testid="view-name-input"]').fill('Scale Doing Desc');
+      await page.locator('[data-testid="view-save-submit"]').click();
+      await waitFor(
+        async () => (await page.locator('[data-testid^="saved-view-"]').count()) === 1,
+        'the scale saved view was not created',
+      );
+      const storedViews = await page.evaluate(
+        ({ key, notebook }) => {
+          const stored = window.localStorage.getItem(key);
+          return stored ? JSON.parse(stored)[notebook] ?? [] : [];
+        },
+        { key: 'endpaper.savedViews', notebook: notebookPath },
+      );
+      const scaleView = storedViews.find((view) => view.tag === SCALE_TAG && view.kind === 'table');
+      expect(Boolean(scaleView), 'the scale saved view should be stored under the notebook path');
+      expect(
+        scaleView.filter === 'Doing' && scaleView.sortField === 'score' && scaleView.sortDirection === 'desc',
+        `unexpected scale saved view: ${JSON.stringify(scaleView)}`,
+      );
+      await tableFilter.fill('');
+      await page.locator('[data-testid="sort-name"]').click();
+      await waitFor(
+        async () => (await page.locator('th:has([data-testid="sort-name"])').getAttribute('aria-sort')) === 'ascending',
+        'clearing the saved view sort should sort by Name ascending',
+      );
+      await waitFor(
+        async () => (await page.locator('#bookTable tbody tr').count()) === TABLE_CHUNK,
+        'clearing the filter should return to one chunk',
+      );
+      started = Date.now();
+      await page.locator(`[data-testid="saved-view-${scaleView.id}"]`).click();
+      await waitFor(async () => (await tableFilter.inputValue()) === 'Doing', 'the saved view did not reapply its filter');
+      await waitFor(async () => (await scoreHeader.getAttribute('aria-sort')) === 'descending', 'the saved view did not reapply its Score sort');
+      await waitFor(
+        async () =>
+          (await page.locator('#bookTable tbody tr').count()) === TABLE_CHUNK &&
+          (await page.locator('#bookTable tbody tr').first().getAttribute('data-entity-id')) === 'scale-e2e-0199',
+        'the reapplied saved view should lead with item 0199 and render one chunk',
+        5000,
+      );
+      timings.savedViewApplyMs = Date.now() - started;
+      expect(timings.savedViewApplyMs < BUDGET_MS, `applying the saved view took ${timings.savedViewApplyMs}ms`);
+
+      // Search over the 4500-entity corpus narrows to the unique hit, and a
+      // nonsense query reports no matches instead of freezing.
+      const searchInput = page.locator('[data-testid="global-search"]');
+      await searchInput.click();
+      started = Date.now();
+      await searchInput.fill('needle-marker-e2e-1500');
+      await page.waitForSelector('[data-testid="search-hit-entity-scale-e2e-1500"]', { timeout: 5000 });
+      timings.searchHitMs = Date.now() - started;
+      expect(timings.searchHitMs < BUDGET_MS, `searching for a unique hit took ${timings.searchHitMs}ms`);
+      expect(
+        (await page.locator('[data-testid^="search-hit-"]').count()) === 1,
+        'the unique needle should narrow search to exactly one hit',
+      );
+      started = Date.now();
+      await searchInput.fill('no-such-p3-06-scale-token-xyzzy');
+      await page.waitForSelector('[data-testid="search-empty"]', { timeout: 5000 });
+      timings.searchMissMs = Date.now() - started;
+      expect(timings.searchMissMs < BUDGET_MS, `searching for a missing token took ${timings.searchMissMs}ms`);
+      await page.locator('[data-testid="global-search-clear"]').click();
+      await waitFor(
+        async () => (await page.locator('[data-testid="search-results"]').count()) === 0,
+        'clearing search did not close the results panel',
+      );
+
+      // Board: three status columns, 25 cards each on first paint.
+      started = Date.now();
+      await page.locator('[data-testid="view-board"]').click();
+      await waitFor(
+        async () => (await page.locator('[data-testid="board-view"] h1').textContent())?.trim() === `#${SCALE_TAG}`,
+        'the scale board did not open',
+      );
+      await waitFor(
+        async () => (await page.locator('[data-testid="board-view"] .board-card').count()) === BOARD_CHUNK * 3,
+        'the scale board first paint should render 25 cards in each of 3 columns',
+        8000,
+      );
+      timings.boardOpenMs = Date.now() - started;
+      expect(timings.boardOpenMs < BUDGET_MS, `opening the large board took ${timings.boardOpenMs}ms`);
+      expect(
+        ((await page.locator('[data-testid="board-count-Doing"]').textContent()) ?? '').trim() === '667',
+        'the board column count should still describe the full filtered set',
+      );
+      started = Date.now();
+      await page.locator('[data-testid="board-show-more"]').click();
+      await waitFor(
+        async () => (await page.locator('[data-testid="board-view"] .board-card').count()) === BOARD_CHUNK * 6,
+        'board-show-more should add 25 cards per column',
+        5000,
+      );
+      timings.boardShowMoreMs = Date.now() - started;
+      expect(timings.boardShowMoreMs < BUDGET_MS, `board-show-more took ${timings.boardShowMoreMs}ms`);
+
+      // Gallery: 50 cards first, then 100 after Show more.
+      started = Date.now();
+      await page.locator('[data-testid="view-gallery"]').click();
+      await waitFor(
+        async () => (await page.locator('[data-testid="gallery-view"] h1').textContent())?.trim() === `#${SCALE_TAG}`,
+        'the scale gallery did not open',
+      );
+      await waitFor(
+        async () => (await page.locator('[data-testid^="gallery-card-"]').count()) === GALLERY_CHUNK,
+        'the scale gallery first paint should render 50 cards',
+        8000,
+      );
+      timings.galleryOpenMs = Date.now() - started;
+      expect(timings.galleryOpenMs < BUDGET_MS, `opening the large gallery took ${timings.galleryOpenMs}ms`);
+      started = Date.now();
+      await page.locator('[data-testid="gallery-show-more"]').click();
+      await waitFor(
+        async () => (await page.locator('[data-testid^="gallery-card-"]').count()) === GALLERY_CHUNK * 2,
+        'gallery-show-more should add the next 50 cards',
+        5000,
+      );
+      timings.galleryShowMoreMs = Date.now() - started;
+      expect(timings.galleryShowMoreMs < BUDGET_MS, `gallery-show-more took ${timings.galleryShowMoreMs}ms`);
+
+      // Calendar: the month grid is bounded; the undated section renders one
+      // 50-chip chunk and grows on demand.
+      started = Date.now();
+      await page.locator('[data-testid="view-calendar"]').click();
+      await waitFor(
+        async () => (await page.locator('[data-testid="calendar-view"] h1').textContent())?.trim() === `#${SCALE_TAG}`,
+        'the scale calendar did not open',
+      );
+      await waitFor(
+        async () => (await page.locator('[data-testid="calendar-undated-show-more"]').count()) === 1,
+        'the calendar undated list should be chunked for the large tag',
+        8000,
+      );
+      expect(
+        (await page.locator('[data-testid="calendar-undated"] [data-testid^="calendar-entity-"]').count()) === CALENDAR_CHUNK,
+        'the calendar undated list should render only its first 50-chip chunk',
+      );
+      timings.calendarOpenMs = Date.now() - started;
+      expect(timings.calendarOpenMs < BUDGET_MS, `opening the large calendar took ${timings.calendarOpenMs}ms`);
+      started = Date.now();
+      await page.locator('[data-testid="calendar-undated-show-more"]').click();
+      await waitFor(
+        async () =>
+          (await page.locator('[data-testid="calendar-undated"] [data-testid^="calendar-entity-"]').count()) ===
+          CALENDAR_CHUNK * 2,
+        'calendar-undated-show-more should add the next 50 chips',
+        5000,
+      );
+      timings.calendarShowMoreMs = Date.now() - started;
+      expect(timings.calendarShowMoreMs < BUDGET_MS, `calendar undated show more took ${timings.calendarShowMoreMs}ms`);
+
+      // Back to the table: the saved view is still listed and applies to the
+      // full filtered set after the view switch.
+      await page.locator('[data-testid="view-table"]').click();
+      await waitFor(
+        async () => (await page.locator('[data-testid="table-view"] h1').textContent())?.trim() === `#${SCALE_TAG}`,
+        'the scale table did not reopen',
+      );
+      await waitFor(
+        async () => (await page.locator(`[data-testid="saved-view-${scaleView.id}"]`).count()) === 1,
+        'the scale saved view disappeared after switching views',
+      );
+      await page.locator(`[data-testid="saved-view-${scaleView.id}"]`).click();
+      await waitFor(async () => (await page.locator('[data-testid="table-filter"]').inputValue()) === 'Doing', 'the saved view filter was lost after switching views');
+      await waitFor(
+        async () =>
+          (await page.locator('#bookTable tbody tr').count()) === TABLE_CHUNK &&
+          (await page.locator('#bookTable tbody tr').first().getAttribute('data-entity-id')) === 'scale-e2e-0199',
+        'the saved view sort should apply to the full set after switching views',
+        5000,
+      );
+      expect(
+        (await page.evaluate(() => performance.timeOrigin)) === timeOriginBefore,
+        'the large-dataset interactions should not reload the window',
+      );
+
+      // Cleanup: delete the saved view through the UI, remove the synthetic
+      // rows on the raw connection, and prove the baseline is restored.
+      await page.locator(`[data-testid="view-delete-${scaleView.id}"]`).click();
+      await waitFor(
+        async () => (await page.locator('[data-testid^="saved-view-"]').count()) === 0,
+        'deleting the scale saved view failed',
+      );
+      await page.evaluate(
+        ({ key, value }) => {
+          if (value === null) window.localStorage.removeItem(key);
+          else window.localStorage.setItem(key, value);
+        },
+        { key: 'endpaper.savedViews', value: savedViewsBefore },
+      );
+      raw.exec('BEGIN IMMEDIATE');
+      try {
+        raw.prepare("DELETE FROM entities WHERE id LIKE 'scale-e2e-%' OR id LIKE 'archive-e2e-%'").run();
+        raw.prepare("DELETE FROM blocks WHERE id LIKE 'scale-e2e-%' OR id LIKE 'archive-e2e-%'").run();
+        raw.prepare('DELETE FROM tags WHERE name IN (?, ?)').run(SCALE_TAG, ARCHIVE_TAG);
+        raw.exec('COMMIT');
+      } catch (error) {
+        try {
+          raw.exec('ROLLBACK');
+        } catch {}
+        throw error;
+      }
+      await waitFor(
+        async () => (await page.locator(`[data-testid="side-tag-${SCALE_TAG}"]`).count()) === 0,
+        'the open app did not drop the removed scale tag after cleanup',
+        12000,
+      );
+      expect(JSON.stringify(nb.listTags()) === baseline.tags, 'cleanup did not restore the baseline tags');
+      expect(JSON.stringify(nb.listPages()) === baseline.pages, 'cleanup did not restore the baseline pages');
+      expect(
+        JSON.stringify(nb.listEntities({ limit: 100000 })) === baseline.entities,
+        'cleanup did not restore the baseline entities',
+      );
+      expect(JSON.stringify(nb.getPage('page-today')) === baseline.today, 'cleanup did not restore page-today');
+      expect(nb.getRevision() === baseline.revision, 'raw dataset cleanup should not append op_log rows');
+      await page.locator('[data-testid="view-doc"]').click();
+      await page.waitForSelector('[data-testid="document-view"]');
+      await waitFor(
+        async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+        'the scale check did not return to page-today in document view',
+      );
+      await waitFor(
+        async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved',
+        'save status did not settle after the scale check',
+      );
+      console.log(
+        `[p3-06-e2e] 4500 entities (3000 scalee2e + 1500 archivee2e, ${datasetBlocks} blocks), 2000 in app state; timings ms: ${JSON.stringify(
+          timings,
+        )}`,
+      );
+      return {
+        dataset: {
+          scaleEntities: SCALE_ENTITIES,
+          archiveEntities: ARCHIVE_ENTITIES,
+          blocks: datasetBlocks,
+          pages: 3,
+          tags: [SCALE_TAG, ARCHIVE_TAG],
+          stateEntities: STATE_LIMIT,
+          rawInsertAddedOps: 0,
+        },
+        chunks: {
+          table: TABLE_CHUNK,
+          boardPerColumn: BOARD_CHUNK,
+          gallery: GALLERY_CHUNK,
+          calendarUndated: CALENDAR_CHUNK,
+        },
+        timingsMs: timings,
+        budgetMs: BUDGET_MS,
+        search: { hit: 'needle-marker-e2e-1500 -> 1 hit', miss: 'no matches' },
+        savedView: { name: 'Scale Doing Desc', filter: 'Doing', sort: 'score desc', fullSetCount: 667, firstRow: 'scale-e2e-0199' },
+        cleanup: 'saved view deleted, localStorage restored, raw rows removed, baseline tags/pages/entities/page-today compared equal, no op_log rows added',
+        noReload: true,
+      };
+    } finally {
+      // Safety cleanup if an assertion failed before the happy-path cleanup.
+      try {
+        raw.prepare("DELETE FROM entities WHERE id LIKE 'scale-e2e-%' OR id LIKE 'archive-e2e-%'").run();
+        raw.prepare("DELETE FROM blocks WHERE id LIKE 'scale-e2e-%' OR id LIKE 'archive-e2e-%'").run();
+        raw.prepare('DELETE FROM tags WHERE name IN (?, ?)').run(SCALE_TAG, ARCHIVE_TAG);
+      } catch {}
+      try {
+        await page.evaluate(
+          ({ key, value }) => {
+            if (value === null) window.localStorage.removeItem(key);
+            else window.localStorage.setItem(key, value);
+          },
+          { key: 'endpaper.savedViews', value: savedViewsBefore },
+        );
+      } catch {}
+    }
+  });
+
+  await step('criterion 39: P3-06 external Notebook API and raw SQL edits reach the open app without reload', async () => {
+    expect(
+      (await page.locator('[data-testid="document-view"]').count()) === 1 &&
+        (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'criterion 39 should start on page-today in document view',
+    );
+    const coreUrl = pathToFileURL(path.resolve(appRoot, '../../packages/core/dist/index.js')).href;
+    const scriptPath = path.join(tmp, 'p3-06-external-edit.mjs');
+    writeFileSync(
+      scriptPath,
+      [
+        `import { Notebook } from ${JSON.stringify(coreUrl)};`,
+        "import { DatabaseSync } from 'node:sqlite';",
+        'const [mode, file, entityId, field, value] = process.argv.slice(2);',
+        'if (mode === "api") {',
+        '  const notebook = Notebook.open(file);',
+        '  try { notebook.updateEntityFields(entityId, { [field]: value }); } finally { notebook.close(); }',
+        '} else if (mode === "raw") {',
+        '  const raw = new DatabaseSync(file);',
+        '  try {',
+        '    const row = raw.prepare("SELECT fields_json FROM entities WHERE id = ?").get(entityId);',
+        '    if (!row) throw new Error("entity missing: " + entityId);',
+        '    const fields = JSON.parse(row.fields_json);',
+        '    fields[field] = value;',
+        '    raw.prepare("UPDATE entities SET fields_json = ? WHERE id = ?").run(JSON.stringify(fields), entityId);',
+        '  } finally { raw.close(); }',
+        '} else {',
+        '  throw new Error("unknown mode: " + mode);',
+        '}',
+        '',
+      ].join('\n'),
+    );
+    const hobbitBefore = nb.getEntity('book-hobbit');
+    const baselineFields = JSON.stringify(hobbitBefore.fields);
+    const baselineStoredFields = (
+      raw.prepare('SELECT fields_json FROM entities WHERE id = ?').get('book-hobbit')
+    ).fields_json;
+    const baselineStatus = hobbitBefore.fields.status;
+    const baselineAuthor = hobbitBefore.fields.author;
+    const baselineRevision = nb.getRevision();
+    const baselineTimeOrigin = await page.evaluate(() => performance.timeOrigin);
+    const targetStatus = baselineStatus === 'Finished' ? 'Reading' : 'Finished';
+    const rawAuthor = `Raw P3-06 ${Date.now()}`;
+    const timings = {};
+    try {
+      // 1) A normal Notebook API edit in a separate OS process: one new op.
+      let started = Date.now();
+      await execFileAsync(process.execPath, [scriptPath, 'api', notebookPath, 'book-hobbit', 'status', targetStatus]);
+      await waitFor(
+        async () => (await page.locator('[data-testid="chip-book-hobbit-status"]').textContent())?.trim() === targetStatus,
+        'the open app did not show the external Notebook API status edit',
+        8000,
+      );
+      timings.apiEditMs = Date.now() - started;
+      expect(timings.apiEditMs < 5000, `the external Notebook API edit took ${timings.apiEditMs}ms to appear`);
+      const apiRevision = nb.getRevision();
+      expect(apiRevision > baselineRevision, 'the external Notebook API edit should append an op_log row');
+      expect(nb.getEntity('book-hobbit').fields.status === targetStatus, 'the external Notebook API edit is not in the shared file');
+      expect(
+        (await page.evaluate(() => performance.timeOrigin)) === baselineTimeOrigin,
+        'the external Notebook API edit reloaded the window',
+      );
+
+      // 2) Direct SQL on fields_json with no op_log row. data_version is the
+      // only signal, and the revision must be unchanged.
+      const revisionBeforeRaw = nb.getRevision();
+      const stampBeforeRaw = nb.getChangeStamp();
+      started = Date.now();
+      await execFileAsync(process.execPath, [scriptPath, 'raw', notebookPath, 'book-hobbit', 'author', rawAuthor]);
+      const stampAfterRaw = nb.getChangeStamp();
+      expect(stampAfterRaw.revision === revisionBeforeRaw, 'the raw SQL edit must not append an op_log row');
+      expect(stampAfterRaw.dataVersion !== stampBeforeRaw.dataVersion, 'the raw SQL edit must move data_version');
+      await waitFor(
+        async () => (await page.locator('[data-testid="chip-book-hobbit-author"]').textContent())?.trim() === rawAuthor,
+        'the open app did not show the raw SQL author edit without an op',
+        8000,
+      );
+      timings.rawEditMs = Date.now() - started;
+      expect(timings.rawEditMs < 5000, `the raw SQL edit took ${timings.rawEditMs}ms to appear`);
+      expect(nb.getEntity('book-hobbit').fields.author === rawAuthor, 'the raw SQL edit is not in the shared file');
+      expect(
+        (await page.evaluate(() => performance.timeOrigin)) === baselineTimeOrigin,
+        'the raw SQL edit reloaded the window',
+      );
+
+      // Restore through the same external paths and wait for the UI and file
+      // to match the baseline again.
+      await execFileAsync(process.execPath, [scriptPath, 'api', notebookPath, 'book-hobbit', 'status', baselineStatus]);
+      await waitFor(
+        async () => (await page.locator('[data-testid="chip-book-hobbit-status"]').textContent())?.trim() === baselineStatus,
+        'the restored status did not reach the document',
+        8000,
+      );
+      await execFileAsync(process.execPath, [scriptPath, 'raw', notebookPath, 'book-hobbit', 'author', baselineAuthor]);
+      await waitFor(
+        async () => (await page.locator('[data-testid="chip-book-hobbit-author"]').textContent())?.trim() === baselineAuthor,
+        'the restored author did not reach the document',
+        8000,
+      );
+      expect(
+        JSON.stringify(nb.getEntity('book-hobbit').fields) === baselineFields,
+        'external-edit cleanup did not restore the Hobbit fields',
+      );
+      expect(
+        (await page.evaluate(() => performance.timeOrigin)) === baselineTimeOrigin,
+        'external edit cleanup reloaded the window',
+      );
+      console.log(`[p3-06-e2e] external edits without reload, timings ms: ${JSON.stringify(timings)}`);
+      return {
+        externalProcess: 'node temp script importing packages/core/dist/index.js (own SQLite connections)',
+        apiEdit: {
+          field: 'status',
+          from: baselineStatus,
+          to: targetStatus,
+          observedMs: timings.apiEditMs,
+          revisionBefore: baselineRevision,
+          revisionAfter: apiRevision,
+          appendedOp: true,
+          noReload: true,
+        },
+        rawSqlEdit: {
+          field: 'author',
+          value: rawAuthor,
+          observedMs: timings.rawEditMs,
+          revisionBefore: revisionBeforeRaw,
+          revisionAfter: stampAfterRaw.revision,
+          revisionUnchanged: true,
+          dataVersionMoved: true,
+          noReload: true,
+        },
+        restore: { status: baselineStatus, author: baselineAuthor, fieldsEqualBaseline: true },
+        cleanup: 'temp external script deleted; Hobbit fields restored via the external paths; appended normal op rows remain as history',
+      };
+    } finally {
+      rmSync(scriptPath, { force: true });
+      try {
+        if (nb.getEntity('book-hobbit').fields.status !== baselineStatus) {
+          nb.updateEntityFields('book-hobbit', { status: baselineStatus });
+        }
+      } catch {}
+      try {
+        const current = nb.getEntity('book-hobbit');
+        if (current && JSON.stringify(current.fields) !== baselineFields) {
+          // Restore the exact stored fields_json (source values only).
+          raw.prepare('UPDATE entities SET fields_json = ? WHERE id = ?').run(baselineStoredFields, 'book-hobbit');
+        }
+      } catch {}
+    }
   });
 
   const failed = results.filter((r) => !r.ok);
