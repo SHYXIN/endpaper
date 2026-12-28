@@ -130,7 +130,7 @@ export function BlockEditor({
   initialBlocks: EditorBlock[];
   onChange: (blocks: BlockInput[]) => void;
 }) {
-  const { t } = useI18n();
+  const { t, tc } = useI18n();
   const ctx = useContext(EditorContext);
   const [menu, setMenu] = useState<MentionMenuState | null>(null);
   const [menuPosition, setMenuPosition] = useState<MentionMenuPosition | null>(null);
@@ -741,7 +741,7 @@ export function BlockEditor({
       ) : null}
       {attachError ? (
         <p className="attachment-error" role="alert" data-testid="attachment-error">
-          {attachError}
+          {tc(attachError)}
         </p>
       ) : null}
     </>

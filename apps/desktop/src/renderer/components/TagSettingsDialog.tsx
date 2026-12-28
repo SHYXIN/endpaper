@@ -10,7 +10,6 @@ import {
 import { validateFormulaSyntax } from '@endpaper/core/computed';
 import { useI18n } from '../i18n';
 import { isNumericFieldType } from '../computedDisplay';
-import { localizeFieldError } from '../fieldErrors';
 import {
   TAG_COLOR_LABELS,
   TAG_ICON_LABELS,
@@ -81,7 +80,7 @@ interface Props {
 }
 
 export function TagSettingsDialog({ schema, tags, onClose, onSave, onRename, onUpdateMeta, onDelete }: Props) {
-  const { t } = useI18n();
+  const { t, tc } = useI18n();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [rows, setRows] = useState<DraftField[]>(() =>
     schema.fields.map((def) => ({
@@ -222,7 +221,7 @@ export function TagSettingsDialog({ schema, tags, onClose, onSave, onRename, onU
       dialogRef.current?.close();
       onClose();
     } catch (err) {
-      setError(localizeFieldError(t, err));
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -236,7 +235,7 @@ export function TagSettingsDialog({ schema, tags, onClose, onSave, onRename, onU
       const tag = await onRename(nameDraft);
       setNameDraft(tag.name);
     } catch (err) {
-      setError(localizeFieldError(t, err));
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setRenaming(false);
     }
@@ -256,7 +255,7 @@ export function TagSettingsDialog({ schema, tags, onClose, onSave, onRename, onU
     } catch (err) {
       setIconDraft(previous.icon);
       setColorDraft(previous.color);
-      setError(localizeFieldError(t, err));
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingMeta(false);
     }
@@ -277,7 +276,7 @@ export function TagSettingsDialog({ schema, tags, onClose, onSave, onRename, onU
     try {
       await onDelete();
     } catch (err) {
-      setError(localizeFieldError(t, err));
+      setError(err instanceof Error ? err.message : String(err));
       setDeleting(false);
     }
   }
@@ -637,7 +636,7 @@ export function TagSettingsDialog({ schema, tags, onClose, onSave, onRename, onU
         </div>
         {error ? (
           <p className="dialog-error" role="alert" data-testid="tag-settings-error">
-            {error}
+            {tc(error)}
           </p>
         ) : null}
       </div>

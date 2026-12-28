@@ -9,7 +9,7 @@ import type {
   SyncResult,
   SyncWatchStatus,
 } from '@endpaper/core';
-import { languageLocale, useI18n, type Translate } from '../i18n';
+import { languageLocale, useI18n, type Translate, type TranslateCore } from '../i18n';
 
 interface Props {
   config: SyncConfigView | null;
@@ -35,13 +35,13 @@ function intervalLabel(ms: number, t: Translate): string {
   return ms < 1000 ? t('{value} ms', { value: ms }) : t('{value} s', { value: Math.round(ms / 1000) });
 }
 
-function liveStatusLabel(status: SyncWatchStatus | null | undefined, t: Translate): string {
+function liveStatusLabel(status: SyncWatchStatus | null | undefined, t: Translate, tc: TranslateCore): string {
   const state = status?.state;
   if (state === 'live') return t('Live updates connected');
   if (state === 'connecting') return t('Connecting live updates…');
   if (state === 'retrying') return t('Live updates reconnecting…');
   if (state === 'error') {
-    return t('Live updates stopped: {error}', { error: status?.error ?? t('Unknown error') });
+    return t('Live updates stopped: {error}', { error: tc(status?.error ?? t('Unknown error')) });
   }
   return t('Live updates off');
 }
@@ -83,7 +83,7 @@ export function SyncDrawer({
   onPrune,
   onSetAutoSync,
 }: Props) {
-  const { t, language } = useI18n();
+  const { t, tc, language } = useI18n();
   const locale = languageLocale(language);
   const [serverUrl, setServerUrl] = useState(config?.serverUrl ?? 'http://127.0.0.1:8787');
   const [notebookId, setNotebookId] = useState(config?.notebookId ?? `nb-${Math.random().toString(36).slice(2, 10)}`);
@@ -342,11 +342,11 @@ export function SyncDrawer({
               data-state={liveStatus?.state ?? 'off'}
               role="status"
             >
-              {liveStatusLabel(liveStatus, t)}
+              {liveStatusLabel(liveStatus, t, tc)}
             </p>
             {result ? (
               <p className={`sync-result action-${result.action}`} data-testid="sync-status" data-action={result.action} role="status">
-                {result.message}
+                {tc(result.message)}
               </p>
             ) : null}
 
@@ -357,7 +357,7 @@ export function SyncDrawer({
                   {t('Choose what to keep for each conflict, then apply. Unrelated changes from both sides are kept.')}
                 </p>
                 {conflict.details.length === 0 ? (
-                  <p className="conflict-summary">{conflict.summary}</p>
+                  <p className="conflict-summary">{tc(conflict.summary)}</p>
                 ) : (
                   conflict.details.map((detail, index) => {
                     const localAllowed = detail.choices.includes('local');
@@ -378,7 +378,7 @@ export function SyncDrawer({
                           {detail.label ? <span className="conflict-label">{detail.label}</span> : null}
                           {detail.field ? <code className="conflict-field">{detail.field}</code> : null}
                         </div>
-                        <p className="conflict-summary">{detail.summary}</p>
+                        <p className="conflict-summary">{tc(detail.summary)}</p>
                         {detail.choices.length === 0 ? (
                           <p className="drawer-sub">
                             {t('This conflict can only be settled with Use all local or Use all remote.')}
@@ -444,7 +444,7 @@ export function SyncDrawer({
                 </button>
                 {conflictError ? (
                   <p className="dialog-error" role="alert" data-testid="conflict-error">
-                    {conflictError}
+                    {tc(conflictError)}
                   </p>
                 ) : null}
               </section>
@@ -493,7 +493,7 @@ export function SyncDrawer({
               ) : null}
               {pruneError ? (
                 <p className="dialog-error" role="alert" data-testid="prune-error">
-                  {pruneError}
+                  {tc(pruneError)}
                 </p>
               ) : null}
             </section>
@@ -515,7 +515,7 @@ export function SyncDrawer({
 
         {error ? (
           <p className="dialog-error" role="alert" data-testid="sync-error">
-            {error}
+            {tc(error)}
           </p>
         ) : null}
       </aside>

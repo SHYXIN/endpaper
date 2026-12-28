@@ -58,7 +58,7 @@ export function TableView({
   onBulkDelete,
   onError,
 }: Props) {
-  const { t, language } = useI18n();
+  const { t, tc, language } = useI18n();
   const [filter, setFilter] = useState('');
   const [sort, setSort] = useState<SortState>({ key: 'name', dir: 'ascending' });
   const [hiddenColumns, setHiddenColumns] = useState<string[]>([]);
@@ -511,7 +511,7 @@ export function TableView({
           </div>
           {bulkError ? (
             <p className="bulk-error" role="alert" data-testid="bulk-error">
-              {bulkError}
+              {tc(bulkError)}
             </p>
           ) : null}
         </div>

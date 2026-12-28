@@ -28,7 +28,7 @@ function optionId(hit: SearchHit): string {
 }
 
 export function GlobalSearch({ tags, onOpenHit }: { tags: TagSchema[]; onOpenHit: (hit: SearchHit) => void }) {
-  const { t } = useI18n();
+  const { t, tc } = useI18n();
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SearchHit[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -229,7 +229,7 @@ export function GlobalSearch({ tags, onOpenHit }: { tags: TagSchema[]; onOpenHit
         >
           {error ? (
             <p className="search-note search-error" role="alert">
-              {t('Search failed: {error}', { error })}
+              {t('Search failed: {error}', { error: tc(error) })}
             </p>
           ) : null}
           {!error && loading && results === null ? (

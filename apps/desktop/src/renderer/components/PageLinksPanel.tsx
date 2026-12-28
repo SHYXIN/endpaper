@@ -16,7 +16,7 @@ export function PageLinksPanel({
   refreshKey: unknown;
   onOpenBacklink: (backlink: Backlink) => void;
 }) {
-  const { t } = useI18n();
+  const { t, tc } = useI18n();
   const ctx = useContext(EditorContext);
   const [links, setLinks] = useState<PageLinks | null>(null);
   const [error, setError] = useState('');
@@ -46,7 +46,7 @@ export function PageLinksPanel({
       </div>
       {error ? (
         <p className="page-links-error" role="alert" data-testid="page-links-error">
-          {t('Could not load links: {error}', { error })}
+          {t('Could not load links: {error}', { error: tc(error) })}
         </p>
       ) : null}
       {!error && links === null ? (

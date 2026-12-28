@@ -103,5 +103,12 @@ export {
   splitLinks,
   parseLinks,
 } from './links.js';
+export {
+  localizeCoreMessage,
+  localizeCoreError,
+  localizeOpSummary,
+  localizeOpSummaries,
+} from './messages.js';
+export type { CoreLanguage, OpSummaryContext } from './messages.js';
 export type * from './mentions.js';
 export type * from './types.js';

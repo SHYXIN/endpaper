@@ -177,6 +177,26 @@ async function assertTopbarContained() {
   expect(await page.locator('[data-testid="view-gallery"]').isVisible(), 'Gallery tab is not visible');
 }
 
+async function openSettings(target = page) {
+  await target.locator('[data-testid="settings-button"]').click();
+  await target.waitForSelector('[data-testid="settings-dialog"]');
+}
+
+async function closeSettings(target = page) {
+  await target.locator('[data-testid="settings-close"]').click();
+  await target.waitForSelector('[data-testid="settings-dialog"]', { state: 'hidden' });
+}
+
+/**
+ * Open Settings, change the persisted language preference, and close it. The
+ * language select lives only inside the dialog; nothing selects it from the topbar.
+ */
+async function setLanguagePreference(value, target = page) {
+  await openSettings(target);
+  await target.locator('[data-testid="language-select"]').selectOption(value);
+  await closeSettings(target);
+}
+
 let crcTable = null;
 
 function crc32(buffer) {
@@ -290,10 +310,18 @@ try {
     if (message.type() === 'error') consoleErrors.push(`console: ${message.text()}`);
   });
   await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
-  // The language preference persists in localStorage. Clear a leftover choice so every run starts from the English default.
-  const storedLanguage = await page.evaluate(() => window.localStorage.getItem('endpaper.language'));
-  if (storedLanguage !== null) {
-    await page.evaluate(() => window.localStorage.removeItem('endpaper.language'));
+  // The language preference persists in localStorage. Clear both keys and pin an
+  // explicit English preference so every run is deterministic regardless of the
+  // host's system/browser locale or a legacy value left by an older run.
+  const storedLanguageState = await page.evaluate(() => ({
+    preference: window.localStorage.getItem('endpaper.languagePreference'),
+    legacy: window.localStorage.getItem('endpaper.language'),
+  }));
+  if (storedLanguageState.preference !== 'en' || storedLanguageState.legacy !== null) {
+    await page.evaluate(() => {
+      window.localStorage.removeItem('endpaper.language');
+      window.localStorage.setItem('endpaper.languagePreference', 'en');
+    });
     await page.reload();
     await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
   }
@@ -318,19 +346,47 @@ try {
     return { notebookPath, tables, readmeRows: Number(readmeCount) };
   });
 
-  await step('criterion 1b: language switch translates UI copy, persists locally and leaves notebook data unchanged', async () => {
+  await step('criterion 1b: settings dialog language switch translates UI copy, persists locally and leaves notebook data unchanged', async () => {
     const stateBefore = JSON.stringify(nb.getState());
     const languageSelect = page.locator('[data-testid="language-select"]');
+    expect((await page.locator('.topbar [data-testid="language-select"]').count()) === 0, 'language-select must not stay in the topbar');
+    expect((await page.locator('.topbar [data-testid="settings-button"]').count()) === 1, 'settings-button is missing from the topbar');
+    await openSettings();
+    expect((await page.locator('[data-testid="settings-dialog"]').count()) === 1, 'settings-dialog did not open');
     expect((await languageSelect.inputValue()) === 'en', 'default language should be English');
+    expect(
+      JSON.stringify(await languageSelect.locator('option').evaluateAll((options) => options.map((option) => option.value))) ===
+        JSON.stringify(['system', 'en', 'zh']),
+      'language select must offer system, en and zh',
+    );
+    expect(
+      (await languageSelect.locator('option[value="system"]').textContent())?.trim() === 'System (follow system locale)',
+      'the system option label is not localized English copy',
+    );
+    expect(
+      (await page.locator('[data-testid="settings-effective-language"]').getAttribute('data-effective-language')) === 'en',
+      'explicit English should report the effective language',
+    );
     expect((await page.evaluate(() => document.documentElement.lang)) === 'en', 'document lang should default to en');
     await languageSelect.selectOption('zh');
     await waitFor(async () => (await page.locator('[data-testid="view-doc"]').textContent())?.trim() === '文档', 'Document tab did not switch to Chinese');
+    expect((await page.locator('[data-testid="settings-dialog"]').count()) === 1, 'changing language must not close the settings dialog');
     await waitFor(
       async () => (await page.locator('[data-testid="new-page"]').textContent())?.includes('新建页面'),
       'New page label did not switch to Chinese',
     );
     await waitFor(async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === '已保存', 'save status did not switch to Chinese');
     await waitFor(async () => (await languageSelect.getAttribute('aria-label')) === '语言', 'language selector aria-label did not switch to Chinese');
+    expect(
+      (await languageSelect.locator('option[value="system"]').textContent())?.trim() === '跟随系统语言',
+      'the system option label did not switch to Chinese',
+    );
+    expect(
+      (await page.locator('[data-testid="settings-dialog"]').getAttribute('aria-labelledby')) === 'settings-dialog-title',
+      'settings dialog should be labelled by its heading',
+    );
+    await closeSettings();
+    expect((await page.locator('[data-testid="settings-dialog"]').count()) === 0, 'settings-close did not close the dialog');
     expect((await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22', 'page title data should stay untranslated');
     expect((await page.locator('[data-testid="block-book-hobbit"] .blk-text').textContent())?.trim() === 'The Hobbit', 'block content should stay untranslated');
     expect((await page.locator('[data-testid="chip-book-hobbit-status"]').textContent())?.trim() === 'Up next', 'entity field value should stay untranslated');
@@ -340,14 +396,17 @@ try {
       'block aria-label should switch to Chinese',
     );
     await waitFor(async () => (await page.evaluate(() => document.documentElement.lang)) === 'zh-CN', 'document lang did not become zh-CN');
-    await waitFor(async () => (await page.evaluate(() => window.localStorage.getItem('endpaper.language'))) === 'zh', 'language preference was not stored');
+    await waitFor(async () => (await page.evaluate(() => window.localStorage.getItem('endpaper.languagePreference'))) === 'zh', 'language preference was not stored');
+    expect((await page.evaluate(() => window.localStorage.getItem('endpaper.language'))) === null, 'the new preference must not write the legacy key');
     expect(JSON.stringify(nb.getState()) === stateBefore, 'switching language changed notebook state');
     await shot('01b-language-zh.png');
     await page.reload();
     await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    await openSettings();
     expect((await languageSelect.inputValue()) === 'zh', 'language choice did not persist across reload');
+    await closeSettings();
     await waitFor(async () => (await page.locator('[data-testid="view-doc"]').textContent())?.trim() === '文档', 'Chinese UI did not survive a reload');
-    await languageSelect.selectOption('en');
+    await setLanguagePreference('en');
     await waitFor(async () => (await page.locator('[data-testid="view-doc"]').textContent())?.trim() === 'Document', 'Document tab did not switch back to English');
     await waitFor(
       async () => (await page.locator('[data-testid="new-page"]').textContent())?.includes('New page'),
@@ -355,13 +414,14 @@ try {
     );
     await waitFor(async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved', 'save status did not switch back to English');
     await waitFor(async () => (await page.evaluate(() => document.documentElement.lang)) === 'en', 'document lang did not return to en');
-    await waitFor(async () => (await page.evaluate(() => window.localStorage.getItem('endpaper.language'))) === 'en', 'language preference was not stored as English');
+    await waitFor(async () => (await page.evaluate(() => window.localStorage.getItem('endpaper.languagePreference'))) === 'en', 'language preference was not stored as English');
     expect(JSON.stringify(nb.getState()) === stateBefore, 'returning to English changed notebook state');
     return {
       language: 'en',
       stored: 'en',
       docLang: 'zh-CN -> en',
       dataUnchanged: true,
+      dialog: { settingsButton: true, movedFromTopbar: true, options: ['system', 'en', 'zh'] },
     };
   });
 
@@ -6597,11 +6657,11 @@ try {
       expect((await page.locator('[data-testid="comments-count"]').textContent())?.trim() === '0', 'comments count should start at 0');
       await page.locator('[data-testid="comment-submit"]').click();
       await waitFor(async () => (await page.locator('[data-testid="comment-error"]').textContent())?.trim() === 'Write a comment first.', 'empty comment did not show the localized error');
-      await page.locator('[data-testid="language-select"]').selectOption('zh');
+      await setLanguagePreference('zh');
       await waitFor(async () => ((await page.locator('[data-testid="comments-toggle"]').textContent()) ?? '').includes('评论'), 'comments toggle did not switch to Chinese');
       expect(((await page.locator('[data-testid="comment-submit"]').textContent()) ?? '').trim() === '发表评论', 'comment submit copy did not switch to Chinese');
       expect((await page.locator('[data-testid="comment-input"]').getAttribute('placeholder')) === '写下评论…', 'comment placeholder did not switch to Chinese');
-      await page.locator('[data-testid="language-select"]').selectOption('en');
+      await setLanguagePreference('en');
       await waitFor(async () => ((await page.locator('[data-testid="comments-toggle"]').textContent()) ?? '').includes('Comments'), 'comments toggle did not switch back to English');
       await page.locator('[data-testid="page-title"]').click();
 
@@ -7374,7 +7434,7 @@ try {
     // New History copy is localized through the shared English source + zh dictionary.
     await page.locator('[data-testid="history-close"]').click();
     await page.waitForSelector('[data-testid="history-drawer"]', { state: 'hidden' });
-    await page.locator('[data-testid="language-select"]').selectOption('zh');
+    await setLanguagePreference('zh');
     await page.locator('[data-testid="history-button"]').click();
     await page.waitForSelector('[data-testid="versions-panel"]');
     await waitFor(
@@ -7386,7 +7446,7 @@ try {
       'save version copy did not switch to Chinese',
     );
     await page.locator('[data-testid="history-close"]').click();
-    await page.locator('[data-testid="language-select"]').selectOption('en');
+    await setLanguagePreference('en');
     await waitFor(async () => (await page.evaluate(() => document.documentElement.lang)) === 'en', 'language did not switch back to English');
 
     return {
@@ -8304,6 +8364,251 @@ try {
       if (updateApp) await updateApp.close().catch(() => {});
       await new Promise((resolve) => feed.close(() => resolve()));
     }
+  });
+
+  await step('criterion 37: settings dialog hosts language, system mode follows a zh locale in real Electron, and core messages localize', async () => {
+    const viewportBefore = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+    const dialogLayouts = [];
+    for (const width of [1024, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await waitFor(
+        async () => (await page.evaluate(() => window.innerWidth)) === width,
+        `window did not resize to ${width}px for the settings dialog check`,
+      );
+      await openSettings();
+      const layout = await page.evaluate(() => {
+        const dialog = document.querySelector('[data-testid="settings-dialog"]');
+        const rect = dialog.getBoundingClientRect();
+        return {
+          left: rect.left,
+          top: rect.top,
+          right: rect.right,
+          bottom: rect.bottom,
+          scrollWidth: dialog.scrollWidth,
+          clientWidth: dialog.clientWidth,
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+        };
+      });
+      expect(
+        layout.left >= -1 && layout.top >= -1 && layout.right <= layout.innerWidth + 1 && layout.bottom <= layout.innerHeight + 1,
+        `settings dialog leaves the ${width}px viewport: ${JSON.stringify(layout)}`,
+      );
+      expect(
+        layout.scrollWidth <= layout.clientWidth + 1,
+        `settings dialog overflows sideways at ${width}px: ${JSON.stringify(layout)}`,
+      );
+      dialogLayouts.push({ width, height: Math.round(layout.bottom - layout.top), fits: true });
+      await page.keyboard.press('Escape');
+      await waitFor(
+        async () => (await page.locator('[data-testid="settings-dialog"]').count()) === 0,
+        'Escape did not close the settings dialog',
+      );
+    }
+    await page.setViewportSize({ width: viewportBefore.width, height: viewportBefore.height });
+    await waitFor(
+      async () => (await page.evaluate(() => window.innerWidth)) === viewportBefore.width,
+      'window did not return to its original width after the settings layout check',
+    );
+
+    // Focus, keyboard containment, Escape and backdrop dismissal.
+    await openSettings();
+    expect(
+      (await page.evaluate(() => document.activeElement?.getAttribute('data-testid'))) === 'language-select',
+      'focus should land on the language select when Settings opens',
+    );
+    await page.keyboard.press('Tab');
+    expect(
+      await page.evaluate(() => Boolean(document.activeElement?.closest('[data-testid="settings-dialog"]'))),
+      'Tab focus must stay inside the modal settings dialog',
+    );
+    await page.keyboard.press('Escape');
+    await waitFor(
+      async () => (await page.locator('[data-testid="settings-dialog"]').count()) === 0,
+      'Escape did not close the settings dialog after focus moved',
+    );
+    await openSettings();
+    await page.mouse.click(4, 4);
+    await waitFor(
+      async () => (await page.locator('[data-testid="settings-dialog"]').count()) === 0,
+      'clicking the backdrop did not close the settings dialog',
+    );
+
+    // Simulate a zh system/browser locale only on this page, from the next reload on.
+    await page.addInitScript(() => {
+      Object.defineProperty(Navigator.prototype, 'language', { configurable: true, get: () => 'zh-CN' });
+      Object.defineProperty(Navigator.prototype, 'languages', { configurable: true, get: () => ['zh-CN', 'zh', 'en'] });
+    });
+
+    const baselineData = JSON.stringify({ tags: nb.listTags(), entity: nb.getEntity('book-hobbit') });
+    await openSettings();
+    await page.locator('[data-testid="language-select"]').selectOption('system');
+    await closeSettings();
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    expect((await page.evaluate(() => navigator.language)) === 'zh-CN', 'the zh-CN navigator.language override was not active');
+    await waitFor(
+      async () => (await page.evaluate(() => document.documentElement.lang)) === 'zh-CN',
+      'system mode with a zh locale did not set document lang zh-CN',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="view-doc"]').textContent())?.trim() === '文档',
+      'system mode with a zh locale did not show the Chinese UI',
+    );
+    expect(
+      (await page.evaluate(() => window.localStorage.getItem('endpaper.languagePreference'))) === 'system',
+      'choosing System did not store the system preference',
+    );
+    await openSettings();
+    expect(
+      (await page.locator('[data-testid="language-select"]').inputValue()) === 'system',
+      'Settings should still show the system preference after reload',
+    );
+    const effectiveHint = page.locator('[data-testid="settings-effective-language"]');
+    expect((await effectiveHint.getAttribute('data-effective-language')) === 'zh', 'system mode did not report the effective zh locale');
+    expect(
+      ((await effectiveHint.textContent()) ?? '').includes('简体中文'),
+      'the system-mode hint should name the effective language',
+    );
+    expect(
+      JSON.stringify({ tags: nb.listTags(), entity: nb.getEntity('book-hobbit') }) === baselineData,
+      'following the system locale changed notebook data',
+    );
+    await closeSettings();
+
+    // Explicit English must override the zh navigator locale and survive a reload.
+    await setLanguagePreference('en');
+    await waitFor(
+      async () => (await page.locator('[data-testid="view-doc"]').textContent())?.trim() === 'Document',
+      'explicit English did not override the zh system locale',
+    );
+    await waitFor(
+      async () => (await page.evaluate(() => document.documentElement.lang)) === 'en',
+      'explicit English did not set document lang en',
+    );
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    await waitFor(
+      async () => (await page.locator('[data-testid="view-doc"]').textContent())?.trim() === 'Document',
+      'explicit English did not persist across reload under a zh navigator locale',
+    );
+    expect((await page.evaluate(() => navigator.language)) === 'zh-CN', 'navigator.language should still be overridden to zh-CN');
+    expect(
+      (await page.evaluate(() => window.localStorage.getItem('endpaper.languagePreference'))) === 'en',
+      'explicit English was not stored as en',
+    );
+
+    // Explicit zh then core message localization: History summary and a thrown tag error.
+    await setLanguagePreference('zh');
+    await page.reload();
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    await waitFor(
+      async () => (await page.locator('[data-testid="view-doc"]').textContent())?.trim() === '文档',
+      'explicit zh did not persist across reload',
+    );
+    const dataBeforeCoreMessages = JSON.stringify({ tags: nb.listTags(), entity: nb.getEntity('book-hobbit') });
+    const originalRating = nb.getEntity('book-hobbit').fields.rating;
+    const changedRating = originalRating === 5 ? 4 : 5;
+    const changed = nb.updateEntityFields('book-hobbit', { rating: changedRating });
+    const opId = changed.opIds[0];
+    const dataAfterCoreChange = JSON.stringify({ tags: nb.listTags(), entity: nb.getEntity('book-hobbit') });
+    expect(
+      JSON.stringify({ tags: nb.listTags(), entity: nb.getEntity('book-hobbit') }) !== dataBeforeCoreMessages,
+      'the core rating change for the History message check should change data once',
+    );
+    await page.locator('[data-testid="history-button"]').click();
+    await page.waitForSelector(`[data-testid="op-summary-${opId}"]`);
+    const zhSummary = (await page.locator(`[data-testid="op-summary-${opId}"]`).textContent()) ?? '';
+    expect(
+      zhSummary.includes('你将') && zhSummary.includes('改为') && zhSummary.includes('The Hobbit') && zhSummary.includes('Rating'),
+      `History summary was not localized in Chinese: ${zhSummary}`,
+    );
+    expect(
+      zhSummary.includes(String(originalRating)) && zhSummary.includes(String(changedRating)),
+      `localized History summary lost its field values: ${zhSummary}`,
+    );
+    await page.locator('[data-testid="history-close"]').click();
+    await page.waitForSelector('[data-testid="history-drawer"]', { state: 'hidden' });
+
+    // Duplicate tag name and invalid tag name from the real Tag settings dialog.
+    await page.locator('[data-testid="side-tag-book"]').click();
+    await page.waitForSelector('[data-testid="table-view"]');
+    await page.locator('[data-testid="tag-settings-button"]').click();
+    await page.waitForSelector('[data-testid="tag-settings-dialog"]');
+    await page.locator('[data-testid="tag-name-input"]').fill('task');
+    await page.locator('[data-testid="tag-rename-button"]').click();
+    await waitFor(
+      async () => (await page.locator('[data-testid="tag-settings-error"]').textContent())?.trim() === '名为 #task 的标签已存在',
+      'duplicate tag rename did not show the localized core error',
+    );
+    await page.locator('[data-testid="tag-name-input"]').fill('bad name!');
+    await page.locator('[data-testid="tag-rename-button"]').click();
+    await waitFor(
+      async () => (await page.locator('[data-testid="tag-settings-error"]').textContent())?.trim() === '无效的标签名称：bad name!',
+      'invalid tag rename did not show the localized core error with the raw value',
+    );
+    await page.locator('[data-testid="tag-settings-close"]').click();
+    await page.waitForSelector('[data-testid="tag-settings-dialog"]', { state: 'hidden' });
+
+    expect(
+      JSON.stringify({ tags: nb.listTags(), entity: nb.getEntity('book-hobbit') }) === dataAfterCoreChange,
+      'localized messages and failed tag validation must not change notebook data',
+    );
+
+    // Switching language re-renders the same History row in English.
+    const dataAfterCoreMessages = JSON.stringify({ tags: nb.listTags(), entity: nb.getEntity('book-hobbit') });
+    await setLanguagePreference('en');
+    await waitFor(
+      async () => (await page.locator('[data-testid="view-doc"]').textContent())?.trim() === 'Document',
+      'switching back to English after the core message check failed',
+    );
+    await page.locator('[data-testid="history-button"]').click();
+    await page.waitForSelector(`[data-testid="op-summary-${opId}"]`);
+    const enSummary = (await page.locator(`[data-testid="op-summary-${opId}"]`).textContent()) ?? '';
+    expect(
+      enSummary.includes('You changed Rating of #book "The Hobbit"') &&
+        enSummary.includes(`from ${originalRating} to ${changedRating}`),
+      `History summary did not switch back to English: ${enSummary}`,
+    );
+    await page.locator('[data-testid="history-close"]').click();
+    await page.waitForSelector('[data-testid="history-drawer"]', { state: 'hidden' });
+    expect(
+      JSON.stringify({ tags: nb.listTags(), entity: nb.getEntity('book-hobbit') }) === dataAfterCoreMessages,
+      'switching language after the core message check changed notebook data',
+    );
+
+    // Clean up: restore the entity field and finish on explicit English.
+    if (nb.getEntity('book-hobbit').fields.rating !== originalRating) {
+      nb.updateEntityFields('book-hobbit', { rating: originalRating });
+    }
+    expect(nb.getEntity('book-hobbit').fields.rating === originalRating, 'cleanup did not restore the original rating');
+    await page.waitForSelector('[data-testid="save-status"]', { timeout: 20000 });
+    expect(
+      (await page.evaluate(() => window.localStorage.getItem('endpaper.languagePreference'))) === 'en',
+      'the final language preference should be explicit English',
+    );
+    await waitFor(
+      async () => (await page.evaluate(() => document.documentElement.lang)) === 'en',
+      'the final document lang should be en',
+    );
+    return {
+      settingsDialog: { layouts: dialogLayouts, focus: 'language-select', escape: true, backdrop: true },
+      systemLocale: {
+        mechanism: 'page.addInitScript overriding Navigator.prototype.language/languages to zh-CN on this page only, then page.reload()',
+        preference: 'system',
+        documentLang: 'zh-CN',
+        effectiveHint: 'zh',
+        restoredExplicitEnglish: true,
+      },
+      coreMessages: {
+        zhSummary: zhSummary.trim(),
+        enSummary: enSummary.trim(),
+        zhTagError: '名为 #task 的标签已存在',
+        zhInvalidTagError: '无效的标签名称：bad name!',
+      },
+      dataUnchanged: true,
+      finalPreference: 'en',
+    };
   });
 
   const failed = results.filter((r) => !r.ok);

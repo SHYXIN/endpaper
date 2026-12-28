@@ -19,7 +19,7 @@ function formatBytes(bytes: number): string {
 }
 
 export function AttachmentBlock({ node, editor, getPos, updateAttributes }: NodeViewProps) {
-  const { t } = useI18n();
+  const { t, tc } = useI18n();
   const attrs = node.attrs as { id: string; depth: number; folded: boolean };
   const spec: AttachmentSpec | null = parseAttachment(node.textContent);
   const [editing, setEditing] = useState(false);
@@ -194,14 +194,14 @@ export function AttachmentBlock({ node, editor, getPos, updateAttributes }: Node
                   </button>
                   {renameError ? (
                     <p className="attachment-error" role="alert" data-testid={`attachment-rename-error-${attrs.id}`}>
-                      {renameError}
+                      {tc(renameError)}
                     </p>
                   ) : null}
                 </div>
               ) : null}
               {openError ? (
                 <p className="attachment-error" role="alert" data-testid={`attachment-open-error-${attrs.id}`}>
-                  {t('Could not open the attachment: {error}', { error: openError })}
+                  {t('Could not open the attachment: {error}', { error: tc(openError) })}
                 </p>
               ) : null}
             </>

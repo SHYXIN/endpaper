@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { Comment } from '@endpaper/core';
-import { languageLocale, useI18n, type Translate } from '../i18n';
+import { languageLocale, useI18n } from '../i18n';
 
 interface Props {
   pageId: string;
@@ -11,12 +11,8 @@ interface Props {
 
 const MAX_COMMENT_LENGTH = 2000;
 
-function commentErrorMessage(error: unknown, t: Translate): string {
-  const message = error instanceof Error ? error.message : String(error);
-  if (/Comment body is required/i.test(message)) return t('Write a comment first.');
-  if (/Comment body is too long/i.test(message)) return t('Comments can be up to 2000 characters.');
-  if (/^Page not found/i.test(message)) return t('This page no longer exists.');
-  return t('Could not post comment: {error}', { error: message });
+function commentErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function commentTime(comment: Comment, locale: string): string {
@@ -25,7 +21,7 @@ function commentTime(comment: Comment, locale: string): string {
 }
 
 export function CommentsPanel({ pageId, comments, onAdd, onClose }: Props) {
-  const { t, language } = useI18n();
+  const { t, tc, language } = useI18n();
   const locale = languageLocale(language);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
@@ -49,7 +45,7 @@ export function CommentsPanel({ pageId, comments, onAdd, onClose }: Props) {
       await onAdd(pageId, body);
       setDraft('');
     } catch (caught) {
-      setError(commentErrorMessage(caught, t));
+      setError(commentErrorMessage(caught));
     } finally {
       setBusy(false);
     }
@@ -133,7 +129,7 @@ export function CommentsPanel({ pageId, comments, onAdd, onClose }: Props) {
         />
         {error ? (
           <p className="comment-error" data-testid="comment-error" role="alert">
-            {error}
+            {tc(error)}
           </p>
         ) : null}
         <div className="comment-form-foot">

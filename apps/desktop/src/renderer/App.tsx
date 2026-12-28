@@ -14,11 +14,12 @@ import { ImportDialog } from './components/ImportDialog';
 import { PageLinksPanel } from './components/PageLinksPanel';
 import { TableView } from './components/TableView';
 import { TagSettingsDialog } from './components/TagSettingsDialog';
+import { SettingsDialog } from './components/SettingsDialog';
 import { SyncDrawer } from './components/SyncDrawer';
 import { UpdatesDrawer } from './components/UpdatesDrawer';
 import { BlockEditor } from './editor/BlockEditor';
 import { EditorContext, type EditorContextValue } from './editor/EditorContext';
-import { useI18n, type Language } from './i18n';
+import { useI18n, type LanguagePreference } from './i18n';
 import { removeSavedViewsForTag, renameSavedViewsForTag } from './savedViews';
 import { tagAppearance } from './tagAppearance';
 
@@ -135,16 +136,24 @@ function formatDeletedAt(iso: string, language: 'en' | 'zh'): string {
   return date.toLocaleString(language === 'zh' ? 'zh-CN' : 'en-US', { dateStyle: 'medium', timeStyle: 'short' });
 }
 
-function LanguageSelect() {
-  const { language, setLanguage, t } = useI18n();
+interface ToastMessage {
+  template: string;
+  vars?: Record<string, string | number>;
+}
+
+// The loading and error boot screens are outside the topbar and have no
+// Settings dialog yet, so they keep a minimal preference selector.
+function BootLanguagePreference() {
+  const { preference, setLanguagePreference, t } = useI18n();
   return (
     <select
       className="language-select"
-      data-testid="language-select"
+      data-testid="boot-language-select"
       aria-label={t('Language')}
-      value={language}
-      onChange={(event) => setLanguage(event.target.value as Language)}
+      value={preference}
+      onChange={(event) => setLanguagePreference(event.target.value as LanguagePreference)}
     >
+      <option value="system">{t('System (follow system locale)')}</option>
       <option value="en">English</option>
       <option value="zh">简体中文</option>
     </select>
@@ -152,7 +161,7 @@ function LanguageSelect() {
 }
 
 export function App() {
-  const { t, language } = useI18n();
+  const { t, tc, language } = useI18n();
   const [state, setState] = useState<NotebookState | null>(null);
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [activePageId, setActivePageId] = useState<string | null>(null);
@@ -169,6 +178,7 @@ export function App() {
   const [trashError, setTrashError] = useState<string | null>(null);
   const [dialogEntityId, setDialogEntityId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
@@ -181,7 +191,7 @@ export function App() {
   const [tagSettingsTag, setTagSettingsTag] = useState<string | null>(null);
   const [commentsOpen, setCommentsOpen] = useState(false);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastMessage | null>(null);
   const [bootError, setBootError] = useState('');
   const [versions, setVersions] = useState<VersionInfo[]>([]);
   const [ready, setReady] = useState(false);
@@ -201,8 +211,10 @@ export function App() {
   const revisionSignalRef = useRef(0);
   const runAutoSyncRef = useRef<(() => Promise<void>) | null>(null);
 
-  const showToast = useCallback((message: string) => {
-    setToast(message);
+  // Store the template and raw values so a language switch re-renders the
+  // toast, including the localized core error inside it.
+  const showToast = useCallback((template: string, vars?: Record<string, string | number>) => {
+    setToast({ template, vars });
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToast(null), 9000);
   }, []);
@@ -224,7 +236,7 @@ export function App() {
     try {
       setVersions(await window.endpaper.listVersions());
     } catch (error) {
-      showToast(t('Could not load versions: {error}', { error: errorText(error) }));
+      showToast('Could not load versions: {error}', { error: errorText(error) });
     }
   }, [showToast, t]);
 
@@ -322,7 +334,7 @@ export function App() {
         } catch (error) {
           pendingSaveRef.current = false;
           setSaveStatus('error');
-          showToast(t('Save failed: {error}', { error: errorText(error) }));
+          showToast('Save failed: {error}', { error: errorText(error) });
         }
       }, 300);
     },
@@ -413,7 +425,7 @@ export function App() {
       try {
         await openPage(hit.pageId);
       } catch (error) {
-        showToast(t('Could not open search result: {error}', { error: errorText(error) }));
+        showToast('Could not open search result: {error}', { error: errorText(error) });
         return;
       }
       if (hit.kind === 'page') return;
@@ -428,7 +440,7 @@ export function App() {
       try {
         await openPage(pageId);
       } catch (error) {
-        showToast(t('Could not open link: {error}', { error: errorText(error) }));
+        showToast('Could not open link: {error}', { error: errorText(error) });
         return;
       }
       revealBlock(pageId, blockId, request);
@@ -440,17 +452,17 @@ export function App() {
     (kind: 'page' | 'entity', id: string) => {
       if (kind === 'page') {
         if (!state?.pages.some((page) => page.id === id)) {
-          showToast(t('This page no longer exists.'));
+          showToast('This page no longer exists.');
           return;
         }
         void openPage(id).catch((error) =>
-          showToast(t('Could not open link: {error}', { error: errorText(error) })),
+          showToast('Could not open link: {error}', { error: errorText(error) }),
         );
         return;
       }
       const entity = state?.entities.find((candidate) => candidate.id === id);
       if (!entity?.pageId) {
-        showToast(t('This entity no longer exists.'));
+        showToast('This entity no longer exists.');
         return;
       }
       void revealPageBlock(entity.pageId, entity.blockId);
@@ -475,7 +487,7 @@ export function App() {
       setEditorReload((n) => n + 1);
       setView('doc');
     } catch (error) {
-      showToast(t('Could not create a page: {error}', { error: errorText(error) }));
+      showToast('Could not create a page: {error}', { error: errorText(error) });
     }
   }, [applyState, showToast, t]);
 
@@ -487,7 +499,7 @@ export function App() {
         if (activePageIdRef.current === pageId) setPageData(res.page);
         setRenamingPageId(null);
       } catch (error) {
-        showToast(t('Rename failed: {error}', { error: errorText(error) }));
+        showToast('Rename failed: {error}', { error: errorText(error) });
       }
     },
     [applyState, showToast, t],
@@ -520,7 +532,7 @@ export function App() {
           }
         }
       } catch (error) {
-        showToast(t('Delete failed: {error}', { error: errorText(error) }));
+        showToast('Delete failed: {error}', { error: errorText(error) });
       }
     },
     [applyState, showToast, t],
@@ -534,7 +546,7 @@ export function App() {
         if (activePageIdRef.current === pageId) setPageData(res.page);
       } catch (error) {
         setState((previous) => (previous ? { ...previous } : previous));
-        showToast(t('Move failed: {error}', { error: errorText(error) }));
+        showToast('Move failed: {error}', { error: errorText(error) });
       }
     },
     [applyState, showToast, t],
@@ -547,7 +559,7 @@ export function App() {
         applyState(res.state);
         if (activePageIdRef.current === pageId) setPageData(res.page);
       } catch (error) {
-        showToast(t('Move failed: {error}', { error: errorText(error) }));
+        showToast('Move failed: {error}', { error: errorText(error) });
       }
     },
     [applyState, showToast, t],
@@ -574,7 +586,7 @@ export function App() {
         setEditorReload((n) => n + 1);
         setView('doc');
       } catch (error) {
-        showToast(t('Restore failed: {error}', { error: errorText(error) }));
+        showToast('Restore failed: {error}', { error: errorText(error) });
       }
     },
     [applyState, showToast, t],
@@ -588,7 +600,7 @@ export function App() {
         setTrashError(null);
         setTrashLoading(false);
       } catch (error) {
-        showToast(t('Purge failed: {error}', { error: errorText(error) }));
+        showToast('Purge failed: {error}', { error: errorText(error) });
       }
     },
     [showToast, t],
@@ -702,7 +714,7 @@ export function App() {
       try {
         await afterOpChange(await window.endpaper.approveOp(id));
       } catch (error) {
-        showToast(t('Approve failed: {error}', { error: errorText(error) }));
+        showToast('Approve failed: {error}', { error: errorText(error) });
       }
     },
     [afterOpChange, showToast, t],
@@ -713,7 +725,7 @@ export function App() {
       try {
         await afterOpChange(await window.endpaper.rejectOp(id));
       } catch (error) {
-        showToast(t('Reject failed: {error}', { error: errorText(error) }));
+        showToast('Reject failed: {error}', { error: errorText(error) });
       }
     },
     [afterOpChange, showToast, t],
@@ -724,7 +736,7 @@ export function App() {
       try {
         await afterOpChange(await window.endpaper.undoOp(id));
       } catch (error) {
-        showToast(t('Undo failed: {error}', { error: errorText(error) }));
+        showToast('Undo failed: {error}', { error: errorText(error) });
       }
     },
     [afterOpChange, showToast, t],
@@ -735,7 +747,7 @@ export function App() {
       try {
         await afterOpChange(await window.endpaper.redoOp(id));
       } catch (error) {
-        showToast(t('Redo failed: {error}', { error: errorText(error) }));
+        showToast('Redo failed: {error}', { error: errorText(error) });
       }
     },
     [afterOpChange, showToast, t],
@@ -775,7 +787,7 @@ export function App() {
         for (const id of ids) last = await window.endpaper.approveOp(id);
         if (last) await afterOpChange(last);
       } catch (error) {
-        showToast(t('Approve failed: {error}', { error: errorText(error) }));
+        showToast('Approve failed: {error}', { error: errorText(error) });
       }
     },
     [afterOpChange, showToast, t],
@@ -788,7 +800,7 @@ export function App() {
         for (const id of ids) last = await window.endpaper.rejectOp(id);
         if (last) await afterOpChange(last);
       } catch (error) {
-        showToast(t('Reject failed: {error}', { error: errorText(error) }));
+        showToast('Reject failed: {error}', { error: errorText(error) });
       }
     },
     [afterOpChange, showToast, t],
@@ -839,16 +851,14 @@ export function App() {
     try {
       const res = await window.endpaper.exportNotebook();
       applyState(res.state);
-      showToast(
-        t('Exported Markdown and JSON:\n{markdownPath}\n{jsonPath}', {
-          markdownPath: res.files.markdownPath,
-          jsonPath: res.files.jsonPath,
-        }),
-      );
+      showToast('Exported Markdown and JSON:\n{markdownPath}\n{jsonPath}', {
+        markdownPath: res.files.markdownPath,
+        jsonPath: res.files.jsonPath,
+      });
     } catch (error) {
-      showToast(t('Export failed: {error}', { error: errorText(error) }));
+      showToast('Export failed: {error}', { error: errorText(error) });
     }
-  }, [applyState, showToast, t]);
+  }, [applyState, showToast]);
 
   const handleConfigureSync = useCallback(
     async (input: SyncConfigInput) => {
@@ -946,7 +956,7 @@ export function App() {
     try {
       setUpdateStatus(await window.endpaper.checkForUpdates());
     } catch (error) {
-      showToast(t('Update failed: {error}', { error: errorText(error) }));
+      showToast('Update failed: {error}', { error: errorText(error) });
     }
   }, [showToast, t]);
 
@@ -954,7 +964,7 @@ export function App() {
     try {
       setUpdateStatus(await window.endpaper.downloadUpdate());
     } catch (error) {
-      showToast(t('Update failed: {error}', { error: errorText(error) }));
+      showToast('Update failed: {error}', { error: errorText(error) });
     }
   }, [showToast, t]);
 
@@ -962,7 +972,7 @@ export function App() {
     try {
       await window.endpaper.installUpdate();
     } catch (error) {
-      showToast(t('Update failed: {error}', { error: errorText(error) }));
+      showToast('Update failed: {error}', { error: errorText(error) });
     }
   }, [showToast, t]);
 
@@ -1005,7 +1015,7 @@ export function App() {
         if (!entity) return;
         const nextStatus = entity.fields.status === 'Done' ? 'To do' : 'Done';
         void patchEntity(entityId, { status: nextStatus }).catch((error) =>
-          showToast(t('Update failed: {error}', { error: errorText(error) })),
+          showToast('Update failed: {error}', { error: errorText(error) }),
         );
       },
       onOpenMention: handleOpenMention,
@@ -1014,10 +1024,10 @@ export function App() {
           .openLink(href)
           .then((result) => {
             if (!result.ok) {
-              showToast(t('Could not open link: {error}', { error: result.error ?? t('Unknown error') }));
+              showToast('Could not open link: {error}', { error: result.error ?? t('Unknown error') });
             }
           })
-          .catch((error) => showToast(t('Could not open link: {error}', { error: errorText(error) })));
+          .catch((error) => showToast('Could not open link: {error}', { error: errorText(error) }));
       },
     }),
     [entityMap, state?.tags, state?.pages, activePageId, patchEntity, showToast, t, handleOpenMention],
@@ -1040,7 +1050,7 @@ export function App() {
         setSyncConflict(pending);
         if (conflictNotifiedRef.current !== res.result.message) {
           conflictNotifiedRef.current = res.result.message;
-          showToast(t('Sync conflict: {message}', { message: res.result.message }));
+          showToast('Sync conflict: {message}', { message: res.result.message });
         }
       } else {
         autoSyncBlockedRef.current = false;
@@ -1133,8 +1143,8 @@ export function App() {
     return (
       <div className="boot-screen" data-testid="boot-error">
         <h1>{t('Endpaper could not open this notebook')}</h1>
-        <pre>{bootError}</pre>
-        <LanguageSelect />
+        <pre>{tc(bootError)}</pre>
+        <BootLanguagePreference />
       </div>
     );
   }
@@ -1143,7 +1153,7 @@ export function App() {
     return (
       <div className="boot-screen" data-testid="loading">
         <span>{t('Opening notebook…')}</span>
-        <LanguageSelect />
+        <BootLanguagePreference />
       </div>
     );
   }
@@ -1382,7 +1392,7 @@ export function App() {
                 </p>
               ) : trashError ? (
                 <div className="trash-error" data-testid="trash-error" role="alert">
-                  <span>{t('Could not load trash: {error}', { error: trashError })}</span>
+                  <span>{t('Could not load trash: {error}', { error: tc(trashError) })}</span>
                   <button
                     type="button"
                     className="btn-small"
@@ -1532,13 +1542,21 @@ export function App() {
                 </span>
               ) : null}
             </button>
-            <LanguageSelect />
+            <button
+              type="button"
+              className="top-btn"
+              data-testid="settings-button"
+              aria-label={t('Open settings')}
+              onClick={() => setSettingsOpen(true)}
+            >
+              <span aria-hidden="true">⚙</span> {t('Settings')}
+            </button>
           </div>
         </header>
 
         {syncConflict ? (
           <div className="sync-banner" role="alert" data-testid="sync-conflict-banner">
-            <span>{t('Sync needs attention: {message}', { message: syncConflict.message })}</span>
+            <span>{t('Sync needs attention: {message}', { message: tc(syncConflict.message) })}</span>
             <span className="sync-banner-actions">
               <button type="button" className="btn-small primary" data-testid="sync-banner-open" onClick={() => setSyncOpen(true)}>
                 {t('Open Sync')}
@@ -1618,7 +1636,7 @@ export function App() {
                 onBulkUpdateField={handleBulkUpdateField}
                 onBulkSetTag={handleBulkSetTag}
                 onBulkDelete={handleBulkDelete}
-                onError={(message) => showToast(t('Update failed: {error}', { error: message }))}
+                onError={(message) => showToast('Update failed: {error}', { error: message })}
               />
             </div>
           ) : null}
@@ -1667,6 +1685,9 @@ export function App() {
       {historyOpen ? (
         <HistoryDrawer
           ops={state.ops}
+          tags={state.tags}
+          entities={state.entities}
+          pages={state.pages}
           versions={versions}
           onClose={() => setHistoryOpen(false)}
           onApprove={(id) => void handleApprove(id)}
@@ -1680,6 +1701,8 @@ export function App() {
           onDeleteVersion={handleDeleteVersion}
         />
       ) : null}
+
+      {settingsOpen ? <SettingsDialog onClose={() => setSettingsOpen(false)} /> : null}
 
       {connectionsOpen ? (
         <ConnectionsDrawer
@@ -1764,7 +1787,17 @@ export function App() {
 
       {toast ? (
         <div className="toast" role="status" data-testid="toast">
-          {toast}
+          {t(
+            toast.template,
+            toast.vars
+              ? Object.fromEntries(
+                  Object.entries(toast.vars).map(([key, value]) => [
+                    key,
+                    typeof value === 'string' ? tc(value) : value,
+                  ]),
+                )
+              : undefined,
+          )}
         </div>
       ) : null}
     </div>

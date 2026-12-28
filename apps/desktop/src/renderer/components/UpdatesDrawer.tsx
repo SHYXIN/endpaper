@@ -15,7 +15,7 @@ interface UpdatesDrawerProps {
 }
 
 export function UpdatesDrawer({ status, onClose, onCheck, onDownload, onInstall }: UpdatesDrawerProps) {
-  const { t } = useI18n();
+  const { t, tc } = useI18n();
   const percent = Math.round(status.percent ?? 0);
   let summary: string;
   if (!status.enabled) {
@@ -31,7 +31,7 @@ export function UpdatesDrawer({ status, onClose, onCheck, onDownload, onInstall 
   } else if (status.state === 'downloaded') {
     summary = t('Version {version} is ready to install.', { version: status.version ?? '' });
   } else if (status.state === 'error') {
-    summary = t('Update failed: {error}', { error: status.error ?? t('Unknown error') });
+    summary = t('Update failed: {error}', { error: tc(status.error ?? t('Unknown error')) });
   } else {
     summary = t('Updates have not been checked yet.');
   }

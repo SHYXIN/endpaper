@@ -29,6 +29,10 @@
     "./computed": {
       "types": "./dist/computed.d.ts",
       "import": "./dist/computed.js"
+    },
+    "./messages": {
+      "types": "./dist/messages.d.ts",
+      "import": "./dist/messages.js"
     }
   },
   "files": ["dist"],

@@ -1,19 +1,44 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { localizeCoreMessage, type CoreLanguage } from '@endpaper/core/messages';
+import {
+  browserLocales,
+  loadLanguagePreference,
+  persistLanguagePreference,
+  resolveLanguage,
+  type Language,
+  type LanguagePreference,
+} from '../shared/locale';
 
-export type Language = 'en' | 'zh';
+export type { Language, LanguagePreference } from '../shared/locale';
+export { LANGUAGE_PREFERENCE_KEY, LEGACY_LANGUAGE_KEY } from '../shared/locale';
 
 export type Translate = (text: string, vars?: Record<string, string | number>) => string;
+export type TranslateCore = (message: string) => string;
 
 interface I18nValue {
   language: Language;
-  setLanguage: (language: Language) => void;
+  preference: LanguagePreference;
+  setLanguagePreference: (preference: LanguagePreference) => void;
   t: Translate;
+  /** Localize a core-generated message (error, summary, warning) for the current language. */
+  tc: TranslateCore;
 }
 
 // Message keys are the English source strings. A missing key falls back to the key.
 const zh: Record<string, string> = {
   // App shell
   Language: '语言',
+  Settings: '设置',
+  'Open settings': '打开设置',
+  'Close settings': '关闭设置',
+  'Choose the interface language. The choice is saved on this device.': '选择界面语言。此选择保存在本设备上。',
+  'System (follow system locale)': '跟随系统语言',
+  'Following the system locale: {language}': '正在跟随系统语言：{language}',
+  'Using explicit language: {language}': '当前使用指定语言：{language}',
+  'This setting changes interface copy only. Notebook data is not modified.': '此设置只更改界面文案，不会修改笔记本数据。',
+  Done: '完成',
+  English: 'English',
+  'Simplified Chinese': '简体中文',
   Search: '搜索',
   'Search notebook': '搜索笔记本',
   'Search results': '搜索结果',
@@ -534,32 +559,44 @@ export function languageLocale(language: Language): string {
   return language === 'zh' ? 'zh-CN' : 'en-US';
 }
 
+/** BCP 47 document language for a supported interface language. */
+export function documentLanguage(language: Language): string {
+  return language === 'zh' ? 'zh-CN' : 'en';
+}
+
 const I18nContext = createContext<I18nValue>({
   language: 'en',
-  setLanguage: () => {},
+  preference: 'system',
+  setLanguagePreference: () => {},
   t: (text) => text,
+  tc: (message) => message,
 });
 
-function readStoredLanguage(): Language {
+function readInitialLanguage(): { preference: LanguagePreference; language: Language } {
+  const locales = browserLocales();
   try {
-    const stored = window.localStorage.getItem('endpaper.language');
-    if (stored === 'en' || stored === 'zh') return stored;
+    const loaded = loadLanguagePreference(window.localStorage, locales);
+    return { preference: loaded.preference, language: loaded.language };
   } catch {
-    // localStorage can be unavailable
+    return { preference: 'system', language: resolveLanguage('system', locales) };
   }
-  return 'en';
 }
 
 export function I18nProvider({ children }: { children: ReactNode }) {
-  const [language, setLanguage] = useState<Language>(readStoredLanguage);
+  const [state, setState] = useState(readInitialLanguage);
+  const { preference, language } = state;
+
+  const setLanguagePreference = useCallback((next: LanguagePreference) => {
+    setState({ preference: next, language: resolveLanguage(next, browserLocales()) });
+    try {
+      persistLanguagePreference(window.localStorage, next);
+    } catch {
+      // localStorage can be unavailable; the in-memory preference still applies.
+    }
+  }, []);
 
   useEffect(() => {
-    document.documentElement.lang = language === 'zh' ? 'zh-CN' : 'en';
-    try {
-      window.localStorage.setItem('endpaper.language', language);
-    } catch {
-      // localStorage can be unavailable
-    }
+    document.documentElement.lang = documentLanguage(language);
   }, [language]);
 
   const t = useCallback<Translate>(
@@ -573,7 +610,15 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     [language],
   );
 
-  const value = useMemo(() => ({ language, setLanguage, t }), [language, t]);
+  const tc = useCallback<TranslateCore>(
+    (message) => localizeCoreMessage(message, language as CoreLanguage),
+    [language],
+  );
+
+  const value = useMemo(
+    () => ({ language, preference, setLanguagePreference, t, tc }),
+    [language, preference, setLanguagePreference, t, tc],
+  );
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 }
 

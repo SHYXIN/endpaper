@@ -21,7 +21,7 @@ interface Props {
 }
 
 export function ImportDialog({ tags, defaultTag, onClose, onImported }: Props) {
-  const { t } = useI18n();
+  const { t, tc } = useI18n();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [tag, setTag] = useState(defaultTag || tags[0]?.name || '');
@@ -192,7 +192,7 @@ export function ImportDialog({ tags, defaultTag, onClose, onImported }: Props) {
 
           {error ? (
             <p className="dialog-error" role="alert" data-testid="import-error">
-              {error}
+              {tc(error)}
             </p>
           ) : null}
 
@@ -233,8 +233,8 @@ export function ImportDialog({ tags, defaultTag, onClose, onImported }: Props) {
                       data-row={entry.row}
                     >
                       {result.kind === 'csv'
-                        ? t('Row {row}: {message}', { row: entry.row, message: entry.message })
-                        : t('Line {row}: {message}', { row: entry.row, message: entry.message })}
+                        ? t('Row {row}: {message}', { row: entry.row, message: tc(entry.message) })
+                        : t('Line {row}: {message}', { row: entry.row, message: tc(entry.message) })}
                     </p>
                   ))}
                   {result.warnings.map((warning, warningIndex) => {
@@ -246,7 +246,7 @@ export function ImportDialog({ tags, defaultTag, onClose, onImported }: Props) {
                         data-testid={`import-skipped-${index}`}
                         data-kind="warning"
                       >
-                        {warning}
+                        {tc(warning)}
                       </p>
                     );
                   })}

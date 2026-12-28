@@ -2,7 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import type { EntityRecord, TagSchema } from '@endpaper/core';
 import { useI18n } from '../i18n';
 import { formatComputedValue, isComputedType } from '../computedDisplay';
-import { localizeFieldError } from '../fieldErrors';
+
+// Keep the raw core error in state and localize it at render time so a
+// language switch re-renders an error that is still showing.
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
 
 function stars(value: unknown): string {
   const n = Math.max(0, Math.min(5, Number(value) || 0));
@@ -20,7 +25,7 @@ interface Props {
 }
 
 export function FieldDialog({ entity, schema, tags, entities, onClose, onSave, onChangeTag }: Props) {
-  const { t } = useI18n();
+  const { t, tc } = useI18n();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [draft, setDraft] = useState<Record<string, unknown>>(() => {
     const computedKeys = new Set(schema.fields.filter((def) => isComputedType(def.type)).map((def) => def.key));
@@ -70,7 +75,7 @@ export function FieldDialog({ entity, schema, tags, entities, onClose, onSave, o
       dialogRef.current?.close();
       onClose();
     } catch (err) {
-      setError(localizeFieldError(t, err));
+      setError(errorText(err));
     } finally {
       setSaving(false);
     }
@@ -88,7 +93,7 @@ export function FieldDialog({ entity, schema, tags, entities, onClose, onSave, o
       dialogRef.current?.close();
       onClose();
     } catch (err) {
-      setError(localizeFieldError(t, err));
+      setError(errorText(err));
     } finally {
       setSaving(false);
     }
@@ -255,7 +260,7 @@ export function FieldDialog({ entity, schema, tags, entities, onClose, onSave, o
         {schema.fields.length === 0 ? <p className="dialog-note">{t('This tag has no typed fields yet.')}</p> : null}
         {error ? (
           <p className="dialog-error" role="alert" data-testid="field-error">
-            {error}
+            {tc(error)}
           </p>
         ) : null}
       </div>

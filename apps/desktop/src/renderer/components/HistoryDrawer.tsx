@@ -1,9 +1,13 @@
-import { useState } from 'react';
-import type { OpRecord, VersionInfo } from '@endpaper/core';
+import { useMemo, useState } from 'react';
+import type { EntityRecord, OpRecord, PageInfo, TagSchema, VersionInfo } from '@endpaper/core';
+import { localizeOpSummaries } from '@endpaper/core/messages';
 import { languageLocale, useI18n } from '../i18n';
 
 interface Props {
   ops: OpRecord[];
+  tags: TagSchema[];
+  entities: EntityRecord[];
+  pages: PageInfo[];
   versions: VersionInfo[];
   onClose: () => void;
   onApprove: (id: number) => void;
@@ -29,6 +33,9 @@ function errorText(error: unknown): string {
 
 export function HistoryDrawer({
   ops,
+  tags,
+  entities,
+  pages,
   versions,
   onClose,
   onApprove,
@@ -41,8 +48,12 @@ export function HistoryDrawer({
   onRestoreVersion,
   onDeleteVersion,
 }: Props) {
-  const { t, language } = useI18n();
+  const { t, tc, language } = useI18n();
   const locale = languageLocale(language);
+  const summaries = useMemo(
+    () => localizeOpSummaries(ops, language, { tags, entities, pages }),
+    [ops, language, tags, entities, pages],
+  );
   const pending = ops.filter((op) => op.status === 'pending');
   const latestAppliedId = ops.reduce<number | null>(
     (latest, op) => (op.status === 'applied' && (latest === null || op.id > latest) ? op.id : latest),
@@ -129,7 +140,7 @@ export function HistoryDrawer({
           </form>
           {versionError ? (
             <p className="version-error" role="alert" data-testid="version-error">
-              {versionError}
+              {tc(versionError)}
             </p>
           ) : null}
           <div className="version-list" data-testid="version-list">
@@ -226,7 +237,7 @@ export function HistoryDrawer({
                 </span>
               </div>
               <p className="op-summary" data-testid={`op-summary-${op.id}`}>
-                {op.summary}
+                {summaries.get(op.id) ?? op.summary}
               </p>
               <div className="op-foot">
                 <span className="op-time">{timeLabel(op.ts, locale)}</span>

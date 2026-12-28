@@ -24,7 +24,7 @@ export function ConnectionsDrawer({
   onGenerateToken,
   onRevokeToken,
 }: Props) {
-  const { t } = useI18n();
+  const { t, tc } = useI18n();
   const [name, setName] = useState('');
   const [policy, setPolicy] = useState<ConnectionPolicy>('approval');
   const [error, setError] = useState('');
@@ -190,7 +190,7 @@ export function ConnectionsDrawer({
         </form>
         {error ? (
           <p className="dialog-error" role="alert" data-testid="connection-error">
-            {error}
+            {tc(error)}
           </p>
         ) : null}
 
