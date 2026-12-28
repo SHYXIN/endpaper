@@ -106,6 +106,7 @@ Run `pnpm typecheck` and the relevant tests after each change. Run `pnpm test:e2
 
 - Write docs and commit messages in plain technical English. Use sentence case headings, short sentences, and no em dashes.
 - Keep README claims tied to a command or a test result. Update counts when tests change.
+- `README.zh-CN.md` is the Simplified Chinese guide, linked from the top of `README.md`. Keep its quick start, feature list, test counts, release caveats and limits in sync when those change. The English README remains canonical for exact test ids and API contracts.
 
 ## Sync depth (P3-02)
 

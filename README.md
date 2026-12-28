@@ -1,5 +1,7 @@
 # Endpaper
 
+[简体中文](README.zh-CN.md)
+
 Endpaper is an open-source, local-first notebook. It mixes paragraphs and outlines on one page, turns tagged blocks into entities with typed fields, and shows the same entities as a table, board, calendar, or gallery. Each notebook is one SQLite file you own.
 
 Status: **v0.2 alpha** under AGPL-3.0. Self-hosted encrypted sync with opt-in accounts, read-only or edit share links, page comments, live revision notifications, per-change redo and local named versions, a read-only web reader installable as a PWA, and a custom-branded Windows installer with update plumbing are in. macOS and Linux packages are built by GitHub Actions; the current artifacts are unsigned. Native iOS and Android packages are not built.
