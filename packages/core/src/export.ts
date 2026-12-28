@@ -1,4 +1,13 @@
-import type { Comment, EditorBlock, EntityRecord, PageInfo, SavedView, SyncSnapshotBlob, TagSchema } from './types.js';
+import type {
+  Comment,
+  EditorBlock,
+  EntityRecord,
+  PageInfo,
+  SavedView,
+  StoredTrashEntry,
+  SyncSnapshotBlob,
+  TagSchema,
+} from './types.js';
 import { parseInlineQuery } from './inline-query.js';
 import { parseAttachment } from './attachments.js';
 import { renderMentions } from './mentions.js';
@@ -15,6 +24,8 @@ export interface ExportSnapshot {
   savedViews?: SavedView[];
   /** Attachment blob store. Markdown writes only the attachment name; JSON keeps the bytes. */
   blobs?: SyncSnapshotBlob[];
+  /** Deleted-page snapshots. JSON keeps them in camelCase; Markdown omits them. */
+  trash?: StoredTrashEntry[];
 }
 
 function fieldSummary(
@@ -141,6 +152,7 @@ export function exportJson(snapshot: ExportSnapshot & { opLog?: unknown[]; conne
       comments: snapshot.comments ?? [],
       savedViews: snapshot.savedViews ?? [],
       blobs: snapshot.blobs ?? [],
+      trash: snapshot.trash ?? [],
     },
     null,
     2,

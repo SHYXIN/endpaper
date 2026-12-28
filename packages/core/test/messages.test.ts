@@ -184,6 +184,11 @@ describe('core message localization: History summaries', () => {
     nb.savePage(doomed.id, [{ id: 'm-doomed-block', kind: 'paragraph', text: 'In doomed', tag: null, depth: 0 }]);
     nb.deletePage(doomed.id);
     cover('delete_page', latestOp(), ['Doomed page', '1 个块']);
+    nb.restoreTrashPage(doomed.id);
+    cover('restore_trash_page', latestOp(), ['Doomed page', '回收站']);
+    nb.deletePage(doomed.id);
+    nb.purgeTrashPage(doomed.id);
+    cover('purge_trash_page', latestOp(), ['Doomed page', '永久删除', '回收站']);
 
     // update_tag_schema
     const book = nb.getTag('book')!;
@@ -281,6 +286,8 @@ describe('core message localization: History summaries', () => {
       'create_page',
       'rename_page',
       'delete_page',
+      'restore_trash_page',
+      'purge_trash_page',
       'move_page direction down',
       'move_page direction up',
       'move_page under parent',

@@ -40,9 +40,9 @@ describe('scaffold: schema, readme table and seeded demo', () => {
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
       .all()
       .map((row) => (row as { name: string }).name);
-    expect(tables).toEqual(['attachment_blob_chunks', 'attachment_blobs', 'blocks', 'comments', 'connections', 'entities', 'op_log', 'readme', 'saved_views', 'sync_state', 'tags']);
+    expect(tables).toEqual(['attachment_blob_chunks', 'attachment_blobs', 'blocks', 'comments', 'connections', 'entities', 'op_log', 'readme', 'saved_views', 'sync_state', 'tags', 'trash_pages']);
     const readme = raw.prepare('SELECT table_name FROM readme ORDER BY table_name').all().map((r) => (r as { table_name: string }).table_name);
-    expect(readme).toEqual(['attachment_blob_chunks', 'attachment_blobs', 'blocks', 'comments', 'connections', 'entities', 'op_log', 'readme', 'saved_views', 'sync_state', 'tags']);
+    expect(readme).toEqual(['attachment_blob_chunks', 'attachment_blobs', 'blocks', 'comments', 'connections', 'entities', 'op_log', 'readme', 'saved_views', 'sync_state', 'tags', 'trash_pages']);
     const mode = raw.prepare('PRAGMA journal_mode').get() as { journal_mode: string };
     expect(String(mode.journal_mode).toLowerCase()).toBe('wal');
     raw.close();
@@ -898,7 +898,7 @@ describe('page hierarchy: nesting, sibling order and move ops', () => {
   });
 });
 
-describe('local page trash', () => {
+describe('deleted-page trash content', () => {
   it('stores a full snapshot and restore brings back blocks, entities, queries, attachments and mentions', () => {
     const parent = nb.createPage('Restore parent');
     const child = nb.createPage('Restore child', parent.id);
@@ -929,12 +929,18 @@ describe('local page trash', () => {
     expect(Object.keys(entry).sort()).toEqual(['deletedAt', 'pageId', 'title']);
     expect('snapshot' in (entry as unknown as Record<string, unknown>)).toBe(false);
     const raw = new DatabaseSync(file);
-    const storedRow = raw.prepare('SELECT value FROM sync_state WHERE key = ?').get('trash.pages') as { value: string };
+    const stored = raw
+      .prepare('SELECT title, snapshot_json FROM trash_pages WHERE page_id = ?')
+      .get(child.id) as { title: string; snapshot_json: string };
+    expect(raw.prepare("SELECT value FROM sync_state WHERE key = 'trash.pages'").get()).toBeUndefined();
     raw.close();
-    const stored = JSON.parse(storedRow.value) as Array<{ snapshot: { parentId: string; blocks: Array<{ id: string }> } }>;
-    expect(stored).toHaveLength(1);
-    expect(stored[0].snapshot.parentId).toBe(parent.id);
-    expect(stored[0].snapshot.blocks.some((block) => block.id === 'c-entity')).toBe(true);
+    expect(stored.title).toBe('Restore child');
+    const storedSnapshot = JSON.parse(stored.snapshot_json) as {
+      parentId: string;
+      blocks: Array<{ id: string }>;
+    };
+    expect(storedSnapshot.parentId).toBe(parent.id);
+    expect(storedSnapshot.blocks.some((block) => block.id === 'c-entity')).toBe(true);
     const later = nb.updateEntityFields('book-hobbit', { rating: 2 });
     nb.undoOp(later.opIds[0]);
     expect(nb.listTrash().some((candidate) => candidate.pageId === child.id)).toBe(true);
@@ -947,26 +953,31 @@ describe('local page trash', () => {
     expect(nb.getPageLinks('page-reading').backlinks.some((backlink) => backlink.pageId === child.id && backlink.blockId === 'c-mention')).toBe(true);
     const restoreOp = nb
       .listOps()
-      .find((op) => op.action === 'create_page' && op.targetId === child.id && op.id > deleteOp.id && op.status === 'applied')!;
-    expect((restoreOp.newValue as { parentId: string | null }).parentId).toBe(parent.id);
-    expect(restoreOp.summary).toBe('You created page "Restore child"');
+      .find((op) => op.action === 'restore_trash_page' && op.targetId === child.id && op.id > deleteOp.id)!;
+    expect((restoreOp.oldValue as { snapshot: { parentId: string | null } }).snapshot.parentId).toBe(parent.id);
+    expect(restoreOp.summary).toBe('You restored page "Restore child" from trash');
     nb.undoOp(restoreOp.id);
     expect(nb.listPages().some((page) => page.id === child.id)).toBe(false);
+    expect(nb.listTrash()).toEqual([
+      { pageId: child.id, title: 'Restore child', deletedAt: entry.deletedAt },
+    ]);
+    nb.redoOp(nb.listOps().find((op) => op.revertOf === restoreOp.id)!.id);
+    expect(nb.listPages().some((page) => page.id === child.id)).toBe(true);
     expect(nb.listTrash()).toEqual([]);
-    expect(() => nb.restoreTrashPage(child.id)).toThrow(/Trash entry not found/);
   });
 
-  it('replaces re-deleted entries, removes trash on History undo, purges forever and stays out of sync and export', async () => {
+  it('replaces re-deleted entries, removes trash on History undo, logs purge and includes trash in sync and export', async () => {
     const page = nb.createPage('Trash temp');
     nb.savePage(page.id, [{ id: 'trash-temp-text', kind: 'paragraph', text: 'Trash content', tag: null, depth: 0 }]);
     nb.deletePage(page.id);
     const firstEntry = nb.listTrash()[0];
-    expect(nb.getSyncStateValues()['trash.pages']).toContain(page.id);
+    expect(nb.getSyncStateValues()['trash.pages']).toBeUndefined();
     const syncSnapshot = nb.exportSyncSnapshot('local-trash');
-    expect(Object.prototype.hasOwnProperty.call(syncSnapshot, 'trash')).toBe(false);
-    expect(JSON.stringify(syncSnapshot)).not.toContain('trash.pages');
+    expect(syncSnapshot.trash?.map((entry) => entry.pageId)).toEqual([page.id]);
+    expect(syncSnapshot.trash?.[0].snapshot.blocks.some((block) => block.id === 'trash-temp-text')).toBe(true);
     const exported = JSON.parse(nb.exportJSON());
-    expect(exported.trash).toBeUndefined();
+    expect(exported.trash.map((entry: { pageId: string }) => entry.pageId)).toEqual([page.id]);
+    expect(exported.trash[0].snapshot.page.text).toBe('Trash temp');
     expect(exported.pages.some((candidate: { id: string }) => candidate.id === page.id)).toBe(false);
     const firstDeleteOp = nb.listOps().find((op) => op.action === 'delete_page' && op.targetId === page.id)!;
     nb.undoOp(firstDeleteOp.id);
@@ -991,6 +1002,12 @@ describe('local page trash', () => {
         expect(nb.listPages().some((candidate) => candidate.id === page.id)).toBe(false);
         expect(() => nb.purgeTrashPage(page.id)).toThrow(/Trash entry not found/);
         expect(nb.getSyncStateValues()['trash.pages']).toBeUndefined();
+        const purgeOp = nb.listOps().find((op) => op.action === 'purge_trash_page' && op.targetId === page.id);
+        expect(purgeOp?.summary).toBe('You permanently deleted page "Trash temp" from trash');
+        nb.undoOp(purgeOp!.id);
+        expect(nb.listTrash().map((entry) => entry.pageId)).toEqual([page.id]);
+        nb.redoOp(nb.listOps().find((op) => op.revertOf === purgeOp!.id)!.id);
+        expect(nb.listTrash()).toEqual([]);
         resolve();
       }, 10);
     });

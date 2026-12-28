@@ -4,6 +4,7 @@ import type {
   MergeConflictChoice,
   MergeConflictDetail,
   SavedView,
+  StoredTrashEntry,
   SyncSnapshotBlob,
   SyncSnapshotBlock,
   SyncSnapshotData,
@@ -11,6 +12,7 @@ import type {
   SyncSnapshotPage,
   TagSchema,
 } from './types.js';
+import { compareTrashEntries, normalizeTrashEntry } from './trash.js';
 
 export type SnapshotMergeResult =
   | { ok: true; snapshot: SyncSnapshotData; mergedDetails: string[] }
@@ -539,6 +541,181 @@ function mergeBlobs(
   return out;
 }
 
+function trashPreview(entry: StoredTrashEntry): string {
+  const count = Array.isArray(entry.snapshot?.blocks) ? entry.snapshot.blocks.length : 0;
+  return clip(`${clip(entry.title, 80)} · deleted ${entry.deletedAt} · ${count} ${count === 1 ? 'block' : 'blocks'}`);
+}
+
+/**
+ * Deleted-page snapshots merge by page id. Independent entries and deletions
+ * union; changes to different fields of one entry merge. Any conflict for a
+ * page uses the stable id `trash:<pageId>` with Local/Remote choices.
+ */
+function mergeTrash(
+  baseIn: StoredTrashEntry[],
+  localIn: StoredTrashEntry[],
+  remoteIn: StoredTrashEntry[],
+  state: MergeState,
+): StoredTrashEntry[] {
+  const lists: Array<[name: string, list: StoredTrashEntry[]]> = [
+    ['base', baseIn],
+    ['local', localIn],
+    ['remote', remoteIn],
+  ];
+  const maps = new Map<string, Map<string, StoredTrashEntry>>();
+  let invalidIndex = 0;
+  for (const [name, list] of lists) {
+    const map = new Map<string, StoredTrashEntry>();
+    maps.set(name, map);
+    if (!Array.isArray(list)) {
+      resolveConflict(state, `trash in ${name} snapshot has an invalid shape`, {
+        id: `trash:invalid:${invalidIndex++}`,
+        kind: 'other',
+        summary: 'The trash list has an invalid shape and cannot be merged automatically.',
+        label: 'Trash',
+        choices: [],
+      });
+      continue;
+    }
+    for (const raw of list) {
+      const entry = normalizeTrashEntry(raw, { strict: true });
+      const duplicate = entry ? map.has(entry.pageId) : false;
+      if (!entry || duplicate) {
+        resolveConflict(state, `trash in ${name} snapshot has an invalid or duplicate entry`, {
+          id: `trash:invalid:${invalidIndex++}`,
+          kind: 'other',
+          summary: 'A trash entry is malformed or duplicated and cannot be merged automatically.',
+          label: 'Trash',
+          choices: [],
+        });
+        continue;
+      }
+      map.set(entry.pageId, entry);
+    }
+  }
+  const baseMap = maps.get('base')!;
+  const localMap = maps.get('local')!;
+  const remoteMap = maps.get('remote')!;
+  const ids = [...new Set([...baseMap.keys(), ...localMap.keys(), ...remoteMap.keys()])].sort();
+  const out: StoredTrashEntry[] = [];
+  const labelFor = (entry: StoredTrashEntry | undefined, id: string): string =>
+    `Trash entry "${clip(String(entry?.title ?? id), 60)}"`;
+  for (const id of ids) {
+    const b = baseMap.get(id);
+    const l = localMap.get(id);
+    const r = remoteMap.get(id);
+    if (!b) {
+      if (l && !r) {
+        out.push(clone(l));
+        continue;
+      }
+      if (r && !l) {
+        out.push(clone(r));
+        continue;
+      }
+      if (!l || !r) continue;
+      if (eq(l, r)) {
+        out.push(clone(l));
+        continue;
+      }
+      const label = labelFor(l, id);
+      const choice = resolveConflict(state, `${label} was added on both sides with different data.`, {
+        id: `trash:${id}`,
+        kind: 'other',
+        summary: `${label} was added on both sides with different data. Choose which side to keep for this trash entry.`,
+        label,
+        localValue: trashPreview(l),
+        remoteValue: trashPreview(r),
+        localExists: true,
+        remoteExists: true,
+        choices: ['local', 'remote'],
+      });
+      if (choice === 'local') out.push(clone(l));
+      else if (choice === 'remote') out.push(clone(r));
+      continue;
+    }
+    if (!l && !r) continue;
+    if (!l || !r) {
+      const remaining = (l ?? r)!;
+      if (eq(remaining, b)) continue;
+      const localDeleted = !l;
+      const label = labelFor(b, id);
+      const summary = localDeleted
+        ? `${label} was deleted locally and changed remotely.`
+        : `${label} was changed locally and deleted remotely.`;
+      const choice = resolveConflict(state, summary, {
+        id: `trash:${id}`,
+        kind: 'delete-vs-edit',
+        summary,
+        label,
+        localExists: Boolean(l),
+        remoteExists: Boolean(r),
+        localValue: l ? trashPreview(l) : undefined,
+        remoteValue: r ? trashPreview(r) : undefined,
+        choices: ['local', 'remote'],
+      });
+      if (choice === 'local' && l) out.push(clone(l));
+      else if (choice === 'remote' && r) out.push(clone(r));
+      continue;
+    }
+    if (eq(l, r)) {
+      out.push(clone(l));
+      continue;
+    }
+    if (eq(l, b)) {
+      out.push(clone(r));
+      continue;
+    }
+    if (eq(r, b)) {
+      out.push(clone(l));
+      continue;
+    }
+
+    const merged = clone(l) as unknown as Plain;
+    const conflictFields: string[] = [];
+    const keys = new Set([
+      ...Object.keys(b as unknown as Plain),
+      ...Object.keys(l as unknown as Plain),
+      ...Object.keys(r as unknown as Plain),
+    ]);
+    for (const key of keys) {
+      const bv = (b as unknown as Plain)[key];
+      const lv = (l as unknown as Plain)[key];
+      const rv = (r as unknown as Plain)[key];
+      const lChanged = !eq(lv, bv);
+      const rChanged = !eq(rv, bv);
+      if (!lChanged) merged[key] = clone(rv);
+      else if (!rChanged) merged[key] = clone(lv);
+      else if (eq(lv, rv)) merged[key] = clone(lv);
+      else conflictFields.push(key);
+    }
+    if (conflictFields.length === 0) {
+      const normalized = normalizeTrashEntry(merged, { strict: true });
+      if (normalized) {
+        out.push(normalized);
+        continue;
+      }
+    }
+    conflictFields.sort();
+    const label = labelFor(l, id);
+    const choice = resolveConflict(state, `${label} has conflicting changes across snapshots.`, {
+      id: `trash:${id}`,
+      kind: 'same-field',
+      summary: `${label} has conflicting changes across snapshots. Choose which side to keep for this trash entry.`,
+      label,
+      field: conflictFields[0],
+      localValue: trashPreview(l),
+      remoteValue: trashPreview(r),
+      localExists: true,
+      remoteExists: true,
+      choices: ['local', 'remote'],
+    });
+    if (choice === 'local') out.push(clone(l));
+    else if (choice === 'remote') out.push(clone(r));
+  }
+  return out.sort(compareTrashEntries);
+}
+
 export function mergeSnapshots(
   base: SyncSnapshotData,
   local: SyncSnapshotData,
@@ -701,6 +878,9 @@ export function mergeSnapshots(
   const remoteSavedViews = remote.savedViews ?? [];
   const savedViews = mergeSavedViews(baseSavedViews, localSavedViews, remoteSavedViews, state);
   const blobs = mergeBlobs(base.blobs ?? [], local.blobs ?? [], remote.blobs ?? [], state);
+  const mergedTrash = mergeTrash(base.trash ?? [], local.trash ?? [], remote.trash ?? [], state);
+  const activePageIds = new Set(pages.map((page) => page.id));
+  const trash = mergedTrash.filter((entry) => !activePageIds.has(entry.pageId));
 
   let mergedOpLog: SyncSnapshotOp[] | null = null;
   const opLogResult = mergeOpLog(base.opLog, local.opLog, remote.opLog);
@@ -732,6 +912,7 @@ export function mergeSnapshots(
     comments,
     savedViews,
     blobs,
+    trash,
   };
   const mergedDetails = [
     ...(eq(local.blocks, remote.blocks) ? [] : ['blocks']),
@@ -740,6 +921,7 @@ export function mergeSnapshots(
     ...(eq(localComments, remoteComments) ? [] : ['comments']),
     ...(eq(localSavedViews, remoteSavedViews) ? [] : ['savedViews']),
     ...(eq(local.blobs ?? [], remote.blobs ?? []) ? [] : ['blobs']),
+    ...(eq(local.trash ?? [], remote.trash ?? []) ? [] : ['trash']),
   ];
   return { ok: true, snapshot, mergedDetails };
 }

@@ -270,7 +270,7 @@ function registerIpc(): void {
   });
   ipcMain.handle('endpaper:purgeTrashPage', (_event, pageId: string) => {
     nb().purgeTrashPage(pageId);
-    return { trash: nb().listTrash() };
+    return { state: nb().getState(), trash: nb().listTrash() };
   });
   ipcMain.handle('endpaper:approveOp', (_event, id: number) => {
     const op = nb().approveOp(id);

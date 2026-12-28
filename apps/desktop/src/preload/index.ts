@@ -101,7 +101,7 @@ const api = {
   listTrash: (): Promise<TrashEntry[]> => ipcRenderer.invoke('endpaper:listTrash'),
   restoreTrashPage: (pageId: string): Promise<{ state: NotebookState; page: PagePayload; trash: TrashEntry[] }> =>
     ipcRenderer.invoke('endpaper:restoreTrashPage', pageId),
-  purgeTrashPage: (pageId: string): Promise<{ trash: TrashEntry[] }> =>
+  purgeTrashPage: (pageId: string): Promise<{ state: NotebookState; trash: TrashEntry[] }> =>
     ipcRenderer.invoke('endpaper:purgeTrashPage', pageId),
   approveOp: (id: number): Promise<{ state: NotebookState; op: OpRecord }> =>
     ipcRenderer.invoke('endpaper:approveOp', id),

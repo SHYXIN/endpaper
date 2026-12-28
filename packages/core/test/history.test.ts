@@ -311,7 +311,7 @@ describe('redo', () => {
     expect(nb.listTrash().some((entry) => entry.pageId === 'page-reading')).toBe(false);
   });
 
-  it('undoes and redoes a trash restore create_page op without putting the page back in trash', () => {
+  it('undoes and redoes a trash restore by returning the entry to trash and removing it again', () => {
     const temp = nb.createPage('Trash redo page');
     nb.savePage(temp.id, [
       { id: 'trash-redo-block', kind: 'paragraph', text: 'Trash redo text', tag: null, depth: 0 },
@@ -322,13 +322,25 @@ describe('redo', () => {
     const withContent = content();
     const restoreCreate = nb
       .listOps()
-      .find((op) => op.action === 'create_page' && op.targetId === temp.id && op.id > deleteOp.id && op.status === 'applied')!;
+      .find((op) => op.action === 'restore_trash_page' && op.targetId === temp.id && op.id > deleteOp.id && op.status === 'applied')!;
+    expect(restoreCreate.oldValue).toMatchObject({
+      pageId: temp.id,
+      title: 'Trash redo page',
+    });
+    const restoredEntry = (restoreCreate.oldValue as { deletedAt: string }).deletedAt;
     const undo = nb.undoOp(restoreCreate.id);
     expect(nb.listPages().some((page) => page.id === temp.id)).toBe(false);
-    expect(nb.listTrash().some((entry) => entry.pageId === temp.id)).toBe(false);
+    expect(nb.listTrash()).toContainEqual({
+      pageId: temp.id,
+      title: 'Trash redo page',
+      deletedAt: restoredEntry,
+    });
     nb.redoOp(undo.id);
     expect(content()).toBe(withContent);
     expect(nb.listTrash().some((entry) => entry.pageId === temp.id)).toBe(false);
+    const undoRedo = nb.undoOp(nb.listOps().find((op) => op.redoOf === undo.id)!.id);
+    expect(nb.listTrash().some((entry) => entry.pageId === temp.id)).toBe(true);
+    expect(undoRedo.action).toBe('restore_trash_page');
   });
 
   it('redoes comments, tag schema, tag metadata, tag rename, tag delete and create_entity', () => {

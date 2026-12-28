@@ -119,6 +119,107 @@ describe('core sync client with real server', () => {
     expect(hashOf(a)).toBe(hashOf(b));
   });
 
+  it('merges concurrent page deletion with an unrelated edit and keeps both', async () => {
+    const a = device('device-a');
+    configure(a);
+    await a.syncNow();
+    const b = device('device-b');
+    configure(b);
+    await b.syncNow({ force: 'pull' });
+
+    const temp = a.createPage('Concurrent trash page');
+    a.savePage(temp.id, [
+      { id: 'concurrent-trash-block', kind: 'paragraph', text: 'Concurrent trash text', tag: null, depth: 0 },
+    ]);
+    expect(await a.syncNow()).toMatchObject({ action: 'pushed', remoteRevision: 2 });
+    expect(await b.syncNow()).toMatchObject({ action: 'pulled', remoteRevision: 2 });
+    b.updateEntityFields('book-hobbit', { status: 'Finished' });
+    expect(await b.syncNow()).toMatchObject({ action: 'pushed', remoteRevision: 3 });
+    a.deletePage(temp.id);
+    const merged = await a.syncNow();
+    expect(merged).toMatchObject({ action: 'pushed', remoteRevision: 4, merged: true });
+    expect(a.listPages().some((page) => page.id === temp.id)).toBe(false);
+    expect(a.listTrash().map((entry) => entry.pageId)).toContain(temp.id);
+    expect(a.getEntity('book-hobbit')?.fields.status).toBe('Finished');
+    expect(await b.syncNow()).toMatchObject({ action: 'pulled', remoteRevision: 4 });
+    expect(b.listPages().some((page) => page.id === temp.id)).toBe(false);
+    expect(b.listTrash().map((entry) => entry.pageId)).toContain(temp.id);
+    expect(b.getEntity('book-hobbit')?.fields.status).toBe('Finished');
+    expect(hashOf(a)).toBe(hashOf(b));
+
+    // Change only a stored trash title and confirm the snapshot hash covers it.
+    const raw = new DatabaseSync(path.join(dir, 'device-a.sqlite'));
+    try {
+      raw.prepare('UPDATE trash_pages SET title = ? WHERE page_id = ?').run('Trash-only hash change', temp.id);
+    } finally {
+      raw.close();
+    }
+    expect(hashOf(a)).not.toBe(hashOf(b));
+    expect(await a.syncNow()).toMatchObject({ action: 'pushed', remoteRevision: 5 });
+    expect(await b.syncNow()).toMatchObject({ action: 'pulled', remoteRevision: 5 });
+    expect(b.listTrash().find((entry) => entry.pageId === temp.id)?.title).toBe('Trash-only hash change');
+  });
+
+  it('unions trash from two devices deleting distinct pages concurrently', async () => {
+    const a = device('device-a');
+    configure(a);
+    await a.syncNow();
+    const b = device('device-b');
+    configure(b);
+    await b.syncNow({ force: 'pull' });
+
+    const pageA = a.createPage('Concurrent delete A');
+    const pageB = a.createPage('Concurrent delete B');
+    a.savePage(pageA.id, [{ id: 'concurrent-delete-a', kind: 'paragraph', text: 'Delete A text', tag: null, depth: 0 }]);
+    a.savePage(pageB.id, [{ id: 'concurrent-delete-b', kind: 'paragraph', text: 'Delete B text', tag: null, depth: 0 }]);
+    expect(await a.syncNow()).toMatchObject({ action: 'pushed', remoteRevision: 2 });
+    expect(await b.syncNow()).toMatchObject({ action: 'pulled', remoteRevision: 2 });
+    a.deletePage(pageA.id);
+    b.deletePage(pageB.id);
+    expect(await a.syncNow()).toMatchObject({ action: 'pushed', remoteRevision: 3 });
+    const merged = await b.syncNow();
+    expect(merged).toMatchObject({ action: 'pushed', remoteRevision: 4, merged: true });
+    expect(b.listTrash().map((entry) => entry.pageId).sort()).toEqual([pageA.id, pageB.id].sort());
+    expect(b.listPages().some((page) => page.id === pageA.id || page.id === pageB.id)).toBe(false);
+    expect(await a.syncNow()).toMatchObject({ action: 'pulled', remoteRevision: 4 });
+    expect(a.listTrash().map((entry) => entry.pageId).sort()).toEqual([pageA.id, pageB.id].sort());
+    expect(a.listTrash()).toEqual(b.listTrash());
+    expect(hashOf(a)).toBe(hashOf(b));
+  });
+
+  it('converges when one device purges trash while another restores it', async () => {
+    const a = device('device-a');
+    configure(a);
+    await a.syncNow();
+    const b = device('device-b');
+    configure(b);
+    await b.syncNow({ force: 'pull' });
+
+    const temp = a.createPage('Purge restore race');
+    a.savePage(temp.id, [{ id: 'purge-restore-race', kind: 'paragraph', text: 'Purge restore text', tag: null, depth: 0 }]);
+    expect(await a.syncNow()).toMatchObject({ action: 'pushed', remoteRevision: 2 });
+    expect(await b.syncNow()).toMatchObject({ action: 'pulled', remoteRevision: 2 });
+    b.deletePage(temp.id);
+    expect(await b.syncNow()).toMatchObject({ action: 'pushed', remoteRevision: 3 });
+    expect(await a.syncNow()).toMatchObject({ action: 'pulled', remoteRevision: 3 });
+
+    a.purgeTrashPage(temp.id);
+    b.restoreTrashPage(temp.id);
+    expect(a.listTrash()).toEqual([]);
+    expect(b.listTrash()).toEqual([]);
+    expect(b.listPages().some((page) => page.id === temp.id)).toBe(true);
+    expect(await a.syncNow()).toMatchObject({ action: 'pushed', remoteRevision: 4 });
+    const merged = await b.syncNow();
+    expect(merged).toMatchObject({ action: 'pushed', remoteRevision: 5, merged: true });
+    expect(b.listPages().some((page) => page.id === temp.id)).toBe(true);
+    expect(b.listTrash()).toEqual([]);
+    expect(await a.syncNow()).toMatchObject({ action: 'pulled', remoteRevision: 5 });
+    expect(a.listPages().some((page) => page.id === temp.id)).toBe(true);
+    expect(a.getPage(temp.id).blocks.some((block) => block.id === 'purge-restore-race')).toBe(true);
+    expect(a.listTrash()).toEqual([]);
+    expect(hashOf(a)).toBe(hashOf(b));
+  });
+
   it('auto-merges concurrent edits to different fields, reports same-field conflicts, and supports forced pull and push', async () => {
     const a = device('device-a');
     configure(a);
@@ -180,7 +281,7 @@ describe('core sync client with real server', () => {
     await expect(a.syncNow()).rejects.toThrow(/not configured/);
   });
 
-  it('syncs page parentId across devices and keeps page trash local-only', async () => {
+  it('syncs page parentId and full page trash across devices and returns a restored page', async () => {
     const a = device('device-a');
     configure(a);
     await a.syncNow();
@@ -188,17 +289,39 @@ describe('core sync client with real server', () => {
     configure(b);
     await b.syncNow({ force: 'pull' });
     a.setPageParent('page-reading', 'page-today');
-    const temp = a.createPage('Trash only here');
+    const temp = a.createPage('Trash sync page');
+    a.savePage(temp.id, [{ id: 'trash-sync-block', kind: 'paragraph', text: 'Trash sync text', tag: null, depth: 0 }]);
     a.deletePage(temp.id);
     expect(a.listTrash().map((entry) => entry.pageId)).toContain(temp.id);
     const pushed = await a.syncNow();
     expect(pushed).toMatchObject({ action: 'pushed', remoteRevision: 2 });
+    const latest = await (
+      await fetch(`${handle.url}/v1/notebooks/${NOTEBOOK_ID}/latest`, {
+        headers: { authorization: `Bearer ${TOKEN}` },
+      })
+    ).text();
+    expect(latest).not.toContain('Trash sync page');
+    expect(latest).not.toContain('Trash sync text');
     const pulled = await b.syncNow();
     expect(pulled).toMatchObject({ action: 'pulled', remoteRevision: 2 });
     expect(b.listPages().find((page) => page.id === 'page-reading')?.parentId).toBe('page-today');
     expect(b.listPages().some((page) => page.id === temp.id)).toBe(false);
-    expect(b.listTrash()).toEqual([]);
+    expect(b.listTrash()).toEqual(a.listTrash());
+    expect(b.getState().trash).toEqual(a.listTrash());
+    expect(b.exportSyncSnapshot(NOTEBOOK_ID).trash?.[0].snapshot.blocks[0].text).toBe('Trash sync text');
     expect(hashOf(a)).toBe(hashOf(b));
+    b.restoreTrashPage(temp.id);
+    expect(b.listTrash()).toEqual([]);
+    expect(b.getPage(temp.id).blocks.some((block) => block.id === 'trash-sync-block')).toBe(true);
+    const restoredPush = await b.syncNow();
+    expect(restoredPush).toMatchObject({ action: 'pushed', remoteRevision: 3 });
+    const restoredPull = await a.syncNow();
+    expect(restoredPull).toMatchObject({ action: 'pulled', remoteRevision: 3 });
+    expect(a.listPages().some((page) => page.id === temp.id)).toBe(true);
+    expect(a.listTrash()).toEqual([]);
+    expect(a.getPage(temp.id).blocks.some((block) => block.id === 'trash-sync-block')).toBe(true);
+    expect(hashOf(a)).toBe(hashOf(b));
+    expect(a.listOps(10).find((op) => op.action === 'restore_trash_page')?.targetId).toBe(temp.id);
   });
 
   it('syncs comments between devices inside the encrypted snapshot and keeps comment plaintext out of server storage', async () => {

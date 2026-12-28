@@ -14,6 +14,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import {
   ATTACHMENT_BLOB_CHUNK_BYTES,
   Notebook,
+  decryptSnapshot,
   deriveSyncKey,
   encryptSnapshot,
   fieldsForTagChange,
@@ -355,10 +356,10 @@ try {
     const remote = await page.evaluate(() => performance.getEntriesByType('resource').map((r) => r.name).filter((name) => /^https?:/i.test(name)));
     expect(remote.length === 0, `expected no network resources, found ${remote.join(', ')}`);
     const tables = raw.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((row) => row.name);
-    expect(JSON.stringify(tables) === JSON.stringify(['attachment_blob_chunks', 'attachment_blobs', 'blocks', 'comments', 'connections', 'entities', 'op_log', 'readme', 'saved_views', 'sync_state', 'tags']), `unexpected tables ${tables.join(',')}`);
+    expect(JSON.stringify(tables) === JSON.stringify(['attachment_blob_chunks', 'attachment_blobs', 'blocks', 'comments', 'connections', 'entities', 'op_log', 'readme', 'saved_views', 'sync_state', 'tags', 'trash_pages']), `unexpected tables ${tables.join(',')}`);
     const readmeCount = raw.prepare('SELECT COUNT(*) AS n FROM readme').get().n;
     const blocksNote = raw.prepare("SELECT description FROM readme WHERE table_name='blocks'").get().description;
-    expect(Number(readmeCount) === 11, `readme rows=${readmeCount}`);
+    expect(Number(readmeCount) === 12, `readme rows=${readmeCount}`);
     expect(blocksNote.includes('Every editable block'), 'blocks readme row missing');
     await shot('01-document.png');
     return { notebookPath, tables, readmeRows: Number(readmeCount) };
@@ -2026,8 +2027,8 @@ try {
     }, 'restored page did not appear at depth two in the sidebar');
     const restoreOp = nb
       .listOps()
-      .find((op) => op.action === 'create_page' && op.targetId === gammaId && op.id > deleteOp.id && op.oldValue === null);
-    expect(Boolean(restoreOp), 'Trash Restore did not log a create_page op');
+      .find((op) => op.action === 'restore_trash_page' && op.targetId === gammaId && op.id > deleteOp.id);
+    expect(Boolean(restoreOp), 'Trash Restore did not log a restore_trash_page op');
     await waitFor(
       async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved',
       'restored page did not settle before the next delete',
@@ -5583,7 +5584,7 @@ try {
     );
     expect(existsSync(jsonPath), 'json export missing');
     const readmeRows = raw.prepare('SELECT table_name, description FROM readme ORDER BY table_name').all();
-    expect(readmeRows.length === 11, 'readme table incomplete');
+    expect(readmeRows.length === 12, 'readme table incomplete');
     const exportedDir = path.dirname(mdPath);
     expect(exportedDir.includes('Exports'), `exports not under Exports directory: ${exportedDir}`);
     return { mdPath, jsonPath, mdLines: md.split('\n').length, jsonEntities: json.entities.length };
@@ -10066,6 +10067,366 @@ try {
       jsonExportBlob: true,
       syncSnapshotBlob: true,
       cleanup: 'block, blob rows, source and temp files restored',
+    };
+  });
+
+  await step('criterion 42: P3-09 deleted-page trash syncs inside encrypted revisions, exports in JSON, restores on a second device, and refreshes the live Trash panel without reload', async () => {
+    await waitFor(
+      async () => (await page.locator('[data-testid="document-view"]').count()) === 1,
+      'criterion 42 should start in document view',
+    );
+    await waitFor(
+      async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Thursday, October 22',
+      'criterion 42 should start on page-today',
+    );
+    const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const syncNotebookId = `e2e-p309-${suffix}`;
+    const syncToken = `p309-token-${suffix}`;
+    const syncPassphrase = 'p309 correct horse battery staple';
+    const pageTitle = `P309 Trash ${suffix}`;
+    const pageText = `P309 trash body ${suffix}`;
+    const syncData = path.join(tmp, `p309-sync-${suffix}.sqlite`);
+    const baseline = {
+      pages: JSON.stringify(nb.listPages()),
+      tags: JSON.stringify(nb.listTags()),
+      entities: JSON.stringify(nb.listEntities({ limit: 100000 })),
+      today: JSON.stringify(nb.getPage('page-today').blocks),
+      trash: JSON.stringify(nb.exportSyncSnapshot('p309-baseline').trash ?? []),
+      trashMeta: JSON.stringify(nb.listTrash()),
+      syncState: { ...nb.getSyncStateValues() },
+    };
+    const baselineTrashCount = nb.listTrash().length;
+    const timeOriginBefore = await page.evaluate(() => performance.timeOrigin);
+    const sortedSyncState = () =>
+      JSON.stringify(Object.fromEntries(Object.entries(nb.getSyncStateValues()).sort(([a], [b]) => a.localeCompare(b))));
+    let server = null;
+    let deviceB = null;
+    let tempPageId = null;
+    let serverTrashRevision = 0;
+    try {
+      server = await startSyncServer(syncData, syncToken);
+      const serverLatest = (id = syncNotebookId) =>
+        syncApiCall(server.url, `/v1/notebooks/${id}/latest`, { token: syncToken });
+      const serverRevision = async () => {
+        const latest = await serverLatest();
+        return latest.status === 200 ? Number(latest.body?.revision ?? 0) : 0;
+      };
+
+      await page.locator('[data-testid="sync-button"]').click();
+      await page.waitForSelector('[data-testid="sync-drawer"]');
+      await page.locator('[data-testid="sync-server-url"]').fill(server.url);
+      await page.locator('[data-testid="sync-notebook-id"]').fill(syncNotebookId);
+      await page.locator('[data-testid="sync-passphrase"]').fill(syncPassphrase);
+      await page.locator('[data-testid="sync-token"]').fill(syncToken);
+      await page.locator('[data-testid="sync-enable"]').click();
+      await page.waitForSelector('[data-testid="sync-now"]');
+      await waitFor(async () => (await serverRevision()) >= 1, 'auto-sync did not push the initial encrypted revision', 20000);
+      expect((await page.locator('[data-testid="sync-auto"]').isChecked()) === true, 'auto-sync should be on for trash sync');
+      await page.locator('[data-testid="sync-close"]').click();
+
+      // Create and type the page through the real app, then delete it through the
+      // sidebar confirmation so deletePage writes the trash_pages row.
+      const pageIdsBefore = new Set(nb.listPages().map((page) => page.id));
+      await page.locator('[data-testid="new-page"]').click();
+      await waitFor(() => nb.listPages().length === pageIdsBefore.size + 1, 'temporary P3-09 page was not created');
+      const tempPage = nb.listPages().find((page) => !pageIdsBefore.has(page.id));
+      expect(Boolean(tempPage), 'could not identify the temporary P3-09 page');
+      tempPageId = tempPage.id;
+      await waitFor(
+        async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === 'Untitled page',
+        'new P3-09 page did not open',
+      );
+      await page.locator(`[data-testid="rename-page-${tempPageId}"]`).click();
+      const renameInput = page.locator('[data-testid="rename-page-input"]');
+      await renameInput.waitFor();
+      await renameInput.fill(pageTitle);
+      await renameInput.press('Enter');
+      await waitFor(
+        () => nb.listPages().find((page) => page.id === tempPageId)?.title === pageTitle,
+        'P3-09 page did not rename',
+      );
+      await waitFor(
+        async () => (await page.locator('[data-testid="page-title"]').textContent())?.trim() === pageTitle,
+        'renamed P3-09 page did not open',
+      );
+      await page.waitForTimeout(350);
+      await page.locator('.endpaper-editor .blk-text').first().click();
+      await page.waitForSelector('.endpaper-editor.ProseMirror-focused');
+      await page.waitForTimeout(150);
+      await page.keyboard.type(pageText);
+      await waitFor(
+        () => nb.getPage(tempPageId).blocks.some((block) => block.text.includes(pageText)),
+        'typed P3-09 page text was not saved',
+        20000,
+      );
+      await waitFor(
+        async () => (await page.locator('[data-testid="save-status"]').textContent())?.trim() === 'Saved',
+        'P3-09 page did not settle before delete',
+      );
+      await waitFor(async () => (await serverRevision()) >= 1, 'server lost the P3-09 setup revision', 20000);
+      const beforeDeleteRevision = await serverRevision();
+
+      await page.locator(`[data-testid="delete-page-${tempPageId}"]`).click();
+      await page.locator(`[data-testid="confirm-delete-page-${tempPageId}"]`).click();
+      await waitFor(
+        () => !nb.listPages().some((page) => page.id === tempPageId),
+        'P3-09 page was not deleted through the app',
+      );
+      await waitFor(
+        () => nb.listTrash().some((entry) => entry.pageId === tempPageId),
+        'P3-09 delete did not write a trash entry',
+      );
+      const storedRow = raw
+        .prepare('SELECT title, deleted_at, snapshot_json FROM trash_pages WHERE page_id = ?')
+        .get(tempPageId);
+      expect(Boolean(storedRow), 'trash_pages has no row for the deleted P3-09 page');
+      expect(storedRow.title === pageTitle, `trash_pages title=${storedRow.title}`);
+      expect(typeof storedRow.deleted_at === 'string' && storedRow.deleted_at.length > 0, 'trash_pages deleted_at is missing');
+      const storedSnapshot = JSON.parse(storedRow.snapshot_json);
+      expect(
+        storedSnapshot.page?.text === pageTitle &&
+          Array.isArray(storedSnapshot.blocks) &&
+          storedSnapshot.blocks.some((block) => String(block.text).includes(pageText)),
+        'trash_pages snapshot does not hold the full deleted page content',
+      );
+      expect(
+        !raw.prepare("SELECT value FROM sync_state WHERE key = 'trash.pages'").get(),
+        'the legacy trash.pages key still exists after migration',
+      );
+
+      if ((await page.locator('[data-testid="trash-panel"]').count()) === 0) {
+        await page.locator('[data-testid="trash-toggle"]').click();
+      }
+      await page.waitForSelector(`[data-testid="trash-entry-${tempPageId}"]`, { timeout: 15000 });
+      await waitFor(
+        async () => (await page.locator(`[data-testid="trash-entry-${tempPageId}"]`).textContent())?.includes(pageTitle),
+        'Trash panel did not show the deleted P3-09 title',
+      );
+      await shot('42-trash-sync-panel.png');
+
+      await page.locator('[data-testid="export-button"]').click();
+      await page.waitForSelector('[data-testid="toast"]');
+      const exportToast = (await page.locator('[data-testid="toast"]').textContent()) ?? '';
+      const exportPaths = exportToast
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      const markdownExportPath = exportPaths.find((line) => line.endsWith('.md'));
+      const jsonExportPath = exportPaths.find((line) => line.endsWith('.json'));
+      expect(Boolean(markdownExportPath), `could not find Markdown export path in toast: ${exportToast}`);
+      expect(Boolean(jsonExportPath), `could not find JSON export path in toast: ${exportToast}`);
+      const exportedMarkdown = readFileSync(markdownExportPath, 'utf8');
+      expect(
+        !exportedMarkdown.includes(pageTitle) && !exportedMarkdown.includes(pageText),
+        'Markdown export included deleted-page trash content',
+      );
+      const exported = JSON.parse(readFileSync(jsonExportPath, 'utf8'));
+      const exportedTrash = (exported.trash ?? []).find((entry) => entry.pageId === tempPageId);
+      expect(Boolean(exportedTrash), 'JSON export does not include the deleted P3-09 page');
+      expect(
+        exportedTrash.title === pageTitle &&
+          exportedTrash.snapshot?.page?.text === pageTitle &&
+          exportedTrash.snapshot.blocks.some((block) => String(block.text).includes(pageText)),
+        'JSON export trash entry lost the title or full snapshot',
+      );
+      expect(
+        typeof exportedTrash.deletedAt === 'string' && !('snapshot_json' in exportedTrash),
+        'JSON export trash entry is not camelCase',
+      );
+
+      const syncKey = deriveSyncKey(syncPassphrase, syncNotebookId);
+      const withTrash = await waitFor(async () => {
+        const latest = await serverLatest();
+        const revision = Number(latest.body?.revision ?? 0);
+        if (latest.status !== 200 || revision <= beforeDeleteRevision) return null;
+        let remote;
+        try {
+          remote = decryptSnapshot(latest.body.envelope, syncKey, syncNotebookId);
+        } catch {
+          return null;
+        }
+        if (!remote.trash?.some((entry) => entry.pageId === tempPageId)) return null;
+        serverTrashRevision = revision;
+        return { latest, remote };
+      }, 'auto-sync did not push an encrypted revision containing the deleted page', 25000);
+      expect(withTrash.latest.body?.envelope?.alg === 'aes-256-gcm', 'trash revision is not AES-256-GCM encrypted');
+      expect(!withTrash.latest.text.includes(pageTitle), 'encrypted API response leaked the trashed page title');
+      expect(!withTrash.latest.text.includes(pageText), 'encrypted API response leaked the trashed page body');
+      const serverFilesText = Buffer.concat(
+        [syncData, `${syncData}-wal`, `${syncData}-shm`]
+          .filter((candidate) => existsSync(candidate))
+          .map((candidate) => readFileSync(candidate)),
+      ).toString('latin1');
+      expect(!serverFilesText.includes(pageTitle), 'sync server SQLite files leaked the trashed page title');
+      expect(!serverFilesText.includes(pageText), 'sync server SQLite files leaked the trashed page body');
+      expect(
+        Array.isArray(withTrash.remote.trash) &&
+          withTrash.remote.trash.some((entry) => entry.pageId === tempPageId && entry.snapshot.page.text === pageTitle),
+        'decrypted remote snapshot does not carry the full trash entry',
+      );
+
+      deviceB = Notebook.open(path.join(tmp, `p309-device-b-${suffix}.sqlite`));
+      deviceB.configureSync({
+        serverUrl: server.url,
+        notebookId: syncNotebookId,
+        passphrase: syncPassphrase,
+        token: syncToken,
+      });
+      const bPull = await deviceB.syncNow({ force: 'pull' });
+      expect(bPull.action === 'pulled', `device B trash pull action=${bPull.action}`);
+      expect(
+        deviceB.listTrash().some((entry) => entry.pageId === tempPageId),
+        'device B did not receive the trash metadata',
+      );
+      expect(
+        deviceB.getState().trash.some((entry) => entry.pageId === tempPageId),
+        'device B NotebookState did not include the synced trash entry',
+      );
+      expect(!deviceB.listPages().some((page) => page.id === tempPageId), 'device B should not have the deleted page active');
+      expect(
+        deviceB.exportSyncSnapshot(syncNotebookId).trash?.some((entry) => entry.pageId === tempPageId),
+        'device B snapshot did not include trash',
+      );
+
+      const bRestored = deviceB.restoreTrashPage(tempPageId);
+      expect(bRestored.title === pageTitle, `device B restored title=${bRestored.title}`);
+      expect(!deviceB.listTrash().some((entry) => entry.pageId === tempPageId), 'device B restore left a trash entry');
+      expect(
+        deviceB.getPage(tempPageId).blocks.some((block) => String(block.text).includes(pageText)),
+        'device B restore lost the deleted page content',
+      );
+      const restoredPush = await deviceB.syncNow();
+      expect(restoredPush.action === 'pushed' && restoredPush.remoteRevision > serverTrashRevision,
+        `device B restore push=${JSON.stringify(restoredPush)}`);
+
+      await waitFor(
+        () =>
+          nb.listPages().some((page) => page.id === tempPageId) &&
+          !nb.listTrash().some((entry) => entry.pageId === tempPageId),
+        'app A did not auto-pull the restored page and trash removal',
+        25000,
+      );
+      await waitFor(
+        async () => (await page.locator(`[data-testid="trash-entry-${tempPageId}"]`).count()) === 0,
+        'the open Trash panel did not remove the entry after auto-sync',
+        20000,
+      );
+      await waitFor(
+        async () => (await page.locator(`[data-testid="page-${tempPageId}"]`).count()) === 1,
+        'the sidebar did not show the auto-restored page',
+        15000,
+      );
+      expect(
+        (await page.locator('[data-testid="trash-count"]').textContent())?.trim() === String(baselineTrashCount),
+        'the trash count did not return after the synced restore',
+      );
+      expect(
+        Math.abs((await page.evaluate(() => performance.timeOrigin)) - timeOriginBefore) < 1,
+        'criterion 42 reloaded the Electron renderer during the synced restore',
+      );
+
+      // Prove the live panel also picks up a trash addition arriving from
+      // another device without a manual toggle or reload.
+      const beforeSecondDeleteRevision = await serverRevision();
+      deviceB.deletePage(tempPageId);
+      const bDeletePush = await deviceB.syncNow();
+      expect(bDeletePush.action === 'pushed' && bDeletePush.remoteRevision > beforeSecondDeleteRevision,
+        `device B trash delete push=${JSON.stringify(bDeletePush)}`);
+      await waitFor(
+        () => nb.listTrash().some((entry) => entry.pageId === tempPageId),
+        'app A did not auto-pull the trash entry created on device B',
+        25000,
+      );
+      await waitFor(
+        async () => (await page.locator(`[data-testid="trash-entry-${tempPageId}"]`).count()) === 1,
+        'the open Trash panel did not show the entry arriving from device B',
+        20000,
+      );
+      await waitFor(
+        async () => (await page.locator('[data-testid="trash-count"]').textContent())?.trim() === String(baselineTrashCount + 1),
+        'the trash count did not update for the entry arriving from device B',
+      );
+
+      deviceB.restoreTrashPage(tempPageId);
+      const secondRestorePush = await deviceB.syncNow();
+      expect(secondRestorePush.action === 'pushed' && secondRestorePush.remoteRevision > bDeletePush.remoteRevision,
+        `device B second restore push=${JSON.stringify(secondRestorePush)}`);
+      await waitFor(
+        () =>
+          nb.listPages().some((page) => page.id === tempPageId) &&
+          !nb.listTrash().some((entry) => entry.pageId === tempPageId),
+        'app A did not auto-pull the second synced restore',
+        25000,
+      );
+      await waitFor(
+        async () => (await page.locator(`[data-testid="trash-entry-${tempPageId}"]`).count()) === 0,
+        'the open Trash panel did not clear after the second synced restore',
+        20000,
+      );
+      expect(
+        Math.abs((await page.evaluate(() => performance.timeOrigin)) - timeOriginBefore) < 1,
+        'criterion 42 reloaded the Electron renderer during synced trash updates',
+      );
+    } finally {
+      try {
+        deviceB?.close();
+      } catch {}
+      try {
+        server?.child?.kill();
+      } catch {}
+      try {
+        if (tempPageId) {
+          if (nb.listPages().some((page) => page.id === tempPageId)) nb.deletePage(tempPageId);
+          if (nb.listTrash().some((entry) => entry.pageId === tempPageId)) nb.purgeTrashPage(tempPageId);
+        }
+      } catch {}
+      try {
+        if ((await page.locator('[data-testid="sync-drawer"]').count()) > 0) {
+          await page.locator('[data-testid="sync-close"]').click();
+        }
+        await page.locator('[data-testid="sync-button"]').click();
+        await page.waitForSelector('[data-testid="sync-drawer"]', { timeout: 4000 });
+        if ((await page.locator('[data-testid="sync-disable"]').count()) > 0) {
+          await page.locator('[data-testid="sync-disable"]').click();
+          await page.waitForSelector('[data-testid="sync-enable"]', { timeout: 6000 });
+        }
+        await page.locator('[data-testid="sync-close"]').click();
+      } catch {}
+      try {
+        const allKeys = new Set([...Object.keys(nb.getSyncStateValues()), ...Object.keys(baseline.syncState)]);
+        const restoreSync = {};
+        for (const key of allKeys) restoreSync[key] = baseline.syncState[key] ?? null;
+        nb.setSyncStateValues(restoreSync);
+      } catch {}
+    }
+
+    expect(JSON.stringify(nb.listPages()) === baseline.pages, 'P3-09 cleanup did not restore pages');
+    expect(JSON.stringify(nb.listTags()) === baseline.tags, 'P3-09 cleanup did not restore tags');
+    expect(JSON.stringify(nb.listEntities({ limit: 100000 })) === baseline.entities, 'P3-09 cleanup did not restore entities');
+    expect(JSON.stringify(nb.getPage('page-today').blocks) === baseline.today, 'P3-09 cleanup changed page-today');
+    expect(JSON.stringify(nb.listTrash()) === baseline.trashMeta, 'P3-09 cleanup did not restore trash metadata');
+    expect(JSON.stringify(nb.exportSyncSnapshot('p309-after').trash ?? []) === baseline.trash, 'P3-09 cleanup did not restore full trash snapshots');
+    expect(sortedSyncState() === JSON.stringify(Object.fromEntries(Object.entries(baseline.syncState).sort(([a], [b]) => a.localeCompare(b)))), 'P3-09 cleanup did not restore sync state');
+    expect(Math.abs((await page.evaluate(() => performance.timeOrigin)) - timeOriginBefore) < 1, 'P3-09 cleanup reloaded the renderer');
+    if ((await page.locator('[data-testid="trash-panel"]').count()) > 0) {
+      await page.locator('[data-testid="trash-toggle"]').click();
+    }
+    return {
+      trashPageId: tempPageId,
+      contentTable: 'trash_pages',
+      legacyKeyRemoved: true,
+      trashTableRowIncludesSnapshot: true,
+      jsonExportIncludesTrash: true,
+      markdownExportUnchanged: true,
+      encryptedRevision: serverTrashRevision,
+      ciphertextLeakedTitle: false,
+      serverBytesLeakedPlaintext: false,
+      deviceBPulledTrash: true,
+      deviceBRestoredAndPushed: true,
+      appAPulledWithoutReload: true,
+      trashPanelPickedUpSyncedRestore: true,
+      trashPanelPickedUpSyncedAddition: true,
+      cleanup: 'pages, blocks, tags, entities, trash and sync state restored',
     };
   });
 

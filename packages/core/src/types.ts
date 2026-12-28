@@ -262,6 +262,8 @@ export type OpAction =
   | 'create_page'
   | 'rename_page'
   | 'delete_page'
+  | 'restore_trash_page'
+  | 'purge_trash_page'
   | 'move_page'
   | 'update_tag_schema'
   | 'rename_tag'
@@ -355,6 +357,8 @@ export interface NotebookState {
   ops: OpRecord[];
   comments: Comment[];
   savedViews: SavedView[];
+  /** Deleted-page metadata. Full snapshots stay in the notebook's trash_pages table. */
+  trash: TrashEntry[];
 }
 
 /**
@@ -461,6 +465,8 @@ export interface SyncSnapshotData {
   savedViews?: SavedView[];
   /** Attachment blob store. Older snapshots without this field carry inline v1 attachments only. */
   blobs?: SyncSnapshotBlob[];
+  /** Deleted-page snapshots. Older snapshots without this field import as []. */
+  trash?: StoredTrashEntry[];
 }
 
 export interface SyncConfigInput {

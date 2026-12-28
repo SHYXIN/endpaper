@@ -251,6 +251,9 @@ export function App() {
 
   const applyState = useCallback((next: NotebookState) => {
     setState(next);
+    setTrash(next.trash);
+    setTrashError(null);
+    setTrashLoading(false);
     lastRevisionRef.current = next.revision;
     // lastDataVersionRef is deliberately not updated here. It records the
     // data_version whose content is loaded in state and the active page. A
@@ -338,19 +341,6 @@ export function App() {
           setPageData(payload);
         }
         setReady(true);
-        window.endpaper
-          .listTrash()
-          .then((entries) => {
-            if (cancelled) return;
-            setTrash(entries);
-            setTrashError(null);
-          })
-          .catch((error) => {
-            if (!cancelled) setTrashError(errorText(error));
-          })
-          .finally(() => {
-            if (!cancelled) setTrashLoading(false);
-          });
       } catch (error) {
         if (!cancelled) setBootError(errorText(error));
       }
@@ -719,6 +709,7 @@ export function App() {
     async (pageId: string) => {
       try {
         const res = await window.endpaper.purgeTrashPage(pageId);
+        applyState(res.state);
         setTrash(res.trash);
         setTrashError(null);
         setTrashLoading(false);
@@ -726,7 +717,7 @@ export function App() {
         showToast('Purge failed: {error}', { error: errorText(error) });
       }
     },
-    [showToast, t],
+    [applyState, showToast, t],
   );
 
   const reconcileTagSelection = useCallback((next: NotebookState) => {

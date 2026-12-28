@@ -38,6 +38,12 @@ import { deriveComputedFields, isComputedField, type ComputedEntityInput } from 
 import { parseMentions, renderMentions, type Backlink, type MentionRef, type OutgoingLink, type PageLinks } from './mentions.js';
 import { parseSavedView, validateSavedViewInput } from './saved-views.js';
 import {
+  canonicalTrashSnapshot,
+  compareTrashEntries,
+  normalizeTrashEntry,
+  sortTrashEntries,
+} from './trash.js';
+import {
   configureSync,
   disableSync,
   getSyncConfigView,
@@ -120,7 +126,6 @@ import type {
 } from './types.js';
 
 const HUMAN: Actor = { kind: 'human', name: 'you' };
-const TRASH_KEY = 'trash.pages';
 const VERSIONS_KEY = 'versions';
 const MAX_VERSION_NAME_LENGTH = 120;
 const MAX_COMMENT_LENGTH = 2000;
@@ -1981,7 +1986,7 @@ export class Notebook {
         deletedAt: new Date().toISOString(),
         snapshot,
       };
-      this.writeTrashRecords([entry, ...this.readTrashRecords().filter((candidate) => candidate.pageId !== pageId)]);
+      this.writeTrashEntry(entry);
       this.insertOp({
         actor,
         action: 'delete_page',
@@ -2023,6 +2028,29 @@ export class Notebook {
       page: toSnapshot(pageId),
       blocks: [...descendants.keys()].map((id) => toSnapshot(id)),
     };
+  }
+
+  private insertPageFromSnapshot(pageId: string, snapshot: PageSnapshot): void {
+    this.db
+      .prepare(
+        "INSERT INTO blocks (id, parent_id, page_parent_id, position, kind, text, tag) VALUES (?, NULL, ?, ?, 'page', ?, NULL)",
+      )
+      .run(pageId, snapshot.parentId ?? null, snapshot.page.position, snapshot.page.text);
+    for (const block of snapshot.blocks) {
+      if (block.tag) this.ensureTag(block.tag);
+      this.db
+        .prepare('INSERT INTO blocks (id, parent_id, position, kind, text, tag) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(block.id, block.parentId, block.position, block.kind, block.text, block.tag);
+      if (block.tag) {
+        const fields = withoutComputedFields(
+          this.getTag(block.tag),
+          block.fields ?? defaultFieldsFor(this.getTagOrThrow(block.tag)),
+        );
+        this.db
+          .prepare('INSERT INTO entities (id, tag, fields_json) VALUES (?, ?, ?)')
+          .run(block.id, block.tag, JSON.stringify(fields));
+      }
+    }
   }
 
   private normalizeBlockInputs(input: BlockInput[]): BlockInput[] {
@@ -3137,6 +3165,14 @@ export class Notebook {
         const snap = oldValue as PageSnapshot | null;
         return `${actor} deleted page "${truncate(String(snap?.page?.text ?? row.target_id), 40)}" with ${snap?.blocks?.length ?? 0} blocks`;
       }
+      case 'restore_trash_page': {
+        const entry = oldValue as StoredTrashEntry | null;
+        return `${actor} restored page "${truncate(String(entry?.title ?? row.target_id), 40)}" from trash`;
+      }
+      case 'purge_trash_page': {
+        const entry = oldValue as StoredTrashEntry | null;
+        return `${actor} permanently deleted page "${truncate(String(entry?.title ?? row.target_id), 40)}" from trash`;
+      }
       case 'move_page': {
         const page = this.db.prepare("SELECT text FROM blocks WHERE id = ? AND kind = 'page'").get(row.target_id) as
           | { text: string }
@@ -3470,6 +3506,39 @@ export class Notebook {
             }
           }
         }
+        break;
+      }
+      case 'restore_trash_page': {
+        const entry = normalizeTrashEntry(op.oldValue);
+        if (!entry) throw new Error('Invalid trash entry.');
+        if (direction === 'forward') {
+          const collision = this.db.prepare('SELECT id FROM blocks WHERE id = ?').get(entry.pageId);
+          if (collision) throw new Error(`Cannot restore page because its id is already in use: ${entry.pageId}`);
+          this.validateSnapshotAttachmentBlocks(entry.snapshot.blocks);
+          this.insertPageFromSnapshot(entry.pageId, entry.snapshot);
+          this.removeTrashEntry(entry.pageId);
+        } else {
+          if (!this.getPageRow(entry.pageId)) throw new Error(`Page not found: ${entry.pageId}`);
+          this.rejectPageWithChildren(entry.pageId);
+          const createdIds = new Set(entry.snapshot.blocks.map((block) => block.id));
+          const laterBlocks = [...this.collectDescendants(entry.pageId, this.loadAllBlocks()).keys()].filter(
+            (id) => !createdIds.has(id),
+          );
+          if (laterBlocks.length > 0) {
+            throw new Error(
+              'Cannot undo creating this page while it has blocks added later. Undo the changes that added them first.',
+            );
+          }
+          this.db.prepare('DELETE FROM blocks WHERE id = ?').run(entry.pageId);
+          this.writeTrashEntry(entry);
+        }
+        break;
+      }
+      case 'purge_trash_page': {
+        const entry = normalizeTrashEntry(op.oldValue);
+        if (!entry) throw new Error('Invalid trash entry.');
+        if (direction === 'forward') this.removeTrashEntry(entry.pageId);
+        else this.writeTrashEntry(entry);
         break;
       }
       case 'update_tag_schema': {
@@ -3844,110 +3913,131 @@ export class Notebook {
   /* ------------------------------------------------------------------ */
 
   /* ------------------------------------------------------------------ */
-  /* local-only page trash                                               */
+  /* deleted-page trash content                                          */
   /* ------------------------------------------------------------------ */
 
-  private isStoredTrashEntry(value: unknown): value is StoredTrashEntry {
-    if (value === null || typeof value !== 'object') return false;
-    const entry = value as { pageId?: unknown; title?: unknown; deletedAt?: unknown; snapshot?: unknown };
-    if (typeof entry.pageId !== 'string' || typeof entry.title !== 'string' || typeof entry.deletedAt !== 'string') return false;
-    const snapshot = entry.snapshot as { page?: unknown; blocks?: unknown } | null;
-    return Boolean(
-      snapshot &&
-        typeof snapshot === 'object' &&
-        snapshot.page !== null &&
-        typeof snapshot.page === 'object' &&
-        Array.isArray(snapshot.blocks),
-    );
+  private readTrashEntry(pageId: string): StoredTrashEntry | null {
+    const row = this.db
+      .prepare('SELECT page_id, title, deleted_at, snapshot_json FROM trash_pages WHERE page_id = ?')
+      .get(pageId) as
+      | { page_id: string; title: string; deleted_at: string; snapshot_json: string }
+      | undefined;
+    if (!row) return null;
+    return normalizeTrashEntry({
+      pageId: row.page_id,
+      title: row.title,
+      deletedAt: row.deleted_at,
+      snapshot: parseJson<unknown>(row.snapshot_json),
+    });
   }
 
   private readTrashRecords(): StoredTrashEntry[] {
-    const row = this.db.prepare('SELECT value FROM sync_state WHERE key = ?').get(TRASH_KEY) as { value: string } | undefined;
-    if (!row) return [];
-    const parsed = parseJson<unknown>(row.value);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((entry): entry is StoredTrashEntry => this.isStoredTrashEntry(entry));
+    const rows = this.db
+      .prepare('SELECT page_id, title, deleted_at, snapshot_json FROM trash_pages ORDER BY deleted_at DESC, page_id ASC')
+      .all() as unknown as Array<{ page_id: string; title: string; deleted_at: string; snapshot_json: string }>;
+    return rows
+      .map((row) =>
+        normalizeTrashEntry({
+          pageId: row.page_id,
+          title: row.title,
+          deletedAt: row.deleted_at,
+          snapshot: parseJson<unknown>(row.snapshot_json),
+        }),
+      )
+      .filter((entry): entry is StoredTrashEntry => entry !== null)
+      .sort(compareTrashEntries);
   }
 
-  private writeTrashRecords(entries: StoredTrashEntry[]): void {
-    if (entries.length === 0) {
-      this.db.prepare('DELETE FROM sync_state WHERE key = ?').run(TRASH_KEY);
-      return;
-    }
+  private writeTrashEntry(entry: StoredTrashEntry): void {
+    const normalized = normalizeTrashEntry(entry);
+    if (!normalized) throw new Error('Invalid trash entry.');
     this.db
-      .prepare('INSERT INTO sync_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-      .run(TRASH_KEY, JSON.stringify(entries));
+      .prepare(
+        `INSERT INTO trash_pages (page_id, title, deleted_at, snapshot_json) VALUES (?, ?, ?, ?)
+         ON CONFLICT(page_id) DO UPDATE SET
+           title = excluded.title,
+           deleted_at = excluded.deleted_at,
+           snapshot_json = excluded.snapshot_json`,
+      )
+      .run(
+        normalized.pageId,
+        normalized.title,
+        normalized.deletedAt,
+        canonicalTrashSnapshot(normalized.snapshot),
+      );
   }
 
   private removeTrashEntry(pageId: string): void {
-    const records = this.readTrashRecords();
-    if (!records.some((entry) => entry.pageId === pageId)) return;
-    this.writeTrashRecords(records.filter((entry) => entry.pageId !== pageId));
+    this.db.prepare('DELETE FROM trash_pages WHERE page_id = ?').run(pageId);
   }
 
   listTrash(): TrashEntry[] {
-    return this.readTrashRecords().map((entry) => ({
-      pageId: entry.pageId,
-      title: entry.title,
-      deletedAt: entry.deletedAt,
-    }));
+    const rows = this.db
+      .prepare('SELECT page_id, title, deleted_at FROM trash_pages ORDER BY deleted_at DESC, page_id ASC')
+      .all() as unknown as Array<{ page_id: string; title: string; deleted_at: string }>;
+    return rows.map((row) => ({ pageId: row.page_id, title: row.title, deletedAt: row.deleted_at }));
   }
 
-  restoreTrashPage(pageId: string): PageInfo {
+  private logTrashChange(
+    actor: Actor,
+    action: 'restore_trash_page' | 'purge_trash_page',
+    entry: StoredTrashEntry,
+  ): void {
+    const normalized = normalizeTrashEntry(entry);
+    if (!normalized) throw new Error('Invalid trash entry.');
+    const op = {
+      action,
+      targetTable: 'trash_pages',
+      targetId: normalized.pageId,
+      field: null,
+      oldValue: normalized,
+      newValue: null,
+    } as const;
+    this.insertOp({
+      actor,
+      ...op,
+      status: 'applied',
+      batchId: randomUUID(),
+    });
+    this.applyDirection(op, 'forward');
+  }
+
+  restoreTrashPage(pageId: string, actor: Actor = HUMAN): PageInfo {
     return this.tx(() => {
-      const records = this.readTrashRecords();
-      const entry = records.find((candidate) => candidate.pageId === pageId);
+      const entry = this.readTrashEntry(pageId);
       if (!entry) throw new Error(`Trash entry not found: ${pageId}`);
       const existing = this.getPageRow(pageId);
       if (existing) {
-        this.writeTrashRecords(records.filter((candidate) => candidate.pageId !== pageId));
+        this.logTrashChange(actor, 'purge_trash_page', entry);
         return this.mapPageRow(existing);
       }
-      const collision = this.db.prepare('SELECT id FROM blocks WHERE id = ?').get(pageId);
-      if (collision) throw new Error(`Cannot restore page because its id is already in use: ${pageId}`);
-      const snapshot: PageSnapshot = {
-        ...entry.snapshot,
-        parentId: entry.snapshot.parentId ?? null,
-        page: { ...entry.snapshot.page, parentId: entry.snapshot.page.parentId ?? null },
-        blocks: entry.snapshot.blocks.map((block) => ({ ...block, parentId: block.parentId ?? null })),
-      };
-      this.insertOp({
-        actor: HUMAN,
-        action: 'create_page',
-        targetTable: 'blocks',
-        targetId: pageId,
-        field: null,
-        oldValue: null,
-        newValue: snapshot,
-        status: 'applied',
-        batchId: randomUUID(),
-      });
-      this.applyDirection(
-        { action: 'create_page', targetTable: 'blocks', targetId: pageId, field: null, oldValue: null, newValue: snapshot },
-        'forward',
-      );
-      this.writeTrashRecords(records.filter((candidate) => candidate.pageId !== pageId));
+      this.logTrashChange(actor, 'restore_trash_page', entry);
       return this.mapPageRow(this.requirePageRow(pageId));
     });
   }
 
-  purgeTrashPage(pageId: string): void {
+  purgeTrashPage(pageId: string, actor: Actor = HUMAN): void {
     this.tx(() => {
-      const records = this.readTrashRecords();
-      if (!records.some((entry) => entry.pageId === pageId)) throw new Error(`Trash entry not found: ${pageId}`);
-      this.writeTrashRecords(records.filter((entry) => entry.pageId !== pageId));
+      const entry = this.readTrashEntry(pageId);
+      if (!entry) throw new Error(`Trash entry not found: ${pageId}`);
+      this.logTrashChange(actor, 'purge_trash_page', entry);
     });
   }
 
   /** A redone page delete should be recoverable from Trash again. */
   private restoreTrashEntryFromSnapshot(pageId: string, snapshot: PageSnapshot): void {
-    const entry: StoredTrashEntry = {
+    const entry = normalizeTrashEntry({
       pageId,
       title: snapshot.page.text,
       deletedAt: new Date().toISOString(),
       snapshot,
-    };
-    this.writeTrashRecords([entry, ...this.readTrashRecords().filter((candidate) => candidate.pageId !== pageId)]);
+    });
+    if (!entry) throw new Error('Invalid trash entry.');
+    this.writeTrashEntry(entry);
+  }
+
+  private exportTrashEntries(): StoredTrashEntry[] {
+    return sortTrashEntries(this.readTrashRecords());
   }
 
   getSyncStateValues(): Record<string, string> {
@@ -4143,7 +4233,9 @@ export class Notebook {
 
   /**
    * Replace every synced content row from one version snapshot. Local-only
-   * state (sync config, trash, versions) and the append-only op_log stay put.
+   * state (sync config, versions) and the append-only op_log stay put. Trash
+   * is synced content now, but versions intentionally preserve its current
+   * rows instead of silently dropping entries restored or deleted later.
    */
   private applyContentSnapshot(snapshot: VersionContentSnapshot): void {
     if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) throw new Error('Invalid version snapshot');
@@ -4326,6 +4418,7 @@ export class Notebook {
       comments: commentRows.map((row) => this.mapCommentRow(row)),
       savedViews: this.listSavedViews(),
       blobs: this.snapshotBlobRecords(),
+      trash: this.exportTrashEntries(),
     };
   }
 
@@ -4338,6 +4431,7 @@ export class Notebook {
     const comments = snapshot.comments ?? [];
     const savedViews = snapshot.savedViews ?? [];
     const blobs = parseSnapshotBlobs(snapshot.blobs);
+    const rawTrash = snapshot.trash === undefined ? [] : snapshot.trash;
     if (
       !Array.isArray(tags) ||
       !Array.isArray(pages) ||
@@ -4346,16 +4440,29 @@ export class Notebook {
       !Array.isArray(opLog) ||
       !Array.isArray(connections) ||
       !Array.isArray(comments) ||
-      !Array.isArray(savedViews)
+      !Array.isArray(savedViews) ||
+      !Array.isArray(rawTrash)
     ) {
       throw new Error('Sync snapshot is incomplete.');
     }
+    const trash: StoredTrashEntry[] = [];
+    const trashIds = new Set<string>();
+    for (const candidate of rawTrash) {
+      const entry = normalizeTrashEntry(candidate, { strict: true });
+      if (!entry) throw new Error('Invalid trash entry in sync snapshot.');
+      if (trashIds.has(entry.pageId)) {
+        throw new Error(`Duplicate trash entry in sync snapshot: ${entry.pageId}`);
+      }
+      trashIds.add(entry.pageId);
+      trash.push(entry);
+    }
+    trash.sort(compareTrashEntries);
     const result = this.tx(() => {
       // Tokens are local and never read from the incoming snapshot. Keep the
       // existing hash when a connection with the same name survives the import.
       const localTokens = this.localConnectionTokenHashes();
       this.db.exec(
-        'DELETE FROM saved_views; DELETE FROM entities; DELETE FROM blocks; DELETE FROM op_log; DELETE FROM connections; DELETE FROM tags; DELETE FROM comments;',
+        'DELETE FROM trash_pages; DELETE FROM saved_views; DELETE FROM entities; DELETE FROM blocks; DELETE FROM op_log; DELETE FROM connections; DELETE FROM tags; DELETE FROM comments;',
       );
       const snapshotTags = new Map<string, TagSchema>();
       const insertTag = this.db.prepare('INSERT INTO tags (name, icon, color, schema_json) VALUES (?, ?, ?, ?)');
@@ -4458,6 +4565,14 @@ export class Notebook {
         if (!view || !snapshotTags.has(view.tag)) throw new Error('Invalid saved view in sync snapshot.');
         this.insertSavedViewRecord(view);
       }
+      for (const entry of trash) {
+        // An active page and a deleted snapshot for the same id cannot both
+        // describe one notebook. Existing page rows win, matching a stale
+        // restore collision.
+        if ((pages as Array<{ id?: unknown }>).some((page) => page?.id === entry.pageId)) continue;
+        this.validateSnapshotAttachmentBlocks(entry.snapshot.blocks);
+        this.writeTrashEntry(entry);
+      }
       return { revision: this.getRevision() };
     });
     // Replacing rows on this connection moves no revision when the imported
@@ -4507,6 +4622,7 @@ export class Notebook {
       ops: this.listOps(100),
       comments: this.listComments(),
       savedViews: this.listSavedViews(),
+      trash: this.listTrash(),
     };
   }
 
@@ -4875,6 +4991,7 @@ export class Notebook {
       comments: this.listComments(),
       savedViews: this.listSavedViews(),
       blobs: this.snapshotBlobRecords(),
+      trash: this.exportTrashEntries(),
     };
   }
 

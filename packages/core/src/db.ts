@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { canonicalTrashSnapshot, normalizeTrashEntry, sortTrashEntries } from './trash.js';
 
 export const README_ROWS: Array<[string, string]> = [
   ['readme', 'This table. One row per table in the notebook file, with plain-English notes for tools and agents.'],
@@ -7,7 +8,8 @@ export const README_ROWS: Array<[string, string]> = [
   ['entities', 'One row per tagged block. id equals the owning block id. fields_json stores the typed field values.'],
   ['op_log', 'Append-only change log for humans and agents. status = applied | pending | rejected | reverted. Undo writes a new op that points back through revert_of; redo writes a new op that points to its undo row through redo_of. restore_version ops store the content before and after a restore.'],
   ['connections', 'Agent connections allowed to use the MCP server. policy = approval (writes wait for review) or direct (writes apply immediately). token_hash is a local-only SHA-256 hash of the connection token and is never synced or exported.'],
-  ['sync_state', 'Local-only sync settings (server URL, notebook id, token, derived key, base remote revision, last snapshot hash), the local-only page trash under trash.pages, and local-only named versions and restore points under versions. Never included in sync snapshots.'],
+  ['sync_state', 'Local-only sync settings (server URL, notebook id, token, derived key, base remote revision, last snapshot hash) and local-only named versions and restore points under versions. Never included in sync snapshots.'],
+  ['trash_pages', 'Deleted pages kept for Trash. page_id is the deleted page id; title and deleted_at are metadata; snapshot_json is the canonical PageSnapshot (parentId, page, blocks) used to restore the full page. Entries sync inside encrypted snapshots and travel in JSON export.'],
   ['comments', 'Page-level comments. id is a random UUID; page_id names the owning page; body is plain text; created_at is ISO time. Comments sync inside the encrypted snapshot.'],
   ['saved_views', 'Saved Table and Board views. id is a UUID; tag names an existing tag; name is 1-60 characters; kind is table or board; filter, sort_field, sort_direction and columns_json describe the view; created_at is ISO time. Views sync inside encrypted snapshots and travel in JSON export.'],
   ['attachment_blobs', 'Content-addressed attachment blobs. id is the lowercase SHA-256 hex of the bytes; size is the byte length; chunk_count is the number of attachment_blob_chunks rows; created_at is ISO time. Blobs sync inside encrypted snapshots and travel in JSON export.'],
@@ -125,6 +127,14 @@ export function migrate(db: DatabaseSync): void {
       data BLOB NOT NULL,
       PRIMARY KEY (blob_id, seq)
     );
+
+    CREATE TABLE IF NOT EXISTS trash_pages (
+      page_id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      deleted_at TEXT NOT NULL,
+      snapshot_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_trash_pages_deleted ON trash_pages(deleted_at, page_id);
   `);
 
   const blockColumns = db.prepare('PRAGMA table_info(blocks)').all() as unknown as Array<{ name: string }>;
@@ -153,5 +163,49 @@ export function migrate(db: DatabaseSync): void {
     'INSERT INTO readme (table_name, description) VALUES (?, ?) ON CONFLICT(table_name) DO UPDATE SET description = excluded.description',
   );
   for (const [tableName, description] of README_ROWS) insertReadme.run(tableName, description);
+  migrateLegacyTrash(db);
   db.exec('PRAGMA user_version = 1;');
+}
+
+/**
+ * Move the old local-only trash array into notebook content. A well-formed
+ * array is migrated in one transaction and then removed from sync_state. An
+ * unreadable value is left alone and ignored so opening the notebook never
+ * crashes. Invalid entries inside an array are skipped.
+ */
+function migrateLegacyTrash(db: DatabaseSync): void {
+  const row = db.prepare('SELECT value FROM sync_state WHERE key = ?').get('trash.pages') as
+    | { value: string }
+    | undefined;
+  if (!row) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(row.value);
+  } catch {
+    return;
+  }
+  if (!Array.isArray(parsed)) return;
+  const entries = sortTrashEntries(
+    parsed
+      .map((candidate) => normalizeTrashEntry(candidate))
+      .filter((candidate): candidate is NonNullable<typeof candidate> => candidate !== null),
+  );
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const insert = db.prepare(
+      'INSERT OR IGNORE INTO trash_pages (page_id, title, deleted_at, snapshot_json) VALUES (?, ?, ?, ?)',
+    );
+    for (const entry of entries) {
+      insert.run(entry.pageId, entry.title, entry.deletedAt, canonicalTrashSnapshot(entry.snapshot));
+    }
+    db.prepare('DELETE FROM sync_state WHERE key = ?').run('trash.pages');
+    db.exec('COMMIT');
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Preserve the migration error.
+    }
+    throw error;
+  }
 }

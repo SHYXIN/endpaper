@@ -188,6 +188,14 @@ function baseSummaryZh(op: OpRecord, context: OpSummaryContext): string | null {
       const snap = op.oldValue as PageSnapshot | null;
       return `${actor}删除了页面 “${clip(String(snap?.page?.text ?? op.targetId), 40)}”（${snap?.blocks?.length ?? 0} 个块）`;
     }
+    case 'restore_trash_page': {
+      const entry = op.oldValue as { title?: string } | null;
+      return `${actor}从回收站恢复了页面 “${clip(String(entry?.title ?? op.targetId), 40)}”`;
+    }
+    case 'purge_trash_page': {
+      const entry = op.oldValue as { title?: string } | null;
+      return `${actor}从回收站永久删除了页面 “${clip(String(entry?.title ?? op.targetId), 40)}”`;
+    }
     case 'move_page': {
       const page = context.pages?.find((candidate) => candidate.id === op.targetId);
       const title = clip(page?.title ?? op.targetId, 40);
@@ -530,6 +538,7 @@ const errorRules: readonly CoreRule[] = [
 
   // Versions, trash, snapshots.
   [/^Trash entry not found: ([\s\S]+)$/, '未找到回收站条目：{1}'],
+  [/^Invalid trash entry\.$/, '回收站条目无效。'],
   [/^Cannot restore page because its id is already in use: ([\s\S]+)$/, '无法恢复页面，因为其 ID 已被使用：{1}'],
   [/^Version name is required$/, '版本名称不能为空'],
   [/^Version name is too long \(max (\d+) characters\)$/, '版本名称过长（最多 {1} 个字符）'],
@@ -555,6 +564,8 @@ const errorRules: readonly CoreRule[] = [
   [/^Invalid block in sync snapshot\.$/, '同步快照中的块无效。'],
   [/^Invalid entity in sync snapshot\.$/, '同步快照中的实体无效。'],
   [/^Invalid comment in sync snapshot\.$/, '同步快照中的评论无效。'],
+  [/^Invalid trash entry in sync snapshot\.$/, '同步快照中的回收站条目无效。'],
+  [/^Duplicate trash entry in sync snapshot: ([\s\S]+)$/, '同步快照中的回收站条目重复：{1}'],
   [/^Invalid saved view\.$/, '无效的已保存视图。'],
   [/^Saved view tag is required$/, '已保存视图需要标签'],
   [/^Saved view name is required$/, '已保存视图名称不能为空'],
